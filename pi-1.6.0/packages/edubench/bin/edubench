@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+launcher="${BASH_SOURCE[0]}"
+while [[ -L "$launcher" ]]; do
+	parent="$(cd "$(dirname "$launcher")" && pwd -P)"
+	target="$(readlink "$launcher")"
+	if [[ "$target" = /* ]]; then
+		launcher="$target"
+	else
+		launcher="$parent/$target"
+	fi
+done
+root="$(cd "$(dirname "$launcher")/../../.." && pwd -P)"
+resolver="$(node -p 'require("node:url").pathToFileURL(process.argv[1]).href' "$root/packages/coding-agent/src/experimental/source-resolver.ts")"
+exec node --import "$resolver" "$root/packages/edubench/src/cli.ts" "$@"
