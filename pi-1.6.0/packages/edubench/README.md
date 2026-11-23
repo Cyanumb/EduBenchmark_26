@@ -1,0 +1,78 @@
+# Run the EduBench mathematics benchmark
+
+EduBench runs Gaokao single-choice and multiple-choice questions through one Pi inference per trial. It compares original answers, shuffled options, and variants linked by `metadata.extensions.variant_of`.
+
+[中文用户手册](docs/user-guide.md) · [Agent 执行与验证指南](docs/agent-guide.md)
+
+## Prepare a dataset and model
+
+From the Pi checkout root, use Node 22.19 or newer. Install dependencies and hydrate provider data if the checkout is new.
+
+```sh
+npm ci --ignore-scripts
+npm run hydrate:model-data
+```
+
+Use a UTF-8 dataset ending in `.json` or `.jsonl`. Keep image paths relative to the dataset directory. PNG, JPEG, WebP, and GIF are supported. EduBench attaches the main image and question or choice images in the initial turn. It checks explanation image references without sending those images to the model.
+
+Validate before running. The quarantine file records the source row and reason for each discarded record. Validation exits with status 1 when no valid choice questions remain.
+
+```sh
+packages/edubench/bin/edubench validate --dataset /path/to/questions.jsonl --out ./results/validation
+```
+
+To check a combined dataset for linked originals and variants, add `--variant-pairs` to `validate`.
+
+Choose a Pi provider and an exact model ID that supports tool calls. Use a vision model for questions with images. EduBench uses Pi's provider environment variables and the Pi agent directory's `auth.json` and `models.json`. Pass `--agent-dir` to select a different Pi profile. For an OpenAI-compatible deployment, set its URL and models in that profile's `models.json`. Keep credential files outside the results directory.
+
+For a llama.cpp router, set `LLAMA_BASE_URL` to its server URL and pass `--provider llama.cpp` with the model ID. Set `LLAMA_API_KEY` if the server requires it. EduBench discovers the model before it starts any trials.
+
+## Run and resume
+
+```sh
+packages/edubench/bin/edubench run --dataset /path/to/questions.jsonl \
+	--provider <provider> --model <model-id> --thinking off \
+	--shuffle-seeds 101,202 --concurrency 4 --out ./results
+```
+
+On Windows, invoke `node --import ./packages/coding-agent/src/experimental/source-resolver.ts ./packages/edubench/src/cli.ts` followed by the same arguments.
+
+To measure wording robustness, run a combined dataset with `--variant-pairs`. EduBench runs each linked original and each variant once in the original option order. This mode rejects missing original links and cannot be combined with `--shuffle-seeds`. Read the two paired accuracies and the original-minus-variant score delta in `layer3.variantRobustness`.
+
+The command prints a run directory under `--out`. It saves the run protocol, a dataset snapshot and image copies, quarantined records, the incremental `trials.jsonl` log, and Pi session files under `sessions/`. It writes `report.json` and `report.md` when the run finishes. A run exits with status 1 when trials fail or coverage is incomplete. A completed model response that violates the answer format is scored as incorrect and counted as a completed trial.
+
+Pass the run directory to `--resume`. Supply the same dataset and model. Omitted thinking, seed, and variant-pair flags use the saved values. You can change the concurrency.
+
+```sh
+packages/edubench/bin/edubench run --dataset /path/to/questions.jsonl \
+	--provider <provider> --model <model-id> --resume ./results/run-ABC123
+```
+
+Resume skips completed trials and retries errored or missing trials. It checks the protocol hash against the dataset, image contents, and the effective model configuration. It saves a digest of the endpoint configuration and omits query values from the displayed URL. After an abrupt termination, it may wait for the previous writer's lock to expire.
+
+## Watch a running batch
+
+Add `--tui` to `run` or `run --resume` in a terminal.
+
+```sh
+packages/edubench/bin/edubench run --dataset /path/to/questions.jsonl \
+	--provider <provider> --model <model-id> --concurrency 4 --tui
+```
+
+The live view shows progress, active trials, and recent persisted results. Use **↑/↓** to inspect a trial and **e** to toggle the recent error filter. Use **q** to close the view while the batch continues. Press **Ctrl+C** to interrupt the batch. Completed trials remain available for resume.
+
+The view closes automatically at the end of the batch. If standard input or output is redirected, the command uses plain output.
+
+## Rebuild or compare reports
+
+```sh
+packages/edubench/bin/edubench report --run-dir ./results/run-ABC123
+packages/edubench/bin/edubench compare \
+	--base ./results/run-ABC123 --target ./results/run-XYZ456
+```
+
+The comparison prints Markdown with candidate-minus-baseline deltas. It rejects protocol differences that could change the benchmark. Use `--allow-protocol-mismatch` only when you intend to show the reported differences alongside the deltas.
+
+Read the coverage rows before interpreting scores. Accuracy excludes errored and missing trials. Paired accuracy uses pairs for which both trials completed. Reasoning token averages use only values explicitly reported by the provider, including zero.
+
+To inspect a trial in Pi's HTML viewer, export its native session with `./pi-test.sh --offline --export <session.jsonl> <output.html>`. To exercise the CLI without real model credentials, follow the [project verification skill](../../.agents/skills/verify-edubench/SKILL.md).
