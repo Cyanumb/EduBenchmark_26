@@ -1,0 +1,252 @@
+{
+  "sensenova": {
+    "model": "SenseNova-Loop-9B-AWQ",
+    "runDir": "/Users/elecore/ClassExp/shixun/midResearch/work/runs/sensenova/01-full-v4/run-73Mpzo",
+    "coverage": {
+      "planned": 1993,
+      "completed": 1993,
+      "errored": 0,
+      "missing": 0,
+      "complete": true,
+      "byTaskKind": {
+        "base": {
+          "planned": 1993,
+          "completed": 1993,
+          "errored": 0,
+          "missing": 0
+        },
+        "shuffled": {
+          "planned": 0,
+          "completed": 0,
+          "errored": 0,
+          "missing": 0
+        },
+        "variant": {
+          "planned": 0,
+          "completed": 0,
+          "errored": 0,
+          "missing": 0
+        }
+      },
+      "duplicateRows": 0,
+      "unexpectedRows": 0
+    },
+    "overallAccuracy": 0.3542398394380331,
+    "byQuestionType": {
+      "single_choice": {
+        "correct": 699,
+        "completed": 1954,
+        "accuracy": 0.3577277379733879
+      },
+      "multiple_choice": {
+        "correct": 7,
+        "completed": 39,
+        "accuracy": 0.1794871794871795
+      }
+    },
+    "byKnowledgePoint": {
+      "三角": {
+        "correct": 115,
+        "completed": 352,
+        "accuracy": 0.32670454545454547
+      },
+      "不等式": {
+        "correct": 17,
+        "completed": 48,
+        "accuracy": 0.3541666666666667
+      },
+      "代数与方程": {
+        "correct": 53,
+        "completed": 187,
+        "accuracy": 0.28342245989304815
+      },
+      "几何": {
+        "correct": 130,
+        "completed": 402,
+        "accuracy": 0.32338308457711445
+      },
+      "函数": {
+        "correct": 102,
+        "completed": 288,
+        "accuracy": 0.3541666666666667
+      },
+      "向量": {
+        "correct": 23,
+        "completed": 75,
+        "accuracy": 0.30666666666666664
+      },
+      "复数": {
+        "correct": 36,
+        "completed": 95,
+        "accuracy": 0.37894736842105264
+      },
+      "数列": {
+        "correct": 61,
+        "completed": 188,
+        "accuracy": 0.324468085106383
+      },
+      "概率统计": {
+        "correct": 87,
+        "completed": 196,
+        "accuracy": 0.44387755102040816
+      },
+      "算法及其他": {
+        "correct": 10,
+        "completed": 36,
+        "accuracy": 0.2777777777777778
+      },
+      "集合与逻辑": {
+        "correct": 72,
+        "completed": 126,
+        "accuracy": 0.5714285714285714
+      }
+    },
+    "textAccuracy": 0.3694,
+    "textCount": 1443,
+    "imageAccuracy": 0.3145,
+    "imageCount": 550,
+    "formatComplianceRate": 0.7887606623181134,
+    "formatFailCount": 421,
+    "layer2": {
+      "overallAvgTotalTokens": 922.1891620672353,
+      "overallAvgOutputTokens": 262.3733065730055,
+      "correctAvgOutputTokens": 170.014164305949,
+      "incorrectAvgOutputTokens": 313.03807303807304,
+      "reportedReasoningTokens": {
+        "reportedCount": 1993,
+        "unavailableCount": 0,
+        "overallAvg": 0,
+        "correctAvg": 0
+      },
+      "cotCharLength": {
+        "overallAvg": 8.034621174109382,
+        "correctAvg": 12.624645892351275
+      }
+    }
+  },
+  "gemma4": {
+    "model": "Gemma 4 12B IT (QAT W4A16)",
+    "runDir": "/Users/elecore/ClassExp/shixun/midResearch/work/runs/gemma4/01-full-v2/run-BT0es9",
+    "coverage": {
+      "planned": 1993,
+      "completed": 1993,
+      "errored": 0,
+      "missing": 0,
+      "complete": true,
+      "byTaskKind": {
+        "base": {
+          "planned": 1993,
+          "completed": 1993,
+          "errored": 0,
+          "missing": 0
+        },
+        "shuffled": {
+          "planned": 0,
+          "completed": 0,
+          "errored": 0,
+          "missing": 0
+        },
+        "variant": {
+          "planned": 0,
+          "completed": 0,
+          "errored": 0,
+          "missing": 0
+        }
+      },
+      "duplicateRows": 0,
+      "unexpectedRows": 0
+    },
+    "overallAccuracy": 0.5258404415454089,
+    "byQuestionType": {
+      "single_choice": {
+        "correct": 1039,
+        "completed": 1954,
+        "accuracy": 0.5317297850562948
+      },
+      "multiple_choice": {
+        "correct": 9,
+        "completed": 39,
+        "accuracy": 0.23076923076923078
+      }
+    },
+    "byKnowledgePoint": {
+      "三角": {
+        "correct": 190,
+        "completed": 352,
+        "accuracy": 0.5397727272727273
+      },
+      "不等式": {
+        "correct": 17,
+        "completed": 48,
+        "accuracy": 0.3541666666666667
+      },
+      "代数与方程": {
+        "correct": 105,
+        "completed": 187,
+        "accuracy": 0.5614973262032086
+      },
+      "几何": {
+        "correct": 136,
+        "completed": 402,
+        "accuracy": 0.3383084577114428
+      },
+      "函数": {
+        "correct": 134,
+        "completed": 288,
+        "accuracy": 0.4652777777777778
+      },
+      "向量": {
+        "correct": 44,
+        "completed": 75,
+        "accuracy": 0.5866666666666667
+      },
+      "复数": {
+        "correct": 84,
+        "completed": 95,
+        "accuracy": 0.8842105263157894
+      },
+      "数列": {
+        "correct": 101,
+        "completed": 188,
+        "accuracy": 0.5372340425531915
+      },
+      "概率统计": {
+        "correct": 124,
+        "completed": 196,
+        "accuracy": 0.6326530612244898
+      },
+      "算法及其他": {
+        "correct": 17,
+        "completed": 36,
+        "accuracy": 0.4722222222222222
+      },
+      "集合与逻辑": {
+        "correct": 96,
+        "completed": 126,
+        "accuracy": 0.7619047619047619
+      }
+    },
+    "textAccuracy": 0.6112,
+    "textCount": 1443,
+    "imageAccuracy": 0.3018,
+    "imageCount": 550,
+    "formatComplianceRate": 0.5288509784244857,
+    "formatFailCount": 939,
+    "layer2": {
+      "overallAvgTotalTokens": 4107.071249372805,
+      "overallAvgOutputTokens": 3583.6773707977923,
+      "correctAvgOutputTokens": 1637.0248091603053,
+      "incorrectAvgOutputTokens": 5742.504761904762,
+      "reportedReasoningTokens": {
+        "reportedCount": 1993,
+        "unavailableCount": 0,
+        "overallAvg": 3118.5258404415454,
+        "correctAvg": 1322.0257633587787
+      },
+      "cotCharLength": {
+        "overallAvg": 6665.35825388861,
+        "correctAvg": 2827.2786259541986
+      }
+    }
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "coverage": {
+    "planned": 1993,
+    "completed": 1993,
+    "errored": 0,
+    "missing": 0,
+    "complete": true,
+    "byTaskKind": {
+      "base": {
+        "planned": 1993,
+        "completed": 1993,
+        "errored": 0,
+        "missing": 0
+      },
+      "shuffled": {
+        "planned": 0,
+        "completed": 0,
+        "errored": 0,
+        "missing": 0
+      },
+      "variant": {
+        "planned": 0,
+        "completed": 0,
+        "errored": 0,
+        "missing": 0
+      }
+    },
+    "duplicateRows": 0,
+    "unexpectedRows": 0
+  },
+  "accuracy": 0.7792272955343703,
+  "byType": {
+    "single_choice": {
+      "correct": 1527,
+      "completed": 1954,
+      "accuracy": 0.7814738996929376
+    },
+    "multiple_choice": {
+      "correct": 26,
+      "completed": 39,
+      "accuracy": 0.6666666666666666
+    }
+  },
+  "textAcc": 0.8358,
+  "textN": 1443,
+  "imgAcc": 0.6309,
+  "imgN": 550,
+  "fmt": 0.789764174611139,
+  "layer2": {
+    "overallAvgTotalTokens": 1866.816859006523,
+    "overallAvgOutputTokens": 1209.001003512293,
+    "correctAvgOutputTokens": 766.9993560849967,
+    "incorrectAvgOutputTokens": 2769.065909090909,
+    "reportedReasoningTokens": {
+      "reportedCount": 1993,
+      "unavailableCount": 0,
+      "overallAvg": 1071.1811339688911,
+      "correctAvg": 628.8712169993561
+    },
+    "cotCharLength": {
+      "overallAvg": 2807.339688911189,
+      "correctAvg": 1587.7398583386994
+    }
+  }
+}

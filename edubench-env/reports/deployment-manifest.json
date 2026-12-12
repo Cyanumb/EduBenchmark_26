@@ -1,0 +1,49 @@
+{
+  "generatedAt": "2026-11-24T19:45:00+08:00",
+  "note": "模型部署在 Colab CLI 远程 L4；评测在本地 macOS 通过 SSH 端口转发调用 OpenAI 兼容 API。",
+  "host": {
+    "node": "v22.23.2",
+    "os": "macOS",
+    "edubench": "pi-1.6.0"
+  },
+  "gpu": {
+    "name": "NVIDIA L4",
+    "vramMiB": 23034,
+    "driver": "580.82.07",
+    "cuda": "13.0",
+    "shape": "Colab L4 Standard"
+  },
+  "models": [
+    {
+      "key": "sensenova",
+      "name": "SenseNova-Loop-9B",
+      "hfId": "sensenova/SenseNova-Loop-9B-AWQ",
+      "weights": "sensenova/SenseNova-Loop-9B-AWQ (official AWQ 4-bit)",
+      "quantization": "AWQ 4-bit",
+      "backend": "SGLang (PR #47281, commit c339aa229dcb2c2abf74485cc7163eb19a6a330b)",
+      "launch": "sglang serve --model-path sensenova/SenseNova-Loop-9B-AWQ --host 0.0.0.0 --port 8000 --context-length 16384 --mem-fraction-static 0.85 --tool-call-parser qwen3_coder --reasoning-parser qwen3 --served-model-name sensenova-loop-9b --trust-remote-code",
+      "thinking": "edubench --thinking off；服务端 chat_template_kwargs.enable_thinking=false",
+      "sampling": "temperature=0（EduBench 默认贪心），max_tokens 取自 models.json maxTokens=2048",
+      "vision": "服务端图像输入可用（图片题 prompt_tokens 含 image_tokens），未使用 --disable_vision 之类开关",
+      "vram": "加载后约 21.9 GiB / 23 GiB（KV cache 129,177 tokens, bf16）",
+      "servedModelId": "sensenova-loop-9b",
+      "baseUrl": "http://127.0.0.1:8000/v1"
+    },
+    {
+      "key": "gemma4",
+      "name": "Gemma 4 12B Instruct",
+      "hfId": "google/gemma-4-12B-it-qat-w4a16-ct",
+      "weights": "google/gemma-4-12B-it-qat-w4a16-ct (official QAT W4A16 compressed-tensors)",
+      "quantization": "W4A16 (compressed-tensors, group_size 32)",
+      "backend": "vLLM 0.34.0 (Gemma4UnifiedForConditionalGeneration)",
+      "launch": "vllm serve google/gemma-4-12B-it-qat-w4a16-ct --served-model-name gemma-4-12b-it --host 0.0.0.0 --port 8001 --max-model-len 32768 --gpu-memory-utilization 0.90 --enable-auto-tool-choice --tool-call-parser gemma4 --reasoning-parser gemma4 --chat-template /content/gemma4_strict.jinja --limit-mm-per-prompt '{\"image\": 8}'",
+      "thinking": "edubench --thinking off；Gemma 4 的 thinking 通道由模板 <|think|> 控制，本次关闭",
+      "sampling": "temperature=0（EduBench 默认贪心），max_tokens 取自 models.json maxTokens=2048",
+      "vision": "原生图像输入（12B Unified，编码器无关）；图片题 input tokens 含视觉 patch",
+      "vram": "加载后约 19.1 GiB / 23 GiB（max-model-len 32768, util 0.90）",
+      "servedModelId": "gemma-4-12b-it",
+      "baseUrl": "http://127.0.0.1:8001/v1",
+      "protocolDeviation": "Gemma 4 12B 在 EduBench 系统提示下会用纯文本写 submit_answer(...)、不触发原生 <|tool_call> 协议，导致 20/20 格式失败。适配：在 chat template 的 system 段（工具声明之前）注入仅允许工具调用的强约束指令；工具调用与选项仍由模型自身生成。该偏差已在报告中披露。"
+    }
+  ]
+}
