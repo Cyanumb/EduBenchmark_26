@@ -12,7 +12,7 @@
 
 `pi-1.6.0/` 是上游 `earendil-works/pi` 1.6.0 的功能裁剪快照，**不做升级**：`packages/edubench` 与 `packages/ai` 的模型数据都是针对本项目的定制，跟随上游升级会破坏评测基线。
 
-这个 checkout 的开发历史在分支 `pi-1.6.0-history`（7 个按证据时间重建的提交），`main` 上只保留一次性导入。依据和局限见 [`HISTORY-RECONSTRUCTION.md`](HISTORY-RECONSTRUCTION.md)。
+这个 checkout 的开发历史按证据时间重建后记录在 `main` 的提交里（2026-11-20 起），重建方法与局限见 [`HISTORY-RECONSTRUCTION.md`](HISTORY-RECONSTRUCTION.md)，旁证见 [`evidence/`](evidence/README.md)。
 
 ## 已完成的批次
 
