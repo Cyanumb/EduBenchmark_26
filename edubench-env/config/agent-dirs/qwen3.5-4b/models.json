@@ -1,0 +1,57 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "local-llamacpp": {
+      "name": "Local llama.cpp (127.0.0.1:19102)",
+      "baseUrl": "http://127.0.0.1:19102/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "authHeader": true,
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "supportsUsageInStreaming": true,
+        "supportsStrictMode": false,
+        "maxTokensField": "max_tokens",
+        "requiresThinkingAsText": false,
+        "supportsFinishReason": true,
+        "promptCacheKeyMode": "disabled",
+        "supportsLongCacheRetention": false
+      },
+      "models": [
+        {
+          "id": "qwen3.5-4b",
+          "name": "qwen3.5-4b (llama.cpp, Q4_K_M)",
+          "input": [
+            "text",
+            "image"
+          ],
+          "reasoning": true,
+          "contextWindow": 32768,
+          "maxTokens": 12288,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          },
+          "samplingParams": {
+            "temperature": 0.2,
+            "top_p": 0.95,
+            "top_k": 40,
+            "min_p": 0.05
+          },
+          "compat": {
+            "thinkingFormat": "chat-template",
+            "chatTemplateKwargs": {
+              "enable_thinking": {
+                "$var": "thinking.enabled"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
