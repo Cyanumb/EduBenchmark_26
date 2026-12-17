@@ -26,7 +26,7 @@ const protocol: RunProtocol = {
 	api: "openai-completions",
 	baseUrl: "http://127.0.0.1:1234",
 	thinkingLevel: "high",
-	maxTurns: 1,
+	maxTurns: 3,
 	shuffleSeeds: [101, 202],
 	protocolHash: "run-a",
 	modelConfigSha256: "model-config",
@@ -61,6 +61,9 @@ function completed(
 		score: 1,
 		formatCompliant: true,
 		normalizedAnswer: ["A"],
+		firstTurnCompliant: true,
+		repaired: false,
+		repairKind: "none",
 		usage: { inputTokens: 10, outputTokens: 100, reportedReasoningTokens: 0, cotCharLength: 20 },
 		...changes,
 	};
@@ -105,7 +108,7 @@ describe("benchmark metrics", () => {
 			{ ...b101, status: "error", turns: 1, error: "Provider error" },
 			{ ...c, status: "error", turns: 0, error: "Missing image" },
 			completed(variant, { score: 0, normalizedAnswer: ["B"] }),
-			completed(orphan, { score: 0, formatCompliant: false, normalizedAnswer: [] }),
+			completed(orphan, { score: 0, formatCompliant: false, normalizedAnswer: [], firstTurnCompliant: false }),
 		];
 		const quarantined: QuarantinedRecord[] = [
 			{ recordNumber: 2, id: null, reason: "invalid_json", raw: "{broken" },
@@ -150,6 +153,10 @@ describe("benchmark metrics", () => {
 		});
 		expect(report.layer3).toEqual({
 			formatComplianceRate: 5 / 6,
+			firstTurnComplianceRate: 5 / 6,
+			effectiveSubmissionRate: 5 / 11,
+			repairedCount: 0,
+			repairKinds: { none: 6, no_tool_call: 0, wrong_tool: 0, invalid_choice_labels: 0, length: 0, error: 0 },
 			choiceShuffle: {
 				plannedPairs: 6,
 				matchedPairs: 2,
@@ -218,8 +225,20 @@ describe("benchmark metrics", () => {
 			questions,
 			[],
 			[
-				completed(base, { score: 0, formatCompliant: false, normalizedAnswer: [], usage }),
-				completed(shuffle, { score: 0, formatCompliant: false, normalizedAnswer: [], usage }),
+				completed(base, {
+					score: 0,
+					formatCompliant: false,
+					normalizedAnswer: [],
+					usage,
+					firstTurnCompliant: false,
+				}),
+				completed(shuffle, {
+					score: 0,
+					formatCompliant: false,
+					normalizedAnswer: [],
+					usage,
+					firstTurnCompliant: false,
+				}),
 			],
 		);
 		expect(report.layer2.reportedReasoningTokens).toEqual({

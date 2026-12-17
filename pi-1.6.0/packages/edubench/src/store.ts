@@ -11,10 +11,12 @@ import type {
 	BenchmarkQuestion,
 	QuarantinedRecord,
 	QuarantineReason,
+	RepairKind,
 	RunProtocol,
 	TrialIdentity,
 	TrialObservation,
 } from "./domain/types.ts";
+import { MAX_TRIAL_TURNS } from "./domain/types.ts";
 import { validateQuestionAssets } from "./pi-adapter/assets.ts";
 import { hashRunProtocol } from "./pi-adapter/protocol.ts";
 
@@ -57,7 +59,7 @@ const protocolSchema = Type.Object({
 	baseUrl: Type.String(),
 	modelConfigSha256: shaString,
 	thinkingLevel: Type.String(),
-	maxTurns: Type.Literal(1),
+	maxTurns: Type.Literal(MAX_TRIAL_TURNS),
 	shuffleSeeds: Type.Array(seed, { uniqueItems: true }),
 	trialSelection: Type.Optional(Type.Literal("variant-pairs")),
 	protocolHash: shaString,
@@ -89,13 +91,24 @@ const quarantineSchema = Type.Object({
 	raw: Type.Unknown(),
 	detail: Type.Optional(Type.String()),
 });
+const repairKinds = [
+	"none",
+	"no_tool_call",
+	"wrong_tool",
+	"invalid_choice_labels",
+	"length",
+	"error",
+] as const satisfies readonly RepairKind[];
 const trialStatusSchema = Type.Union([
 	Type.Object({
 		status: Type.Literal("completed"),
-		turns: Type.Literal(1),
+		turns: Type.Union([Type.Literal(1), Type.Literal(2), Type.Literal(3)]),
 		score: Type.Union([Type.Literal(0), Type.Literal(1)]),
 		formatCompliant: Type.Boolean(),
 		normalizedAnswer: Type.Array(Type.String(), { uniqueItems: true }),
+		firstTurnCompliant: Type.Boolean(),
+		repaired: Type.Boolean(),
+		repairKind: Type.Union(repairKinds.map((kind) => Type.Literal(kind))),
 		usage: Type.Object({
 			inputTokens: count,
 			outputTokens: count,
@@ -105,7 +118,7 @@ const trialStatusSchema = Type.Union([
 	}),
 	Type.Object({
 		status: Type.Literal("error"),
-		turns: Type.Union([Type.Literal(0), Type.Literal(1)]),
+		turns: Type.Union([Type.Literal(0), Type.Literal(1), Type.Literal(2), Type.Literal(3)]),
 		error: Type.String(),
 	}),
 ]);
@@ -332,8 +345,20 @@ function decodeTrial(raw: unknown, expected: ReadonlyMap<string, TrialIdentity>)
 		throw new Error(`Invalid trial record for ${raw.trialKey}`);
 	}
 	if (raw.status === "error") return { ...identity, status: raw.status, turns: raw.turns, error: raw.error };
-	const { status, turns, score, formatCompliant, normalizedAnswer, usage } = raw;
-	return { ...identity, status, turns, score, formatCompliant, normalizedAnswer, usage };
+	const { status, turns, score, formatCompliant, normalizedAnswer, firstTurnCompliant, repaired, repairKind, usage } =
+		raw;
+	return {
+		...identity,
+		status,
+		turns,
+		score,
+		formatCompliant,
+		normalizedAnswer,
+		firstTurnCompliant,
+		repaired,
+		repairKind,
+		usage,
+	};
 }
 
 function readLines(text: string, filename: string, allowTornTail: boolean): unknown[] {

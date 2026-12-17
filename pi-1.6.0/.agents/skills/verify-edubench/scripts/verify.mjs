@@ -1,20 +1,29 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
 	appendFile, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile,
 } from "node:fs/promises";
 import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import {
 	startProviderFixture, writeFixtureModelConfig,
 } from "../../../../packages/edubench/test/provider-fixture.ts";
 
 const repo = fileURLToPath(new URL("../../../../", import.meta.url));
-const cli = join(repo, "packages/edubench/bin/edubench");
+const windows = process.platform === "win32";
+// Windows cannot exec the POSIX launcher, so drive the same entry point through Node and its source resolver.
+const command = windows ? process.execPath : join(repo, "packages/edubench/bin/edubench");
+const commandPrefix = windows
+	? [
+			"--import",
+			pathToFileURL(join(repo, "packages/coding-agent/src/experimental/source-resolver.ts")).href,
+			join(repo, "packages/edubench/src/cli.ts"),
+		]
+	: [];
 const { positionals, values } = parseArgs({ allowPositionals: true, options: { out: { type: "string" } } });
 const mode = positionals[0] ?? "all";
 assert(positionals.length < 2 && ["doctor", "live", "perf", "all"].includes(mode), "Use doctor, live, perf or all");
@@ -40,6 +49,10 @@ let bashSent = false;
 
 function kill(child) {
 	if (!children.has(child) || child.pid === undefined) return;
+	if (windows) {
+		spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
+		return;
+	}
 	try {
 		process.kill(-child.pid, "SIGKILL");
 	} catch (error) {
@@ -51,7 +64,7 @@ function start(label, args) {
 	const started = performance.now();
 	let stdout = "";
 	let stderr = "";
-	const child = spawn(cli, args, {
+	const child = spawn(command, [...commandPrefix, ...args], {
 		cwd: tmp,
 		detached: true,
 		env: {
@@ -73,7 +86,7 @@ function start(label, args) {
 		child.on("error", (error) => { stderr += String(error) + "\n"; });
 		child.once("close", (code, signal) => {
 			children.delete(child);
-			complete({ args: [cli, ...args], code, signal, stdout, stderr, milliseconds: performance.now() - started });
+			complete({ args: [command, ...commandPrefix, ...args], code, signal, stdout, stderr, milliseconds: performance.now() - started });
 		});
 	}).then(async (receipt) => {
 		if (evidence) {
@@ -154,21 +167,22 @@ async function inspectRun(directory, expected) {
 	const sessionIds = new Set();
 	for (const trial of trials) {
 		assert.equal(trial.status, "completed", JSON.stringify(trial));
-		assert.equal(trial.turns, 1);
+		assert.ok(trial.turns >= 1 && trial.turns <= 3, "turns must stay within the protocol cap");
 		const native = await readJsonl(join(sessions, trial.trialId + ".jsonl"));
 		assert.equal(native[0].type, "session");
 		assert.equal(typeof native[0].id, "string");
 		sessionIds.add(native[0].id);
 		const messages = native.filter((record) => record.type === "message");
-		assert.equal(messages.filter(({ message }) => message.role === "assistant").length, 1);
+		assert.equal(messages.filter(({ message }) => message.role === "assistant").length, trial.turns);
 	}
 	assert.equal(sessionIds.size, expected);
 	const report = JSON.parse(await readFile(join(directory, "report.json"), "utf8"));
+	const protocol = JSON.parse(await readFile(join(directory, "protocol.json"), "utf8"));
 	assert.equal(report.coverage.complete, true);
 	assert.equal(report.coverage.completed, expected);
 	assert.equal(report.coverage.errored, 0);
 	assert.equal(report.coverage.missing, 0);
-	return { directory, trials, report };
+	return { directory, trials, report, protocol };
 }
 
 function inspectRequests(requests, expected, model, images) {
@@ -216,8 +230,8 @@ async function makeInputs() {
 	const agentsB = join(tmp, modelB);
 	await writeFixtureModelConfig(agentsA, providerA.baseUrl, [modelA]);
 	if (providerB) await writeFixtureModelConfig(agentsB, providerB.baseUrl, [modelB]);
-	const run = (dataset, model, options) => [
-		"run", "--dataset", dataset, "--provider", "fixture", "--model", model, "--thinking", "low",
+	const run = (dataset, model, options, thinking = "high") => [
+		"run", "--dataset", dataset, "--provider", "fixture", "--model", model, "--thinking", thinking,
 		"--agent-dir", model === modelA ? agentsA : agentsB, ...options,
 	];
 	return { providerA, providerB, run };
@@ -252,19 +266,28 @@ async function live({ providerA, providerB, run }) {
 	assert.equal(checkpoint.length, 1);
 	assert.equal(checkpoint[0].status, "completed");
 	kill(initial.child);
-	assert.equal((await initial.result).signal, "SIGKILL");
+	const stopped = await initial.result;
+	assert.notEqual(stopped.code, 0, "The interrupted run must not exit cleanly");
+	if (!windows) assert.equal(stopped.signal, "SIGKILL");
 	crash.release.resolve();
 	crash = null;
 	assert.equal(providerA.requests.length, 2);
 	const checkpointSession = join(firstRun, "sessions", checkpoint[0].trialId + ".jsonl");
 	const checkpointTranscript = await readFile(checkpointSession, "utf8");
 	await writeFile(join(evidence, "interrupted-trials.json"), JSON.stringify(checkpoint, null, 2) + "\n");
-	console.log("run | SIGKILL after one persisted result; second request was in flight");
+	console.log("run | Forced stop after one persisted result; second request was in flight");
 	console.log("resume | Waiting for the CLI to reclaim the stale run lock.");
 
 	const resumed = await execute("resume", run(fixturePath, modelA, ["--resume", firstRun, "--concurrency", "4"]));
 	assert.match(resumed.stdout, /Planned trials 10, pending 9, already complete 1/);
 	const base = await inspectRun(firstRun, 10);
+	assert.equal(base.protocol.thinkingLevel, "high");
+	assert.equal(base.protocol.maxTurns, 3);
+	assert.ok(base.trials.every(({ usage }) => usage.cotCharLength > 0));
+	assert.ok(base.trials.every(({ turns, firstTurnCompliant, repaired }) => turns === 1 && firstTurnCompliant && !repaired));
+	assert.equal(base.report.layer3.firstTurnComplianceRate, 1);
+	assert.equal(base.report.layer3.effectiveSubmissionRate, 1);
+	assert.equal(base.report.layer3.repairedCount, 0);
 	assert.deepEqual(base.trials.find(({ trialKey }) => trialKey === checkpoint[0].trialKey), checkpoint[0]);
 	assert.equal(await readFile(checkpointSession, "utf8"), checkpointTranscript);
 	assert.deepEqual(await readFile(join(firstRun, "dataset-assets", "problem.png")), png);
@@ -289,20 +312,34 @@ async function live({ providerA, providerB, run }) {
 	assert.equal(providerA.requests.length, 11);
 	console.log("resume | Repeating sends 0 requests. Changed seeds rejected.");
 
-	const targetOut = await execute("model-b", run(fixturePath, modelB, ["--out", join(evidence, "model-b"), "--concurrency", "1"]));
+	const targetOut = await execute("model-b", run(fixturePath, modelB, ["--out", join(evidence, "model-b"), "--concurrency", "1", "--tui"], "off"));
 	const target = await inspectRun(directoryFrom(targetOut.stdout), 10);
-	inspectRequests(providerB.requests, 10, modelB, 3);
-	assert.equal(target.trials.filter((row) => !row.formatCompliant).length, 1);
+	assert.equal(target.protocol.thinkingLevel, "off");
+	assert.match(targetOut.stderr, /Live view requires an interactive terminal/);
+	const hasToolResult = ({ body }) => body.messages.some(({ role }) => role === "tool");
+	const repairRequests = providerB.requests.filter(hasToolResult);
+	assert.equal(repairRequests.length, 1);
+	assert.ok(JSON.stringify(repairRequests[0].body.messages).includes("Tool bash not found"));
+	inspectRequests(providerB.requests.filter((request) => !hasToolResult(request)), 10, modelB, 3);
+	assert.equal(providerB.requests.length, 11);
+	assert.equal(target.trials.filter((row) => !row.formatCompliant).length, 0);
+	const rescued = target.trials.filter((row) => row.repaired);
+	assert.equal(rescued.length, 1);
+	assert.equal(rescued[0].turns, 2);
+	assert.equal(rescued[0].repairKind, "wrong_tool");
 	assert.ok(target.trials.every((row) => row.usage.reportedReasoningTokens === null));
 	assert.equal(target.report.layer1.overallAccuracy, 0);
 	assert.equal(target.report.layer2.reportedReasoningTokens.unavailableCount, 3);
-	assert.equal(target.report.layer3.formatComplianceRate, 0.9);
+	assert.equal(target.report.layer3.formatComplianceRate, 1);
+	assert.equal(target.report.layer3.firstTurnComplianceRate, 0.9);
+	assert.equal(target.report.layer3.effectiveSubmissionRate, 1);
+	assert.equal(target.report.layer3.repairedCount, 1);
+	assert.equal(target.report.layer3.repairKinds.wrong_tool, 1);
 	assert.equal(target.report.layer3.variantRobustness.matchedPairs, 1);
-	const rejected = target.trials.find((row) => !row.formatCompliant);
-	const transcript = await readJsonl(join(target.directory, "sessions", rejected.trialId + ".jsonl"));
+	const transcript = await readJsonl(join(target.directory, "sessions", rescued[0].trialId + ".jsonl"));
 	assert.ok(transcript.some(({ message }) => message?.toolName === "bash" && message.isError === true));
-	console.log("run | Model B completed 10; one blocked bash call, reasoning absent.");
-	console.log("wire | Each completed trial used 1 HTTP request. PNG bytes matched on both models.");
+	console.log("run | Model B completed 10; one blocked bash call repaired on the next turn.");
+	console.log("wire | Model A used 1 request per trial; one model B trial used 2. PNG bytes matched on both models.");
 
 	const reports = ["report.json", "report.md"];
 	const originals = await Promise.all(reports.map((name) => readFile(join(firstRun, name), "utf8")));
@@ -316,7 +353,7 @@ async function live({ providerA, providerB, run }) {
 	assert.match(compared.stdout, /Baseline model fixture\/fixture-a\. Candidate model fixture\/fixture-b/);
 	assert.match(compared.stdout, /\| Overall accuracy \| 100\.00% \| 0\.00% \| -100\.00 pp \|/);
 	assert.equal(providerA.requests.length, 11);
-	assert.equal(providerB.requests.length, 10);
+	assert.equal(providerB.requests.length, 11);
 	await writeFile(join(evidence, "comparison.md"), compared.stdout);
 	await writeFile(join(evidence, "live-wire.json"), JSON.stringify({ modelA: providerA.requests, modelB: providerB.requests }, null, 2) + "\n");
 	console.log("report | JSON and Markdown regenerated byte-for-byte.");
@@ -374,9 +411,11 @@ async function perf({ providerA, run }) {
 }
 
 try {
+	const [major, minor] = process.versions.node.split(".").map(Number);
+	assert.ok(major > 22 || (major === 22 && minor >= 19), "Require Node 22.19 or later, found " + process.version);
 	await mkdir(home);
 	const doctor = await execute("doctor", ["--help"]);
-	for (const command of ["validate", "run", "report", "compare"]) assert.ok(doctor.stdout.includes("edubench " + command));
+	for (const subcommand of ["validate", "run", "report", "compare"]) assert.ok(doctor.stdout.includes("edubench " + subcommand));
 	console.log("doctor | Real launcher responds. Node " + process.version + ".");
 	if (mode !== "doctor") {
 		const input = await makeInputs();

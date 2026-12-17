@@ -1,0 +1,46 @@
+{
+  "note": "Captured on the wire by recording-proxy.mjs in the local smoke runs; raw logs stay local.",
+  "models": [
+    {
+      "model": "qwen3.5-2b",
+      "questionId": "official-js2018-math-q10",
+      "chatRequests": 3,
+      "imageParts": 3,
+      "decodedImageBytes": 41310,
+      "mimeTypes": [
+        "image/png"
+      ],
+      "localWireLog": "edubench-env/runs/evidence/qwen3.5-2b/wire.jsonl"
+    },
+    {
+      "model": "qwen3.5-4b",
+      "questionId": "official-js2018-math-q10",
+      "chatRequests": 1,
+      "imageParts": 1,
+      "decodedImageBytes": 13770,
+      "mimeTypes": [
+        "image/png"
+      ],
+      "localWireLog": "edubench-env/runs/evidence/qwen3.5-4b/wire.jsonl"
+    },
+    {
+      "model": "minicpm-v-4.7-1b",
+      "questionId": "official-js2018-math-q10",
+      "chatRequests": 2,
+      "imageParts": 2,
+      "decodedImageBytes": 27540,
+      "mimeTypes": [
+        "image/png"
+      ],
+      "localWireLog": "edubench-env/runs/evidence/minicpm-v-4.7-1b/wire.jsonl"
+    },
+    {
+      "model": "lfm3-vl-2b",
+      "questionId": "official-js2018-math-q10",
+      "chatRequests": 1,
+      "imageParts": 1,
+      "decodedImageBytes": 13770,
+      "localWireLog": "edubench-env/runs/evidence/lfm3-vl-2b/wire.jsonl"
+    }
+  ]
+}

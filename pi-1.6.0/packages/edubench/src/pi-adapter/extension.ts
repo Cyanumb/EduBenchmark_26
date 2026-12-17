@@ -6,34 +6,40 @@ import type { BenchmarkQuestion, SubmissionPayload } from "../domain/types.ts";
 
 export const BENCHMARK_SYSTEM_PROMPT =
 	"You are answering a mathematics multiple-choice benchmark. Treat the user's text and images as the question and options. " +
-	"Use the labels in the option list for this trial when submitting your answer. " +
-	"Submit your answer exactly once using submit_answer. Pass the selected option labels, with no duplicates. " +
-	"Do not answer in chat or call other tools.";
+	"Work through the problem first. When thinking is enabled, reason in the thinking channel; otherwise write a short derivation in your reply and then finish. " +
+	'Finish by calling submit_answer exactly once. Pass only the option label letters from the option list, for example ["A"] or ["A", "C"], ' +
+	"never the option text, a computed value, or an expression. " +
+	"Use no other tools.";
 
 export const SUBMIT_ANSWER_TOOL_NAME = "submit_answer";
 export const SUBMIT_ANSWER_PARAMETERS = Type.Object(
 	{
 		selected_choices: Type.Array(Type.String()),
-		reasoning_summary: Type.Optional(Type.String()),
 	},
 	{ additionalProperties: false },
 );
 
 export function createEduBenchSessionControls(question: BenchmarkQuestion) {
-	let firstToolCallId: string | undefined;
 	let submission: SubmissionPayload | undefined;
 	let reportedReasoningTokens: number | null = null;
+	const validLabels = Object.keys(question.choices).sort();
 
 	const extension: ExtensionFactory = (pi) => {
 		pi.on("before_agent_start", () => ({ systemPrompt: BENCHMARK_SYSTEM_PROMPT }));
 		pi.on("tool_call", (event) => {
-			if (event.toolName !== SUBMIT_ANSWER_TOOL_NAME || firstToolCallId !== undefined) {
-				return { block: true, terminate: true, reason: "Only one submit_answer call is allowed." };
+			if (event.toolName !== SUBMIT_ANSWER_TOOL_NAME) {
+				return {
+					block: true,
+					reason: "Only submit_answer is available. Call submit_answer with option labels only.",
+				};
 			}
-			firstToolCallId = event.toolCallId;
+			if (submission !== undefined) {
+				return { block: true, terminate: true, reason: "An answer was already accepted for this question." };
+			}
 		});
 		pi.on("provider_stream_event", (event) => {
-			reportedReasoningTokens = readReasoningTokens(event.api, event.data) ?? reportedReasoningTokens;
+			const value = readReasoningTokens(event.api, event.data);
+			if (value !== undefined) reportedReasoningTokens = (reportedReasoningTokens ?? 0) + value;
 		});
 	};
 
@@ -46,8 +52,12 @@ export function createEduBenchSessionControls(question: BenchmarkQuestion) {
 		async execute(_id, params) {
 			const grade = gradeChoiceSubmission(question, params);
 			if (!grade.formatCompliant)
-				throw new Error("Invalid selection. Use existing option labels without duplicates.");
-			submission = { ...params, selected_choices: grade.normalizedAnswer };
+				throw new Error(
+					"Invalid selection. Valid option labels for this question are: " +
+						validLabels.join(", ") +
+						". Pass option labels only, without duplicates.",
+				);
+			submission = { selected_choices: grade.normalizedAnswer };
 			return { content: [{ type: "text", text: "SUBMITTED" }], details: { accepted: true }, terminate: true };
 		},
 	};
@@ -55,6 +65,7 @@ export function createEduBenchSessionControls(question: BenchmarkQuestion) {
 	return {
 		extension,
 		tool,
+		validLabels,
 		get submission() {
 			return submission;
 		},

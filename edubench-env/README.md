@@ -43,3 +43,20 @@ SenseNova 走 SGLang（PR #47281，commit `c339aa229dcb2c2abf74485cc7163eb19a6a3
 - Colab 侧 venv 创建与依赖安装（`uv venv` + 源码编译 SGLang/vLLM）没有落盘，步骤记录在 [`reports/00-env-audit.md`](reports/00-env-audit.md)。
 - `gemma4_strict.jinja` 本身没有提交，用 `python3 config/make_template.py <原模板> <输出路径>` 重新生成；注入位置必须在工具声明之前，放在之后不生效。
 - 三组 batch 的 `trials.jsonl` / `sessions/*.jsonl` 体积达数百 MB，未放入本仓库；指标与失败分类见 `reports/`。
+
+## smoke-16 本地循环（2026-11-27）
+
+在 1993 题全量批次之外，新增一轮 16 题高信号探针（`smoke-16`）对四个模型做本地 llama.cpp 冒烟与协议适配验证；同时 `pi-1.6.0/packages/edubench` 升级为三轮修复与双轨合规指标。
+
+| 路径 | 说明 |
+| --- | --- |
+| `config/smoke-16.jsonl`、`config/smoke-16.manifest.json` | 16 题探针集与选取依据（运行时复制到 `data/高考数学题库/smoke-16.jsonl`，图片相对路径才可解析） |
+| `config/agent-dirs/{qwen3.5-2b,qwen3.5-4b,minicpm-v-4.7-1b,lfm3-vl-2b}/` | 四个模型的 Pi 配置（provider `local-llamacpp`，本地端口 19101–19104，maxTokens 12288） |
+| `scripts/smoke/` | 本地冒烟循环、图片载荷取证、补充判分脚本；用法与目录布局见该目录 `README.md` |
+| `reports/SMOKE_LOOP_REPORT.md` | Phase 1–4 执行报告：底座改造、门禁、四模型结果、偏差、全量评测命令 |
+| `reports/smoke-16-summary.md`、`reports/smoke-16-metrics.json` | smoke-16 对比表：有效提交率、首轮合规率、修复归因、思考覆盖 |
+| `reports/rescue-scoring.md`、`reports/rescue-results.json` | 对丢弃试次的补充判分（文本申明协议；不替代工具协议口径） |
+| `reports/smoke-deployment-manifest.json` | 四个模型的权重、SHA256、启动命令、`/props` 探测与 smoke 摘要 |
+| `reports/smoke-evidence/` | 协议探针记录：多模态 `tool_choice` 缺陷、MiniCPM 参数问题、LFM3 运行时要求、图片载荷汇总 |
+
+结果摘要：Qwen3.5-4B 与 LFM3-VL-2B 两种思考模式通过门禁（16/16、有效提交 100%）；Qwen3.5-2B（75%）与 MiniCPM-V 4.7 1B（81.3% / 87.5%）的缺口分别来自 llama.cpp 在多模态请求上忽略 `tool_choice`、以及模型不遵守统一工具协议。原始 run、session 与权重不提交；脚本和报告的重新生成方式见 `scripts/smoke/README.md`。

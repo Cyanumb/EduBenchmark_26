@@ -2,12 +2,24 @@ import { execFile } from "node:child_process";
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import type { TrialObservation } from "../src/domain/types.ts";
 import { type ProviderFixture, startProviderFixture, writeFixtureModelConfig } from "./provider-fixture.ts";
 
-const executable = fileURLToPath(new URL("../bin/edubench", import.meta.url));
+// Windows cannot exec the POSIX launcher, so drive the same entry point through Node and its source resolver.
+const windows = process.platform === "win32";
+const launcher = fileURLToPath(new URL("../bin/edubench", import.meta.url));
+const command = windows ? process.execPath : launcher;
+const commandPrefix = windows
+	? [
+			"--import",
+			pathToFileURL(
+				fileURLToPath(new URL("../../coding-agent/src/experimental/source-resolver.ts", import.meta.url)),
+			).href,
+			fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+		]
+	: [];
 const runOptions = ["--provider", "fixture", "--model", "fixture-a"];
 const single = {
 	schema_version: "1.0.0",
@@ -48,8 +60,8 @@ function cli(
 ): Promise<{ code: number; stdout: string; stderr: string }> {
 	return new Promise((resolve, reject) => {
 		execFile(
-			executable,
-			args,
+			command,
+			[...commandPrefix, ...args],
 			{
 				cwd: root,
 				env: {
@@ -228,7 +240,7 @@ test("resumes only an errored trial and repairs duplicate rows and an interrupte
 	const server = await startProviderFixture((request) => {
 		const content = request.body.messages.find(({ role }) => role === "user")?.content;
 		const userText = typeof content === "string" ? content : content?.map(({ text }) => text ?? "").join("\n");
-		if (userText?.includes(variant.question) && ++variantRequests === 1) return { status: 429 };
+		if (userText?.includes(variant.question) && ++variantRequests <= 3) return { status: 429 };
 		const choice = userText?.match(/^([AB])\. 4$/m)?.[1];
 		if (!choice) throw new Error("Provider did not receive the question choices");
 		return { toolCalls: [{ name: "submit_answer", arguments: { selected_choices: [choice] } }] };
@@ -244,7 +256,7 @@ test("resumes only an errored trial and repairs duplicate rows and an interrupte
 	expect(initial.code, initial.stderr).toBe(1);
 	expect(initial.stderr).toContain("Live view requires an interactive terminal. Using plain output.");
 	expect(initial.stdout).toContain("Planned trials 3");
-	expect(server.requests).toHaveLength(3);
+	expect(server.requests).toHaveLength(5);
 	const runDirectory = await onlyRun(out);
 	const trialsPath = join(runDirectory, "trials.jsonl");
 	const sessions = join(runDirectory, "sessions");
@@ -254,7 +266,7 @@ test("resumes only an errored trial and repairs duplicate rows and an interrupte
 		expect.arrayContaining([
 			expect.objectContaining({ taskKind: "base", status: "completed", score: 1, turns: 1 }),
 			expect.objectContaining({ taskKind: "shuffled", status: "completed", score: 1, turns: 1 }),
-			expect.objectContaining({ taskKind: "variant", status: "error", turns: 1 }),
+			expect.objectContaining({ taskKind: "variant", status: "error", turns: 3 }),
 		]),
 	);
 	const savedProtocol = await readFile(join(runDirectory, "protocol.json"), "utf8");
@@ -273,7 +285,7 @@ test("resumes only an errored trial and repairs duplicate rows and an interrupte
 	]);
 	expect(badResume.code).toBe(1);
 	expect(badResume.stderr).toMatch(/protocol hash mismatch/i);
-	expect(server.requests).toHaveLength(3);
+	expect(server.requests).toHaveLength(5);
 	expect(await trialRows(trialsPath)).toEqual(initialRows);
 
 	const duplicate = initialRows.find(({ taskKind }) => taskKind === "base");
@@ -281,8 +293,8 @@ test("resumes only an errored trial and repairs duplicate rows and an interrupte
 	const resume = [...run, "--resume", runDirectory];
 	const resumed = await cli(resume);
 	expect(resumed.code, resumed.stderr).toBe(0);
-	expect(server.requests).toHaveLength(4);
-	expect(variantRequests).toBe(2);
+	expect(server.requests).toHaveLength(6);
+	expect(variantRequests).toBe(4);
 	const finalRows = await trialRows(trialsPath);
 	expect(finalRows).toHaveLength(3);
 	expect(finalRows.every(({ status }) => status === "completed")).toBe(true);
@@ -298,14 +310,14 @@ test("resumes only an errored trial and repairs duplicate rows and an interrupte
 
 	const unchanged = await cli(resume);
 	expect(unchanged.code, unchanged.stderr).toBe(0);
-	expect(server.requests).toHaveLength(4);
+	expect(server.requests).toHaveLength(6);
 	expect(await trialRows(trialsPath)).toEqual(finalRows);
 
 	await writeFixtureModelConfig(join(root, "agent"), `${server.baseUrl}?route=updated`, ["fixture-a"]);
 	const differentRoute = await cli(resume);
 	expect(differentRoute.code).toBe(1);
 	expect(differentRoute.stderr).toMatch(/protocol hash mismatch/i);
-	expect(server.requests).toHaveLength(4);
+	expect(server.requests).toHaveLength(6);
 
 	const modelPath = join(root, "agent", "models.json");
 	await writeFixtureModelConfig(join(root, "agent"), server.baseUrl, ["fixture-a"]);
@@ -315,7 +327,7 @@ test("resumes only an errored trial and repairs duplicate rows and an interrupte
 	const differentHeader = await cli(resume);
 	expect(differentHeader.code).toBe(1);
 	expect(differentHeader.stderr).toMatch(/protocol hash mismatch/i);
-	expect(server.requests).toHaveLength(4);
+	expect(server.requests).toHaveLength(6);
 
 	const protocolPath = join(runDirectory, "protocol.json");
 	await writeFile(protocolPath, JSON.stringify({ ...JSON.parse(savedProtocol), baseUrl: "http://127.0.0.1:1/v1" }));
@@ -335,7 +347,7 @@ test("resumes only an errored trial and repairs duplicate rows and an interrupte
 	expect(regenerated.code, regenerated.stderr).toBe(0);
 	expect(await readFile(reportJson, "utf8")).toBe(expectedJson);
 	expect(await readFile(reportMarkdown, "utf8")).toBe(expectedMarkdown);
-	expect(server.requests).toHaveLength(4);
+	expect(server.requests).toHaveLength(6);
 }, 35_000);
 
 test("discovers an explicit llama.cpp router and completes without a models.json profile", async () => {

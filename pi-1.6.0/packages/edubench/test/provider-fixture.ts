@@ -13,6 +13,10 @@ export type FixtureRequest = {
 		model: string;
 		messages: FixtureChatMessage[];
 		tools?: { type: string; function: { name: string } }[];
+		max_tokens?: number;
+		max_completion_tokens?: number;
+		tool_choice?: string | { type: string; function: { name: string } };
+		chat_template_kwargs?: Record<string, unknown>;
 	};
 	receivedAt: number;
 	respondedAt?: number;
@@ -25,6 +29,8 @@ export type FixtureReply = {
 	reasoningTokens?: number;
 	delayMs?: number;
 	status?: number;
+	/** Overrides the finish reason, for example "length" to simulate a truncated answer. */
+	finishReason?: "stop" | "tool_calls" | "length";
 };
 
 export type ProviderFixture = {
@@ -123,13 +129,19 @@ export async function writeFixtureModelConfig(
 					baseUrl,
 					api: "openai-completions",
 					apiKey: "fixture-key",
-					models: modelIds.map((id) => ({ id, name: id, input: ["text", "image"], reasoning: true })),
+					models: modelIds.map((id) => ({
+						id,
+						name: id,
+						input: ["text", "image"],
+						reasoning: true,
+						contextWindow: 32768,
+						maxTokens: 8192,
+					})),
 				},
 			},
 		}),
 	);
 }
-
 function sendCompletion(response: ServerResponse, model: string, requestIndex: number, reply: FixtureReply): void {
 	response.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
 	const send = (choices: unknown[], usage?: Record<string, unknown>) => {
@@ -160,7 +172,9 @@ function sendCompletion(response: ServerResponse, model: string, requestIndex: n
 			},
 		]);
 	}
-	send([{ index: 0, delta: {}, finish_reason: reply.toolCalls?.length ? "tool_calls" : "stop" }]);
+	send([
+		{ index: 0, delta: {}, finish_reason: reply.finishReason ?? (reply.toolCalls?.length ? "tool_calls" : "stop") },
+	]);
 	send([], {
 		prompt_tokens: 19,
 		completion_tokens: 11,

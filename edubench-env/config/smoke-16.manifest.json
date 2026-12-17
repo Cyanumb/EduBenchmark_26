@@ -1,0 +1,132 @@
+{
+  "generatedBy": "edubench-env/scripts/smoke/make-smoke16.mjs",
+  "source": "data/高考数学题库/questions.jsonl",
+  "dataset": "data/高考数学题库/smoke-16.jsonl",
+  "sha256": "f17bce4c2dd7045ec87e1968ffb06f0feabce1aacda41f1f2aacb92f4acb37a6",
+  "questionCount": 16,
+  "imageQuestionCount": 7,
+  "maxImages": 14,
+  "counts": {
+    "historical-trap": 3,
+    "text-single": 4,
+    "text-multiple": 3,
+    "image-single": 2,
+    "image-2": 2,
+    "image-4": 2
+  },
+  "selections": [
+    {
+      "id": "shanghai-paper-46aa91147c7a-q10",
+      "category": "historical-trap",
+      "reason": "value_instead_of_label: qwen3.5-2b 01-full recorded selected_choices [\"1<k<3\"] with 297 output tokens.",
+      "images": 0,
+      "type": "single_choice"
+    },
+    {
+      "id": "shanghai-paper-3884a09336d6-q14",
+      "category": "historical-trap",
+      "reason": "option_text_instead_of_label: qwen3.5-2b 01-full recorded selected_choices [\"充分非必要条件\"] with 204 output tokens.",
+      "images": 0,
+      "type": "single_choice"
+    },
+    {
+      "id": "hub-c7cf7b9e2033e9a550",
+      "category": "historical-trap",
+      "reason": "length_truncation: qwen3.5-4b 01-full stopped at 4096 output tokens on this 2-image solid-geometry question.",
+      "images": 1,
+      "type": "single_choice"
+    },
+    {
+      "id": "hub-da29f417afb65bc6e4",
+      "category": "text-single-basic",
+      "reason": "Short text-only single choice (13 chars).",
+      "images": 0,
+      "type": "single_choice"
+    },
+    {
+      "id": "hub-54a713fda584589d43",
+      "category": "text-single-basic",
+      "reason": "Short text-only single choice (14 chars).",
+      "images": 0,
+      "type": "single_choice"
+    },
+    {
+      "id": "shanghai-paper-46aa91147c7a-q12",
+      "category": "text-single-long",
+      "reason": "Longest remaining text-only single choice (391 chars).",
+      "images": 0,
+      "type": "single_choice"
+    },
+    {
+      "id": "web-7bf45c284d9f61a1-q15",
+      "category": "text-single-long",
+      "reason": "Longest remaining text-only single choice (370 chars).",
+      "images": 0,
+      "type": "single_choice"
+    },
+    {
+      "id": "hub-c0bf283334f811451d",
+      "category": "text-multiple-2",
+      "reason": "Two correct labels. 2 labels, 37 chars.",
+      "images": 0,
+      "type": "multiple_choice"
+    },
+    {
+      "id": "xuedao-44faa453694c8dfb6b",
+      "category": "text-multiple-3",
+      "reason": "Three correct labels. 3 labels, 32 chars.",
+      "images": 0,
+      "type": "multiple_choice"
+    },
+    {
+      "id": "web-45df4eee90ab4ba1-q10",
+      "category": "text-multiple-fallback",
+      "reason": "2 labels, 37 chars.",
+      "images": 0,
+      "type": "multiple_choice"
+    },
+    {
+      "id": "official-js2018-math-q10",
+      "category": "image-single",
+      "reason": "One image on a geometry or function question.",
+      "images": 1,
+      "type": "single_choice"
+    },
+    {
+      "id": "web-723bb5e3de44168d-q10",
+      "category": "image-single",
+      "reason": "One image on a geometry or function question.",
+      "images": 1,
+      "type": "single_choice"
+    },
+    {
+      "id": "native-8fac5f56e39dbf62-q4",
+      "category": "image-2-3",
+      "reason": "2 images.",
+      "images": 2,
+      "type": "single_choice"
+    },
+    {
+      "id": "native-expanded-0d34e340492caa1a-q6",
+      "category": "image-2-3",
+      "reason": "2 images.",
+      "images": 2,
+      "type": "single_choice"
+    },
+    {
+      "id": "native-472f364d62f8f1e0-q8",
+      "category": "image-4-14",
+      "reason": "14 images, the widest cases in the bank.",
+      "images": 14,
+      "type": "single_choice"
+    },
+    {
+      "id": "native-expanded-3c6b92ce31d6e5fc-q3",
+      "category": "image-4-14",
+      "reason": "12 images, the widest cases in the bank.",
+      "images": 12,
+      "type": "single_choice"
+    }
+  ],
+  "note": "Stored beside questions.jsonl so img_url and metadata.assets paths resolve. The repository copy lives in edubench-env/config/smoke-16.jsonl; copy it into the extracted bank before running."
+}

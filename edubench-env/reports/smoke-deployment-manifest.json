@@ -1,0 +1,442 @@
+{
+  "generatedBy": "edubench-env/scripts/smoke/gen-manifest.mjs",
+  "generatedAt": "2026-12-17T01:58:15.700Z",
+  "host": "Windows 11, RTX 4060 Laptop 8 GiB, Node v24.12.0",
+  "protocol": {
+    "maxTurns": 3,
+    "thinkingLevels": [
+      "off",
+      "high"
+    ],
+    "contextWindow": 32768,
+    "imageMaxTokens": 1024,
+    "dataset": "edubench-env/config/smoke-16.jsonl"
+  },
+  "models": [
+    {
+      "key": "qwen3.5-2b",
+      "huggingFaceId": "Qwen/Qwen3.5-2B",
+      "weights": {
+        "file": "Qwen3.5-2B-Q4_K_M.gguf",
+        "repo": "unsloth/Qwen3.5-2B-GGUF",
+        "size": 1280835840,
+        "sha256": "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
+        "commit": "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+        "status": "verified",
+        "downloadedAt": "2026-11-23T11:58:52.733Z"
+      },
+      "visionProjector": {
+        "file": "mmproj-F16.gguf",
+        "repo": "unsloth/Qwen3.5-2B-GGUF",
+        "size": 668227264,
+        "sha256": "7035e9cb8d7c6a9681d07eef9a364783e86ea4cd73faab2eabb4f43a101830c7",
+        "commit": "f6d5376be1edb4d416d56da11e5397a961aca8ae",
+        "status": "verified",
+        "downloadedAt": "2026-11-23T12:06:08.726Z"
+      },
+      "runtime": "llama.cpp b11669",
+      "launchCommand": "runtime\\llama-b11669\\bin\\llama-server.exe --model models\\qwen3.5-2b\\Qwen3.5-2B-Q4_K_M.gguf --mmproj models\\qwen3.5-2b\\mmproj-F16.gguf --alias qwen3.5-2b --host 127.0.0.1 --port 19101 --ctx-size 32768 --parallel 1 --n-gpu-layers 99 --batch-size 512 --ubatch-size 128 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --jinja --reasoning-format deepseek --image-max-tokens 1024 --no-mmproj-offload --no-webui",
+      "listen": "http://127.0.0.1:19101/v1",
+      "piAgentDir": "edubench-env/config/agent-dirs/qwen3.5-2b",
+      "modelConfig": {
+        "provider": "local-llamacpp",
+        "api": "openai-completions",
+        "contextWindow": 49152,
+        "maxTokens": 12288,
+        "thinkingKwarg": "enable_thinking"
+      },
+      "probe": {
+        "ctxSize": 49152,
+        "chatTemplateChars": 7816,
+        "templateMentionsTools": true,
+        "servedModels": [
+          "qwen3.5-2b"
+        ],
+        "gpuMemoryUsedMiB": 3622
+      },
+      "smoke": [
+        {
+          "model": "qwen3.5-2b",
+          "runDirectory": "edubench-env/runs/smoke/qwen3.5-2b/off/run-KDK4s4",
+          "planned": 16,
+          "completed": 16,
+          "errored": 0,
+          "missing": 0,
+          "accuracy": 0.5,
+          "formatComplianceRate": 0.75,
+          "firstTurnComplianceRate": 0,
+          "effectiveSubmissionRate": 0.75,
+          "repairedCount": 11,
+          "repairKinds": {
+            "none": 1,
+            "no_tool_call": 9,
+            "wrong_tool": 0,
+            "invalid_choice_labels": 0,
+            "length": 6,
+            "error": 0
+          },
+          "maxTurns": 3,
+          "turns": {
+            "1": 1,
+            "2": 9,
+            "3": 6
+          },
+          "outputTokenMax": 98966,
+          "cotCharCoverage": 0,
+          "reportedReasoningTrials": 0,
+          "ctxSize": 49152,
+          "templateMentionsTools": true
+        },
+        {
+          "model": "qwen3.5-2b",
+          "runDirectory": "edubench-env/runs/smoke/qwen3.5-2b/high/run-V3DR2k",
+          "planned": 16,
+          "completed": 16,
+          "errored": 0,
+          "missing": 0,
+          "accuracy": 0.625,
+          "formatComplianceRate": 0.75,
+          "firstTurnComplianceRate": 0,
+          "effectiveSubmissionRate": 0.75,
+          "repairedCount": 8,
+          "repairKinds": {
+            "none": 4,
+            "no_tool_call": 4,
+            "wrong_tool": 0,
+            "invalid_choice_labels": 0,
+            "length": 8,
+            "error": 0
+          },
+          "maxTurns": 3,
+          "turns": {
+            "1": 4,
+            "2": 2,
+            "3": 10
+          },
+          "outputTokenMax": 98968,
+          "cotCharCoverage": 1,
+          "reportedReasoningTrials": 0,
+          "ctxSize": 49152,
+          "templateMentionsTools": true
+        }
+      ]
+    },
+    {
+      "key": "qwen3.5-4b",
+      "huggingFaceId": "Qwen/Qwen3.5-4B",
+      "weights": {
+        "file": "Qwen3.5-4B-Q4_K_M.gguf",
+        "repo": "unsloth/Qwen3.5-4B-GGUF",
+        "size": 2740937888,
+        "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+        "commit": "e87f176479d0855a907a41277aca2f8ee7a09523",
+        "status": "verified",
+        "provenance": "Pre-existing local copy at models\\qwen3.5-4b (a previous project on this machine). Its sha256 was compared with the Hugging Face LFS hash from the API before copying, so provenance is byte-identical to the published repository file; no bytes were downloaded in this experiment.",
+        "downloadedAt": "2026-11-23T11:12:00.000Z"
+      },
+      "visionProjector": {
+        "file": "mmproj-F16.gguf",
+        "repo": "unsloth/Qwen3.5-4B-GGUF",
+        "size": 672423616,
+        "sha256": "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
+        "commit": "e87f176479d0855a907a41277aca2f8ee7a09523",
+        "status": "verified",
+        "provenance": "Same local copy as the weights; sha256 matches the Hugging Face LFS hash.",
+        "downloadedAt": "2026-11-23T11:12:00.000Z"
+      },
+      "runtime": "llama.cpp b11669",
+      "launchCommand": "runtime\\llama-b11669\\bin\\llama-server.exe --model models\\qwen3.5-4b\\Qwen3.5-4B-Q4_K_M.gguf --mmproj models\\qwen3.5-4b\\mmproj-F16.gguf --alias qwen3.5-4b --host 127.0.0.1 --port 19102 --ctx-size 32768 --parallel 1 --n-gpu-layers 99 --batch-size 512 --ubatch-size 128 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --jinja --reasoning-format deepseek --image-max-tokens 1024 --no-mmproj-offload --no-webui",
+      "listen": "http://127.0.0.1:19102/v1",
+      "piAgentDir": "edubench-env/config/agent-dirs/qwen3.5-4b",
+      "modelConfig": {
+        "provider": "local-llamacpp",
+        "api": "openai-completions",
+        "contextWindow": 32768,
+        "maxTokens": 12288,
+        "thinkingKwarg": "enable_thinking"
+      },
+      "probe": {
+        "ctxSize": 32768,
+        "chatTemplateChars": 7816,
+        "templateMentionsTools": true,
+        "servedModels": [
+          "qwen3.5-4b"
+        ],
+        "gpuMemoryUsedMiB": 5694
+      },
+      "smoke": [
+        {
+          "model": "qwen3.5-4b",
+          "runDirectory": "edubench-env/runs/smoke/qwen3.5-4b/off/run-2nxFnv",
+          "planned": 16,
+          "completed": 16,
+          "errored": 0,
+          "missing": 0,
+          "accuracy": 0.875,
+          "formatComplianceRate": 1,
+          "firstTurnComplianceRate": 0,
+          "effectiveSubmissionRate": 1,
+          "repairedCount": 2,
+          "repairKinds": {
+            "none": 14,
+            "no_tool_call": 1,
+            "wrong_tool": 0,
+            "invalid_choice_labels": 0,
+            "length": 1,
+            "error": 0
+          },
+          "maxTurns": 3,
+          "turns": {
+            "1": 14,
+            "2": 1,
+            "3": 1
+          },
+          "outputTokenMax": 9361,
+          "cotCharCoverage": 0,
+          "reportedReasoningTrials": 0,
+          "ctxSize": 32768,
+          "templateMentionsTools": true
+        },
+        {
+          "model": "qwen3.5-4b",
+          "runDirectory": "edubench-env/runs/smoke/qwen3.5-4b/high/run-apCudm",
+          "planned": 16,
+          "completed": 16,
+          "errored": 0,
+          "missing": 0,
+          "accuracy": 1,
+          "formatComplianceRate": 1,
+          "firstTurnComplianceRate": 0.0625,
+          "effectiveSubmissionRate": 1,
+          "repairedCount": 4,
+          "repairKinds": {
+            "none": 12,
+            "no_tool_call": 1,
+            "wrong_tool": 0,
+            "invalid_choice_labels": 0,
+            "length": 3,
+            "error": 0
+          },
+          "maxTurns": 3,
+          "turns": {
+            "1": 12,
+            "2": 1,
+            "3": 3
+          },
+          "outputTokenMax": 31951,
+          "cotCharCoverage": 1,
+          "reportedReasoningTrials": 0,
+          "ctxSize": 32768,
+          "templateMentionsTools": true
+        }
+      ]
+    },
+    {
+      "key": "minicpm-v-4.7-1b",
+      "huggingFaceId": "openbmb/MiniCPM-V-4.7-1B",
+      "weights": {
+        "file": "MiniCPM-V-4_7-1B-Q4_K_M.gguf",
+        "repo": "openbmb/MiniCPM-V-4.7-1B-gguf",
+        "size": 672003680,
+        "sha256": "f18f594747e5317ab490cff9c06339c9cfb89acbe2f02ebc48a4e167bc23576d",
+        "commit": "e81247fa2eac0d99e43aeac55da199221959af15",
+        "status": "verified",
+        "downloadedAt": "2026-11-27T10:42:18.41Z"
+      },
+      "visionProjector": {
+        "file": "mmproj-model-f16.gguf",
+        "status": "verified",
+        "repo": "openbmb/MiniCPM-V-4.7-1B-gguf",
+        "size": 1110117984,
+        "sha256": "fb9cc047a3cdad5317fd8433a4aeda2d22f00f02ca4bd93b34ad84165b25a900",
+        "downloadedAt": "2026-11-27T19:45:23.1072469+08:00",
+        "commit": "e81247fa2eac0d99e43aeac55da199221959af15"
+      },
+      "runtime": "llama.cpp b11669",
+      "launchCommand": "runtime\\llama-b11669\\bin\\llama-server.exe --model models\\minicpm-v-4.7-1b\\MiniCPM-V-4_7-1B-Q4_K_M.gguf --mmproj models\\minicpm-v-4.7-1b\\mmproj-model-f16.gguf --alias minicpm-v-4.7-1b --host 127.0.0.1 --port 19103 --ctx-size 32768 --parallel 1 --n-gpu-layers 99 --batch-size 512 --ubatch-size 128 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --jinja --reasoning-format deepseek --image-max-tokens 1024 --no-mmproj-offload --no-webui",
+      "listen": "http://127.0.0.1:19103/v1",
+      "piAgentDir": "edubench-env/config/agent-dirs/minicpm-v-4.7-1b",
+      "modelConfig": {
+        "provider": "local-llamacpp",
+        "api": "openai-completions",
+        "contextWindow": 49152,
+        "maxTokens": 12288,
+        "thinkingKwarg": "enable_thinking"
+      },
+      "probe": {
+        "ctxSize": 49152,
+        "chatTemplateChars": 7248,
+        "templateMentionsTools": true,
+        "servedModels": [
+          "minicpm-v-4.7-1b"
+        ],
+        "gpuMemoryUsedMiB": 2887
+      },
+      "smoke": [
+        {
+          "model": "minicpm-v-4.7-1b",
+          "runDirectory": "edubench-env/runs/smoke/minicpm-v-4.7-1b/off/run-XzwGJt",
+          "planned": 16,
+          "completed": 16,
+          "errored": 0,
+          "missing": 0,
+          "accuracy": 0.1875,
+          "formatComplianceRate": 0.8125,
+          "firstTurnComplianceRate": 0,
+          "effectiveSubmissionRate": 0.8125,
+          "repairedCount": 12,
+          "repairKinds": {
+            "none": 1,
+            "no_tool_call": 12,
+            "wrong_tool": 0,
+            "invalid_choice_labels": 0,
+            "length": 3,
+            "error": 0
+          },
+          "maxTurns": 3,
+          "turns": {
+            "1": 1,
+            "2": 9,
+            "3": 6
+          },
+          "outputTokenMax": 14650,
+          "cotCharCoverage": 0,
+          "reportedReasoningTrials": 0,
+          "ctxSize": 49152,
+          "templateMentionsTools": true
+        },
+        {
+          "model": "minicpm-v-4.7-1b",
+          "runDirectory": "edubench-env/runs/smoke/minicpm-v-4.7-1b/high/run-jcZrGJ",
+          "planned": 16,
+          "completed": 16,
+          "errored": 0,
+          "missing": 0,
+          "accuracy": 0.125,
+          "formatComplianceRate": 0.875,
+          "firstTurnComplianceRate": 0,
+          "effectiveSubmissionRate": 0.875,
+          "repairedCount": 13,
+          "repairKinds": {
+            "none": 1,
+            "no_tool_call": 12,
+            "wrong_tool": 0,
+            "invalid_choice_labels": 1,
+            "length": 2,
+            "error": 0
+          },
+          "maxTurns": 3,
+          "turns": {
+            "1": 1,
+            "2": 13,
+            "3": 2
+          },
+          "outputTokenMax": 12366,
+          "cotCharCoverage": 0,
+          "reportedReasoningTrials": 0,
+          "ctxSize": 49152,
+          "templateMentionsTools": true
+        }
+      ]
+    },
+    {
+      "key": "lfm3-vl-2b",
+      "huggingFaceId": "LiquidAI/LFM3-VL-2B",
+      "weights": {
+        "file": "LFM3-VL-2B-Q4_K_M.gguf",
+        "commit": "1add221a5ea6c047fcf1eaaf2d247939d7cf8849",
+        "sha256": "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb",
+        "repo": "LiquidAI/LFM3-VL-2B-GGUF",
+        "size": 1099627808,
+        "status": "verified",
+        "downloadedAt": "2026-11-27T19:49:06.9991262+08:00"
+      },
+      "visionProjector": {
+        "file": "mmproj-LFM3-VL-2B-F16.gguf",
+        "commit": "1add221a5ea6c047fcf1eaaf2d247939d7cf8849",
+        "sha256": "1d8e6e58eefc093e09d6332f081516e1ddbd5b35cfca7f35463fb270db230b1e",
+        "repo": "LiquidAI/LFM3-VL-2B-GGUF",
+        "size": 378996032,
+        "status": "verified",
+        "downloadedAt": "2026-11-27T19:49:49.4202954+08:00"
+      },
+      "runtime": "llama.cpp b12088",
+      "launchCommand": "runtime\\llama-b12088\\llama-server.exe --model models\\lfm3-vl-2b\\LFM3-VL-2B-Q4_K_M.gguf --mmproj models\\lfm3-vl-2b\\mmproj-LFM3-VL-2B-F16.gguf --alias lfm3-vl-2b --host 127.0.0.1 --port 19104 --ctx-size 32768 --parallel 1 --n-gpu-layers 99 --batch-size 512 --ubatch-size 128 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on --jinja --reasoning-format deepseek --image-max-tokens 1024 --no-mmproj-offload --no-webui",
+      "listen": "http://127.0.0.1:19104/v1",
+      "piAgentDir": "edubench-env/config/agent-dirs/lfm3-vl-2b",
+      "modelConfig": {
+        "provider": "local-llamacpp",
+        "api": "openai-completions",
+        "contextWindow": 49152,
+        "maxTokens": 12288,
+        "thinkingKwarg": "enable_thinking"
+      },
+      "probe": null,
+      "smoke": [
+        {
+          "model": "lfm3-vl-2b",
+          "runDirectory": "edubench-env/runs/smoke/lfm3-vl-2b/off/run-JPzKsR",
+          "planned": 16,
+          "completed": 16,
+          "errored": 0,
+          "missing": 0,
+          "accuracy": 0.5625,
+          "formatComplianceRate": 1,
+          "firstTurnComplianceRate": 0.9375,
+          "effectiveSubmissionRate": 1,
+          "repairedCount": 1,
+          "repairKinds": {
+            "none": 15,
+            "no_tool_call": 1,
+            "wrong_tool": 0,
+            "invalid_choice_labels": 0,
+            "length": 0,
+            "error": 0
+          },
+          "maxTurns": 3,
+          "turns": {
+            "1": 15,
+            "2": 1
+          },
+          "outputTokenMax": 3976,
+          "cotCharCoverage": 0,
+          "reportedReasoningTrials": 0,
+          "ctxSize": null,
+          "templateMentionsTools": null
+        },
+        {
+          "model": "lfm3-vl-2b",
+          "runDirectory": "edubench-env/runs/smoke/lfm3-vl-2b/high/run-yCJ5yg",
+          "planned": 16,
+          "completed": 16,
+          "errored": 0,
+          "missing": 0,
+          "accuracy": 0.8125,
+          "formatComplianceRate": 1,
+          "firstTurnComplianceRate": 0.3125,
+          "effectiveSubmissionRate": 1,
+          "repairedCount": 11,
+          "repairKinds": {
+            "none": 5,
+            "no_tool_call": 10,
+            "wrong_tool": 0,
+            "invalid_choice_labels": 0,
+            "length": 1,
+            "error": 0
+          },
+          "maxTurns": 3,
+          "turns": {
+            "1": 5,
+            "2": 10,
+            "3": 1
+          },
+          "outputTokenMax": 17974,
+          "cotCharCoverage": 1,
+          "reportedReasoningTrials": 0,
+          "ctxSize": null,
+          "templateMentionsTools": null
+        }
+      ]
+    }
+  ]
+}

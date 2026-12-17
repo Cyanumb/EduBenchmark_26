@@ -1,6 +1,6 @@
 # Run the EduBench mathematics benchmark
 
-EduBench runs Gaokao single-choice and multiple-choice questions through one Pi inference per trial. It compares original answers, shuffled options, and variants linked by `metadata.extensions.variant_of`.
+EduBench runs Gaokao single-choice and multiple-choice questions through at most three Pi inferences per trial: one answer attempt and up to two repair rounds. It compares original answers, shuffled options, and variants linked by `metadata.extensions.variant_of`.
 
 [中文用户手册](docs/user-guide.md) · [Agent 执行与验证指南](docs/agent-guide.md)
 
@@ -39,7 +39,9 @@ On Windows, invoke `node --import ./packages/coding-agent/src/experimental/sourc
 
 To measure wording robustness, run a combined dataset with `--variant-pairs`. EduBench runs each linked original and each variant once in the original option order. This mode rejects missing original links and cannot be combined with `--shuffle-seeds`. Read the two paired accuracies and the original-minus-variant score delta in `layer3.variantRobustness`.
 
-The command prints a run directory under `--out`. It saves the run protocol, a dataset snapshot and image copies, quarantined records, the incremental `trials.jsonl` log, and Pi session files under `sessions/`. It writes `report.json` and `report.md` when the run finishes. A run exits with status 1 when trials fail or coverage is incomplete. A completed model response that violates the answer format is scored as incorrect and counted as a completed trial.
+The command prints a run directory under `--out`. It saves the run protocol, a dataset snapshot and image copies, quarantined records, the incremental `trials.jsonl` log, and Pi session files under `sessions/`. It writes `report.json` and `report.md` when the run finishes. A run exits with status 1 when trials fail or coverage is incomplete.
+
+Each trial allows up to three inferences (`protocol.json` records `maxTurns: 3`). When a response writes no submission, submits invalid labels, is cut off at the output limit, or the provider returns a transient error, EduBench sends a repair message in the same session. A `length` stop also doubles the next request's output budget and drops the truncated turn from the request context; the third inference is sent with `tool_choice: "required"`, and after repeated `length` stops that request also disables the reasoning channel. A trial that still has no valid submission after three inferences is recorded as completed with `formatCompliant: false` and scores 0. Visible answer text no longer zeroes a trial; it clears `firstTurnCompliant` instead.
 
 Pass the run directory to `--resume`. Supply the same dataset and model. Omitted thinking, seed, and variant-pair flags use the saved values. You can change the concurrency.
 
@@ -73,6 +75,6 @@ packages/edubench/bin/edubench compare \
 
 The comparison prints Markdown with candidate-minus-baseline deltas. It rejects protocol differences that could change the benchmark. Use `--allow-protocol-mismatch` only when you intend to show the reported differences alongside the deltas.
 
-Read the coverage rows before interpreting scores. Accuracy excludes errored and missing trials. Paired accuracy uses pairs for which both trials completed. Reasoning token averages use only values explicitly reported by the provider, including zero.
+Read the coverage rows before interpreting scores. Accuracy excludes errored and missing trials. Paired accuracy uses pairs for which both trials completed. Reasoning token averages use only values explicitly reported by the provider, including zero. Layer 3 reports `formatComplianceRate` (valid final submission over completed trials), `firstTurnComplianceRate` (one inference, no visible text, one submission), `effectiveSubmissionRate` (valid submission over planned trials), `repairedCount`, and `repairKinds`. Each trial row records `turns`, `firstTurnCompliant`, `repaired`, and `repairKind`, and usage sums every inference in the trial.
 
 To inspect a trial in Pi's HTML viewer, export its native session with `./pi-test.sh --offline --export <session.jsonl> <output.html>`. To exercise the CLI without real model credentials, follow the [project verification skill](../../.agents/skills/verify-edubench/SKILL.md).
