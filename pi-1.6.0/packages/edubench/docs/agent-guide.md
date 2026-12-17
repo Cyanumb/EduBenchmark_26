@@ -45,7 +45,7 @@ node .agents/skills/verify-edubench/scripts/verify.mjs doctor
 node .agents/skills/verify-edubench/scripts/verify.mjs live
 ```
 
-`doctor` 通过真实启动脚本检查帮助命令。`live` 在独立配置下启动回环模型桩，执行校验、中断、续跑、报告重建和模型比较。脚本会终止自己启动的测试批次，然后验证续跑。需要性能验收时执行 `perf`，需要两类验证都跑时执行 `all`。
+`doctor` 检查 Node 版本（≥22.19），并通过真实启动脚本检查帮助命令。`live` 在独立配置下启动回环模型桩，执行校验、中断、续跑、报告重建和模型比较。脚本会终止自己启动的测试批次，然后验证续跑。需要性能验收时执行 `perf`，需要两类验证都跑时执行 `all`。
 
 默认将证据写入 `.artifacts/verify-edubench/run-*`。如需指定位置，传 `--out <new-directory>`，其父目录须存在。按[项目验证技能](../../../.agents/skills/verify-edubench/SKILL.md)的验收步骤检查 `commands.jsonl`、相应 stdout 和 stderr 日志、模型桩请求记录及 `cleanup.json`。TUI 验收还要按[交互验证步骤](../../../.agents/skills/verify-edubench/features/run-and-resume.md)单独驱动终端。
 
@@ -54,10 +54,12 @@ node .agents/skills/verify-edubench/scripts/verify.mjs live
 | 证据 | 判定 |
 | --- | --- |
 | CLI 退出码与 `report.json` 的 `coverage` | 跑批完整时退出码为 `0` 且 `coverage.complete` 为真。失败或缺失时报告对应计数。格式不合规的回答属于已完成试次，得分为零。 |
-| `trials.jsonl` 和 `sessions/` | 检查日志中的唯一 `trialKey`、结果和错误。若有 `sessions/<trialId>.jsonl`，用它核对模型消息。试次在请求前失败时，可能没有原生会话。 |
+| `trials.jsonl` 和 `sessions/` | 检查日志中的唯一 `trialKey`、结果和错误。若有 `sessions/<trialId>.jsonl`，用它核对模型消息。试次在请求前失败时，可能没有原生会话。每轮修复都会增加 `turns` 并追加一条 assistant 消息；`repaired` 表示最终有效提交来自修复轮。 |
 | `report --run-dir` | 批次结束后从已有快照与日志重建。验证重建一致性时，用模型桩生成的独立批次做逐字节对照。 |
 | `compare` | 保留基准与候选双方的报告和比较 stdout。先核对覆盖，再解释候选减基准。请求明确需要查看不兼容批次时，使用 `--allow-protocol-mismatch` 并披露差异字段。 |
 | `layer3.variantRobustness` | 对交付题集核对 200 条 `base` 和 200 条 `variant` 试次。两边都完成的配对计入 `matchedPairs` 和 `scoreDelta`。 |
+
+Layer 3 同时给出 `formatComplianceRate`、`firstTurnComplianceRate`、`effectiveSubmissionRate`、`repairedCount` 与 `repairKinds`。汇报时把首轮合规率与有效提交率分开说明，并注明修复轮次。
 
 退出码 `1` 也可能来自参数、认证或协议校验。先查 stderr，再根据目录和日志判断是否已经开始推理。
 

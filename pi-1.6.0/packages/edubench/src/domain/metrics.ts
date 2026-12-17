@@ -4,6 +4,7 @@ import type {
 	ChoiceQuestionType,
 	QuarantinedRecord,
 	QuarantineReason,
+	RepairKind,
 	RunProtocol,
 	TrialIdentity,
 	TrialObservation,
@@ -80,7 +81,15 @@ export type BenchmarkReport = {
 		};
 	};
 	readonly layer3: {
+		/** Completed trials whose final submission used valid labels. */
 		readonly formatComplianceRate: number | null;
+		/** Completed trials answered correctly on one inference with no visible answer text. */
+		readonly firstTurnComplianceRate: number | null;
+		/** Planned trials that ended with a valid submission. */
+		readonly effectiveSubmissionRate: number | null;
+		/** Completed trials rescued by a repair round. */
+		readonly repairedCount: number;
+		readonly repairKinds: Readonly<Record<RepairKind, number>>;
 		readonly choiceShuffle: PairMetrics & {
 			readonly baseAccuracy: number | null;
 			readonly shuffledAccuracy: number | null;
@@ -142,7 +151,10 @@ export function computeBenchmarkReport(
 	const selected = selectTrialQuestions(questions, protocol.trialSelection);
 	const planned = planBenchmarkTrials(selected, protocol.shuffleSeeds);
 	const { observations, duplicateRows, unexpectedRows } = indexObservations(planned, trials);
-	const { totals, byTaskKind, compliant } = countCoverage(planned, observations);
+	const { totals, byTaskKind, compliant, firstTurnCompliant, repaired, repairKinds } = countCoverage(
+		planned,
+		observations,
+	);
 	const { layer1, layer2 } = computeBaseMetrics(selected, observations);
 	return {
 		protocol,
@@ -158,6 +170,10 @@ export function computeBenchmarkReport(
 		layer2,
 		layer3: {
 			formatComplianceRate: average(compliant, totals.completed),
+			firstTurnComplianceRate: average(firstTurnCompliant, totals.completed),
+			effectiveSubmissionRate: average(compliant, totals.planned),
+			repairedCount: repaired,
+			repairKinds,
 			...computePairedMetrics(selected, planned, observations),
 		},
 	};
@@ -203,7 +219,17 @@ function emptyCoverage(): CoverageCounts {
 function countCoverage(planned: readonly TrialIdentity[], observations: ObservationIndex) {
 	const totals = emptyCoverage();
 	const byTaskKind = { base: emptyCoverage(), shuffled: emptyCoverage(), variant: emptyCoverage() };
+	const repairKinds: Record<RepairKind, number> = {
+		none: 0,
+		no_tool_call: 0,
+		wrong_tool: 0,
+		invalid_choice_labels: 0,
+		length: 0,
+		error: 0,
+	};
 	let compliant = 0;
+	let firstTurnCompliant = 0;
+	let repaired = 0;
 	for (const trial of planned) {
 		const observation = observations.get(trial.trialKey);
 		const counts = byTaskKind[trial.taskKind];
@@ -213,9 +239,13 @@ function countCoverage(planned: readonly TrialIdentity[], observations: Observat
 			observation?.status === "completed" ? "completed" : observation?.status === "error" ? "errored" : "missing";
 		counts[outcome]++;
 		totals[outcome]++;
-		if (observation?.status === "completed" && observation.formatCompliant) compliant++;
+		if (observation?.status !== "completed") continue;
+		if (observation.formatCompliant) compliant++;
+		if (observation.firstTurnCompliant) firstTurnCompliant++;
+		if (observation.repaired) repaired++;
+		repairKinds[observation.repairKind]++;
 	}
-	return { totals, byTaskKind, compliant };
+	return { totals, byTaskKind, compliant, firstTurnCompliant, repaired, repairKinds };
 }
 
 function summarizeQuarantine(records: readonly QuarantinedRecord[]): BenchmarkReport["quarantine"] {

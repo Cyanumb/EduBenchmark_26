@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Api, Model, ProviderHeaders } from "@earendil-works/pi-ai";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import type { RunProtocol } from "../domain/types.ts";
+import { MAX_TRIAL_TURNS } from "../domain/types.ts";
 import { BENCHMARK_SYSTEM_PROMPT, SUBMIT_ANSWER_PARAMETERS, SUBMIT_ANSWER_TOOL_NAME } from "./extension.ts";
 
 type RunProtocolInput = Pick<
@@ -45,7 +46,7 @@ export function createRunProtocol(input: RunProtocolInput): RunProtocol {
 		baseUrl: endpoint.href,
 		modelConfigSha256,
 		thinkingLevel: input.thinkingLevel,
-		maxTurns: 1,
+		maxTurns: MAX_TRIAL_TURNS,
 		shuffleSeeds: Object.freeze([...input.shuffleSeeds]),
 		...(input.trialSelection === undefined ? {} : { trialSelection: input.trialSelection }),
 	} satisfies Omit<RunProtocol, "protocolHash">;

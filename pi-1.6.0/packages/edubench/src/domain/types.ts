@@ -53,8 +53,15 @@ export type ShuffledTrialQuestion = {
 
 export type SubmissionPayload = {
 	readonly selected_choices: readonly string[];
-	readonly reasoning_summary?: string;
 };
+
+/** Why a trial needed more than one inference. "none" marks a first-turn answer. */
+export type RepairKind = "none" | "no_tool_call" | "wrong_tool" | "invalid_choice_labels" | "length" | "error";
+
+/** Inferences allowed per trial: one answer attempt plus two repair rounds. */
+export const MAX_TRIAL_TURNS = 3;
+export type TrialTurns = 1 | 2 | 3;
+export type ErrorTrialTurns = 0 | 1 | 2 | 3;
 
 export type GradeResult = {
 	readonly score: 0 | 1;
@@ -80,8 +87,17 @@ export type TrialIdentity = {
 
 export type TrialObservation = TrialIdentity &
 	(
-		| ({ readonly status: "completed"; readonly turns: 1; readonly usage: TrialUsage } & GradeResult)
-		| { readonly status: "error"; readonly turns: 0 | 1; readonly error: string }
+		| ({
+				readonly status: "completed";
+				readonly turns: TrialTurns;
+				readonly usage: TrialUsage;
+				/** True only when one inference answered correctly with no visible answer text and one submission. */
+				readonly firstTurnCompliant: boolean;
+				/** True when a repair round rescued a valid submission. */
+				readonly repaired: boolean;
+				readonly repairKind: RepairKind;
+		  } & GradeResult)
+		| { readonly status: "error"; readonly turns: ErrorTrialTurns; readonly error: string }
 	);
 
 export type RunProtocol = {
@@ -97,7 +113,7 @@ export type RunProtocol = {
 	readonly baseUrl: string;
 	readonly modelConfigSha256: string;
 	readonly thinkingLevel: string;
-	readonly maxTurns: 1;
+	readonly maxTurns: typeof MAX_TRIAL_TURNS;
 	readonly shuffleSeeds: readonly number[];
 	readonly trialSelection?: "variant-pairs";
 	readonly protocolHash: string;

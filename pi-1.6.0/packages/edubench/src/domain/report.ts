@@ -152,6 +152,15 @@ export function formatMarkdownReport(report: BenchmarkReport): string {
 		"## Layer 3. Reliability and robustness",
 		"",
 		`Format compliance is ${displayValue(layer3.formatComplianceRate, "rate")} across completed trials.`,
+		`First-turn compliance is ${displayValue(layer3.firstTurnComplianceRate, "rate")} across completed trials.`,
+		`Effective submission is ${displayValue(layer3.effectiveSubmissionRate, "rate")} of planned trials, with ` +
+			`${layer3.repairedCount} trials rescued by a repair round.`,
+		"",
+		"| Repair kind | Completed trials |",
+		"| --- | ---: |",
+		...Object.entries(layer3.repairKinds)
+			.filter(([, count]) => count > 0)
+			.map(([kind, count]) => row(kind, count)),
 		"",
 		"| Metric | Choice shuffle | Variant |",
 		"| --- | ---: | ---: |",
@@ -309,6 +318,8 @@ function metricsByName(report: BenchmarkReport): Map<string, Metric> {
 	});
 	add(3, "rate", {
 		"Format compliance": layer3.formatComplianceRate,
+		"First-turn compliance": layer3.firstTurnComplianceRate,
+		"Effective submission": layer3.effectiveSubmissionRate,
 		"Shuffle original accuracy": choiceShuffle.baseAccuracy,
 		"Shuffled accuracy": choiceShuffle.shuffledAccuracy,
 		"Shuffle accuracy loss": choiceShuffle.accuracyDelta,
@@ -322,6 +333,7 @@ function metricsByName(report: BenchmarkReport): Map<string, Metric> {
 		"Shuffled completed pairs": choiceShuffle.matchedPairs,
 		"Shuffled answer flips": choiceShuffle.flipCount,
 		"Variant completed pairs": variantRobustness.matchedPairs,
+		"Repaired trials": layer3.repairedCount,
 	});
 	return metrics;
 }
