@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { parseBlindDataset, parseGoldDataset } from "../src/text-eval/blind.ts";
 import { fillAnswersMatch } from "../src/text-eval/fill-blank.ts";
@@ -10,18 +10,11 @@ import { validatePredictionsSemantics } from "../src/text-eval/score.ts";
 import type { PredictionsDocument } from "../src/text-eval/types.ts";
 import { completionOf, fillQuestion, multipleQuestion, singleQuestion, startMockServer } from "./text-fixtures.ts";
 
-const windows = process.platform === "win32";
-const launcher = fileURLToPath(new URL("../bin/edubench", import.meta.url));
-const command = windows ? process.execPath : launcher;
-const commandPrefix = windows
-	? [
-			"--import",
-			pathToFileURL(
-				fileURLToPath(new URL("../../coding-agent/src/experimental/source-resolver.ts", import.meta.url)),
-			).href,
-			fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
-		]
-	: [];
+// Invoke the standalone text-only CLI entry so this regression suite works both in the full
+// monorepo and in the trimmed Qwen3.5 evaluation kit (which does not ship legacy Pi packages).
+const launcher = fileURLToPath(new URL("../src/text-eval/standalone-cli.ts", import.meta.url));
+const command = process.execPath;
+const commandPrefix = [launcher];
 
 let root: string;
 let server: Awaited<ReturnType<typeof startMockServer>> | undefined;
