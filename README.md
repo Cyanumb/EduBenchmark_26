@@ -1,5 +1,7 @@
 # EduBenchmark_26
 
+> **Qwen3.5 全家族（0.8B / 2B / 4B / 9B / 27B）评测环境交付入口（给其他组员 / AI Agent）**：请先阅读 [`qwen35-eval-kit/AGENT_DELIVERY_README.md`](qwen35-eval-kit/AGENT_DELIVERY_README.md)，其中包含多尺寸预设、非思考模型兼容说明（如 Qwen2.5-7B-Instruct）、盲题/金标拆分、`/props` 校验、preflight、正式 Off/High 评测、断点续跑、封卷与离线评分完整命令。脚本与配置位于 [`qwen35-eval-kit/`](qwen35-eval-kit/)，对应独立交付包与分支为 `feat/qwen35-eval-env`。
+
 高考数学选择题评测环境的完整快照：题库、定制版 Pi 执行框架、以及在 Colab L4 上跑完的三组评测的配置与记录。
 
 ## 仓库内容

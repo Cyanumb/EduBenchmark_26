@@ -1,0 +1,536 @@
+{
+  "schemaVersion": "1.0.0",
+  "kind": "qwen35-family-presets-v1",
+  "description": "General multi-size presets for evaluating the Qwen3.5 family (0.8B/2B/4B/9B/27B) with the text-only blind evaluation framework, plus non-thinking model compatibility notes. All GPU/VRAM numbers are planning estimates only: verify against real /props, nvidia-smi and the first preflight/dev run on your own host.",
+  "frozen_reference": {
+    "protocol_version": "text-predictions-v1",
+    "run_protocol_version": "text-run-v2",
+    "prompt_version": "text-prompt-v3",
+    "recovery_version": "text-recover-v7",
+    "fill_rule": "fill-width-trim-v1",
+    "math_mode": "off",
+    "note": "The framework versions above are read from the repository; this preset file never contains model weights or answer keys."
+  },
+  "defaults": {
+    "backend": {
+      "n_gpu_layers": 99,
+      "cache_type_k": "q8_0",
+      "cache_type_v": "q8_0",
+      "flash_attn": "on",
+      "jinja": true,
+      "reasoning_format": "deepseek",
+      "no_webui": true,
+      "metrics": true,
+      "kv_unified": false,
+      "mmproj": false,
+      "note": "Always start llama-server with --jinja and text-only server flags. NEVER pass --mmproj; modalities.vision must be false in /props. With non-unified KV, n_ctx per slot = ctx_total / parallel, so pass --ctx-size (ctx_per_slot * parallel)."
+    },
+    "max_tokens_default": 12288,
+    "prompt_reserve_tokens": 4096,
+    "min_ctx_per_slot": 16384,
+    "ctx_per_slot_default": 16384,
+    "batch_size_default": 512,
+    "ubatch_size_default": 128,
+    "parallel_default": 1,
+    "host": "127.0.0.1",
+    "port": 19301,
+    "retry_backoff_ms": 200,
+    "timeout_ms_default": 600000,
+    "server_start_timeout_ms_default": 300000,
+    "sampling_default": "frozen_b",
+    "vram_profile_keys": [
+      "8",
+      "16",
+      "24",
+      "48",
+      "80"
+    ],
+    "note": "ctx_per_slot must satisfy n_ctx >= max_tokens + 4096 (the formal-test client hard check). With max_tokens=12288 the minimum per-slot context is 16384. The same budget is used for Off and High so the only controlled variable is chat_template_kwargs.enable_thinking."
+  },
+  "sampling_presets": {
+    "frozen_b": {
+      "label": "Frozen Config B (Qwen3.5 Off/High single-variable comparison)",
+      "temperature": 1,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 1.5,
+      "frequency_penalty": 0,
+      "repeat_penalty": 1,
+      "repeat_last_n": 64,
+      "scope": "Default for strict Off vs High comparisons and for any run whose numbers will be compared with the project's frozen Config B baselines. Keep identical across compared runs."
+    },
+    "official_off": {
+      "label": "Candidate O: Qwen official text Non-thinking recommendation (Off-only optional)",
+      "temperature": 1,
+      "top_p": 1,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 2,
+      "frequency_penalty": 0,
+      "repeat_penalty": 1,
+      "repeat_last_n": 64,
+      "scope": "Optional Off-only candidate recorded in the project's bench configs as candidate O. Fix it before the run; do not merge results with frozen_b runs and disclose the sampling difference."
+    },
+    "non_thinking": {
+      "label": "Non-thinking model example (e.g. Qwen2.5-7B-Instruct)",
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 0,
+      "frequency_penalty": 0,
+      "repeat_penalty": 1,
+      "repeat_last_n": 64,
+      "ranges": {
+        "temperature": [0.2, 0.7],
+        "top_p": [0.8, 0.95],
+        "presence_penalty": [0, 0]
+      },
+      "scope": "Only for non-thinking models. Do NOT copy Qwen3.5 frozen_b strong presence penalty (1.5) onto non-thinking models. Prefer the model's official card and freeze one setting for all compared runs."
+    }
+  },
+  "models": {
+    "qwen3.5-0.8b": {
+      "display_name": "Qwen3.5 0.8B",
+      "model_id": "qwen3.5-0.8b",
+      "version_prefix": "Qwen3.5-0.8B-Q4_K_M",
+      "quant_reference": "Q4_K_M",
+      "weights_gib_estimate": 0.55,
+      "thinking_supported": true,
+      "allowed_thinking_modes": [
+        "off",
+        "high"
+      ],
+      "max_tokens_default": 12288,
+      "ctx_per_slot_default": 16384,
+      "timeout_ms": 180000,
+      "server_start_timeout_ms": 180000,
+      "default_profile": "24",
+      "profiles": {
+        "8": {
+          "parallel": 8,
+          "ctx_per_slot": 16384,
+          "ctx_total": 131072,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 1.6,
+          "feasibility": "recommended",
+          "note": "Small weights; concurrency is mostly CPU/GPU overhead bound. Start at np=4-8 if the card also drives a desktop."
+        },
+        "16": {
+          "parallel": 8,
+          "ctx_per_slot": 16384,
+          "ctx_total": 131072,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 1.8,
+          "feasibility": "recommended",
+          "note": "Sub-linear scaling beyond ~8 slots is common for a 0.8B model."
+        },
+        "24": {
+          "parallel": 16,
+          "ctx_per_slot": 16384,
+          "ctx_total": 262144,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 2.4,
+          "feasibility": "recommended",
+          "note": "Verify throughput gain over np=8 on a small dev sample before the full test run."
+        },
+        "48": {
+          "parallel": 16,
+          "ctx_per_slot": 16384,
+          "ctx_total": 262144,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 2.8,
+          "feasibility": "recommended",
+          "note": "Higher parallel may be CPU-bound; scale cautiously with preflight."
+        },
+        "80": {
+          "parallel": 16,
+          "ctx_per_slot": 16384,
+          "ctx_total": 262144,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 2.8,
+          "feasibility": "recommended",
+          "note": "Same as 48GB; bandwidth/host limits usually dominate."
+        }
+      }
+    },
+    "qwen3.5-2b": {
+      "display_name": "Qwen3.5 2B",
+      "model_id": "qwen3.5-2b",
+      "version_prefix": "Qwen3.5-2B-Q4_K_M",
+      "quant_reference": "Q4_K_M",
+      "weights_gib_estimate": 1.22,
+      "thinking_supported": true,
+      "allowed_thinking_modes": [
+        "off",
+        "high"
+      ],
+      "max_tokens_default": 12288,
+      "ctx_per_slot_default": 16384,
+      "timeout_ms": 600000,
+      "server_start_timeout_ms": 240000,
+      "default_profile": "24",
+      "profiles": {
+        "8": {
+          "parallel": 4,
+          "ctx_per_slot": 16384,
+          "ctx_total": 65536,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 2.1,
+          "feasibility": "recommended",
+          "note": "Measured reference on RTX 4060 Laptop 8GB (including desktop idle ~2.4 GiB): np=1 peak ~3.9 GiB total; np=4 fits comfortably. np=8 is conditional and was estimated at ~4.7-5.0 GiB total; measure before using it on a laptop 8GB card."
+        },
+        "16": {
+          "parallel": 8,
+          "ctx_per_slot": 16384,
+          "ctx_total": 131072,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 2.4,
+          "feasibility": "recommended",
+          "note": "Use a dev sample to confirm throughput scaling before full test."
+        },
+        "24": {
+          "parallel": 16,
+          "ctx_per_slot": 16384,
+          "ctx_total": 262144,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 3.4,
+          "feasibility": "recommended",
+          "note": "Same shape as the project's 24GB cloud profile (np=12-16, 16K per slot; optional batch 1024/2048 variants after a controlled comparison)."
+        },
+        "48": {
+          "parallel": 16,
+          "ctx_per_slot": 16384,
+          "ctx_total": 262144,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 4.0,
+          "feasibility": "recommended",
+          "note": "Extra VRAM can be used for higher parallel only if preflight/throughput shows benefit."
+        },
+        "80": {
+          "parallel": 32,
+          "ctx_per_slot": 16384,
+          "ctx_total": 524288,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 5.0,
+          "feasibility": "recommended",
+          "note": "A100-80GB shape (np=32)."
+        }
+      }
+    },
+    "qwen3.5-4b": {
+      "display_name": "Qwen3.5 4B",
+      "model_id": "qwen3.5-4b",
+      "version_prefix": "Qwen3.5-4B-Q4_K_M",
+      "quant_reference": "Q4_K_M",
+      "weights_gib_estimate": 2.5,
+      "thinking_supported": true,
+      "allowed_thinking_modes": [
+        "off",
+        "high"
+      ],
+      "max_tokens_default": 12288,
+      "ctx_per_slot_default": 16384,
+      "timeout_ms": 600000,
+      "server_start_timeout_ms": 240000,
+      "default_profile": "24",
+      "profiles": {
+        "8": {
+          "parallel": 1,
+          "ctx_per_slot": 16384,
+          "ctx_total": 16384,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 3.2,
+          "feasibility": "workable",
+          "note": "Use np=1 on 8GB; try np=2 only if desktop idle usage is low and nvidia-smi shows headroom. Reduce to smaller quant or partial offload if OOM."
+        },
+        "16": {
+          "parallel": 4,
+          "ctx_per_slot": 16384,
+          "ctx_total": 65536,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 4.2,
+          "feasibility": "recommended",
+          "note": "Start np=2-4; check peak VRAM during preflight."
+        },
+        "24": {
+          "parallel": 8,
+          "ctx_per_slot": 16384,
+          "ctx_total": 131072,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 5.4,
+          "feasibility": "recommended",
+          "note": "Good starting point for a 24GB card; scale to 12 only after measuring."
+        },
+        "48": {
+          "parallel": 12,
+          "ctx_per_slot": 16384,
+          "ctx_total": 196608,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 6.8,
+          "feasibility": "recommended",
+          "note": "Monitor CPU saturation; scale from preflight/dev measurements."
+        },
+        "80": {
+          "parallel": 16,
+          "ctx_per_slot": 16384,
+          "ctx_total": 262144,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 8.0,
+          "feasibility": "recommended",
+          "note": "Keep the budget and context identical to compared runs."
+        }
+      }
+    },
+    "qwen3.5-9b": {
+      "display_name": "Qwen3.5 9B",
+      "model_id": "qwen3.5-9b",
+      "version_prefix": "Qwen3.5-9B-Q4_K_M",
+      "quant_reference": "Q4_K_M",
+      "weights_gib_estimate": 5.6,
+      "thinking_supported": true,
+      "allowed_thinking_modes": [
+        "off",
+        "high"
+      ],
+      "max_tokens_default": 12288,
+      "ctx_per_slot_default": 16384,
+      "timeout_ms": 600000,
+      "server_start_timeout_ms": 300000,
+      "default_profile": "24",
+      "profiles": {
+        "8": {
+          "parallel": 1,
+          "ctx_per_slot": 16384,
+          "ctx_total": 16384,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 7.5,
+          "feasibility": "not_recommended",
+          "note": "Q4_K_M weights alone are about 5.6 GiB; an 8GB card cannot reliably fit weights + KV + compute buffers. Use a smaller model, lower quant, or partial CPU offload only for experiments, not a formal full run."
+        },
+        "16": {
+          "parallel": 2,
+          "ctx_per_slot": 16384,
+          "ctx_total": 32768,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 7.4,
+          "feasibility": "recommended",
+          "note": "np=1-2; measure peak VRAM before scaling."
+        },
+        "24": {
+          "parallel": 4,
+          "ctx_per_slot": 16384,
+          "ctx_total": 65536,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 8.8,
+          "feasibility": "recommended",
+          "note": "np=4 is a safe start; try 6-8 only after preflight shows headroom."
+        },
+        "48": {
+          "parallel": 8,
+          "ctx_per_slot": 16384,
+          "ctx_total": 131072,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 11.0,
+          "feasibility": "recommended",
+          "note": "Scale with dev-sample throughput."
+        },
+        "80": {
+          "parallel": 12,
+          "ctx_per_slot": 16384,
+          "ctx_total": 196608,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 13.5,
+          "feasibility": "recommended",
+          "note": "Very safe on 80GB; still verify host CPU limits."
+        }
+      }
+    },
+    "qwen3.5-27b": {
+      "display_name": "Qwen3.5 27B",
+      "model_id": "qwen3.5-27b",
+      "version_prefix": "Qwen3.5-27B-Q4_K_M",
+      "quant_reference": "Q4_K_M",
+      "weights_gib_estimate": 16.2,
+      "thinking_supported": true,
+      "allowed_thinking_modes": [
+        "off",
+        "high"
+      ],
+      "max_tokens_default": 12288,
+      "ctx_per_slot_default": 16384,
+      "timeout_ms": 900000,
+      "server_start_timeout_ms": 480000,
+      "default_profile": "48",
+      "profiles": {
+        "8": {
+          "parallel": 1,
+          "ctx_per_slot": 16384,
+          "ctx_total": 16384,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 21.0,
+          "feasibility": "not_recommended",
+          "note": "Cannot fit Q4_K_M weights in 8GB. Do not attempt a formal run; use a smaller model or multi-GPU/CPU offload experiment only."
+        },
+        "16": {
+          "parallel": 1,
+          "ctx_per_slot": 16384,
+          "ctx_total": 16384,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 21.0,
+          "feasibility": "not_recommended",
+          "note": "Q4_K_M weights (~16.2 GiB) plus KV/compute exceed 16GB. Use a lower quant / partial offload for experiments only; not recommended for formal 10,000-question runs."
+        },
+        "24": {
+          "parallel": 1,
+          "ctx_per_slot": 16384,
+          "ctx_total": 16384,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 18.5,
+          "feasibility": "workable",
+          "note": "np=1 is the safe starting point on 24GB. np=2 may fit (~21 GiB) but must be checked with nvidia-smi/preflight; lower context or quant if OOM."
+        },
+        "48": {
+          "parallel": 4,
+          "ctx_per_slot": 16384,
+          "ctx_total": 65536,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 25.5,
+          "feasibility": "recommended",
+          "note": "Start np=2-4; check peak VRAM and server start time."
+        },
+        "80": {
+          "parallel": 8,
+          "ctx_per_slot": 16384,
+          "ctx_total": 131072,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 34.0,
+          "feasibility": "recommended",
+          "note": "Comfortable on 80GB; long timeouts are recommended for High mode."
+        }
+      }
+    }
+  },
+  "non_thinking_models": {
+    "qwen2.5-7b-instruct": {
+      "display_name": "Qwen2.5-7B-Instruct (non-thinking)",
+      "model_id": "qwen2.5-7b-instruct",
+      "version_prefix": "Qwen2.5-7B-Instruct-Q4_K_M",
+      "quant_reference": "Q4_K_M",
+      "weights_gib_estimate": 4.7,
+      "thinking_supported": false,
+      "allowed_thinking_modes": [
+        "off"
+      ],
+      "supported": true,
+      "max_tokens_default": 4096,
+      "ctx_per_slot_default": 8192,
+      "prompt_reserve_tokens": 4096,
+      "min_ctx_per_slot": 8192,
+      "timeout_ms": 300000,
+      "server_start_timeout_ms": 240000,
+      "default_profile": "24",
+      "sampling_preset": "non_thinking",
+      "context_note": "Only recommended for the 32K+ context general-purpose Qwen2.5-7B-Instruct release. The 4K-context Qwen2.5-Math-7B-Instruct cannot satisfy n_ctx >= max_tokens + 4096 (see qwen2.5-math-7b-instruct).",
+      "preflight_note": "Run a 2-prompt synthetic preflight with --thinking off to confirm the current llama-server tolerates the extra chat_template_kwargs.enable_thinking field (ignored by non-thinking templates) and that --jinja yields normal visible content/tool calls. Never pass --thinking high.",
+      "profiles": {
+        "8": {
+          "parallel": 1,
+          "ctx_per_slot": 8192,
+          "ctx_total": 8192,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 5.4,
+          "feasibility": "workable",
+          "note": "np=1-2; np=2 is conditional on low desktop idle memory. Use nvidia-smi to verify headroom."
+        },
+        "16": {
+          "parallel": 2,
+          "ctx_per_slot": 8192,
+          "ctx_total": 16384,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 6.2,
+          "feasibility": "recommended",
+          "note": "np=2-4; measure peak VRAM before scaling."
+        },
+        "24": {
+          "parallel": 4,
+          "ctx_per_slot": 8192,
+          "ctx_total": 32768,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 7.8,
+          "feasibility": "recommended",
+          "note": "np=4 is a safe start; raise concurrency after measuring preflight/dev throughput."
+        },
+        "48": {
+          "parallel": 8,
+          "ctx_per_slot": 8192,
+          "ctx_total": 65536,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 11.0,
+          "feasibility": "recommended",
+          "note": "Scale with throughput checks."
+        },
+        "80": {
+          "parallel": 12,
+          "ctx_per_slot": 8192,
+          "ctx_total": 98304,
+          "batch_size": 512,
+          "ubatch_size": 128,
+          "estimated_peak_vram_gib": 14.5,
+          "feasibility": "recommended",
+          "note": "Verify host CPU and memory limits."
+        }
+      }
+    },
+    "qwen2.5-math-7b-instruct": {
+      "display_name": "Qwen2.5-Math-7B-Instruct (4K context only)",
+      "model_id": "qwen2.5-math-7b-instruct",
+      "thinking_supported": false,
+      "allowed_thinking_modes": [
+        "off"
+      ],
+      "supported": false,
+      "reason": "The 4K-context release cannot satisfy the client hard check n_ctx >= max_tokens + 4096 (even max_tokens=1 requires n_ctx >= 4097, so n_ctx=4096 always fails). Use the 32K+ general Qwen2.5-7B-Instruct or another longer-context model.",
+      "recommended_alternative": "qwen2.5-7b-instruct"
+    }
+  },
+  "size_timeout_guidance": {
+    "note": "Recommended per-request HTTP timeout (--timeout-ms) for the formal text-run client; keep identical while resuming. Server start timeouts cover weight load and warmup polling.",
+    "qwen3.5-0.8b": 180000,
+    "qwen3.5-2b": 600000,
+    "qwen3.5-4b": 600000,
+    "qwen3.5-9b": 600000,
+    "qwen3.5-27b": 900000,
+    "qwen2.5-7b-instruct": 300000
+  }
+}
