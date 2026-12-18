@@ -1,4 +1,4 @@
-/** Deterministic R1 recovery, R2 fragment extraction/verification and response analysis (text-recover-v4). */
+/** Deterministic R1 recovery, R2 fragment extraction/verification and response analysis (text-recover-v5). */
 
 import { isPlainObject, normalizeChoiceLabel, normalizeWidthTrim } from "./normalization.ts";
 import { SUBMIT_ANSWER_TOOL_NAME } from "./prompts.ts";
@@ -590,6 +590,61 @@ function hasVisibleAbstention(content: string): boolean {
 	return lines.some((line) => ABSTENTION_SENTENCE.test(normalizeWidthTrim(line)));
 }
 
+// A visible declaration is untrusted when its immediately preceding non-empty line introduces it as an
+// example/format illustration, or when a following independent line retracts/negates/abandons it.
+const VISIBLE_RETRACTION_CUE =
+	/(?:撤回|撤销|作废|改口|改选|改答|(?:更正|取消|忽略|不要采用|不要使用)(?:上述|以上|前面|该|此)?(?:答案|回答|提交|结论)|(?:这|那)?不是(?:最终|正确)?(?:的)?答案|不是最终|非最终|not\s+(?:the\s+)?final(?:\s+answer)?|retract\w*|withdraw\w*|disregard|ignore\s+(?:the\s+)?(?:above|previous)|cancel\s+(?:the\s+)?(?:above|previous|answer))/iu;
+
+function isExampleIntroLine(line: string): boolean {
+	const trimmed = line.trim();
+	if (trimmed.length === 0) return false;
+	if (
+		/(?:^|[\s，,。；;])(?:以下|如下|下面|这只是|这仅仅是|仅为|只是|仅供)[^。.!！?？\n]{0,20}(?:示例|样例|例子|示范)/u.test(
+			trimmed,
+		)
+	) {
+		return true;
+	}
+	if (
+		/(?:示例|样例|例子|示范|举例|例如|比如|for\s+example|e\.g\.?|example|sample|illustrat\w*)[^。.!！?？\n]{0,12}[：:]\s*$/iu.test(
+			trimmed,
+		)
+	) {
+		return true;
+	}
+	if (
+		/^\s*(?:示例|样例|例子|举例|例如|比如|example|sample|illustration|e\.g\.?)(?:\s*(?:如下|答案|格式|输出))?\s*[。.!！]?\s*$/iu.test(
+			trimmed,
+		)
+	) {
+		return true;
+	}
+	return /(?:this\s+is\s+(?:just\s+|only\s+)?an?\s+example|just\s+an\s+example|example\s+only|for\s+example\s+only)/iu.test(
+		trimmed,
+	);
+}
+
+function localUntrustedVisibleReason(lines: readonly SourceLine[], lineIndex: number): string | null {
+	for (let probe = lineIndex - 1; probe >= 0; probe--) {
+		const text = lines[probe].text;
+		if (text.trim().length === 0) continue;
+		if (isExampleIntroLine(text)) return "visible declaration introduced as an example";
+		break;
+	}
+	for (let probe = lineIndex + 1; probe < lines.length; probe++) {
+		const text = lines[probe].text.trim();
+		if (text.length === 0) continue;
+		if (
+			isExampleIntroLine(text) ||
+			VISIBLE_RETRACTION_CUE.test(text) ||
+			ABSTENTION_SENTENCE.test(normalizeWidthTrim(text))
+		) {
+			return "visible declaration retracted or abandoned after submission";
+		}
+	}
+	return null;
+}
+
 const UNTRUSTED_VISIBLE_CUE =
 	/(?:示例|样例|举例|例如|比如|引述|引用|示范|格式(?:如下|示例|样例|为|是)|仅供(?:参考|示例)|不是(?:最终|答案)|非最终|草稿|改口|改选|改答|example|e\.g\.|for\s+example|sample|illustrat|format\s+(?:example|shown|below|is|for)|not\s+(?:the\s+)?final|draft|tentative)/iu;
 
@@ -805,6 +860,35 @@ function evaluateDeclaredPayload(question: BlindQuestion, payload: string): Cand
 	return evaluateDeclaredPayloadDetailed(question, payload).result;
 }
 
+/** Evaluates a hidden reasoning marker with the original frozen payload grammar (no v4/v5 extensions). */
+function evaluateFrozenReasoningPayload(question: BlindQuestion, payload: string): CandidateResult {
+	const stripped = stripVerifiableWrappers(payload);
+	if (stripped.length === 0) return { kind: "missing_prediction", detail: "empty answer marker" };
+	if (isAbstentionExpression(stripped)) return { kind: "missing_prediction", detail: "explicit abstention" };
+	const parsed = tryParseJson(stripped);
+	if (parsed.ok) return evalJsonValue(question, parsed.value, stripped);
+	if (question.question_type === "fill_blank") {
+		if (/^[[\]{}"]/u.test(stripped) || /[\r\n]/u.test(payload)) {
+			return { kind: "parse_error", detail: "broken fill_blank declaration", truncated: true };
+		}
+		if (!looksLikeCompleteFillValue(stripped)) {
+			return { kind: "parse_error", detail: "incomplete or non-value fill_blank declaration", truncated: true };
+		}
+		return classifyFillPrediction([stripped]);
+	}
+	const bracketPseudo = /^\[.*\]$/su.test(stripped);
+	if (bracketPseudo) return parseChoiceFragment(question, stripped);
+	if (/^[[\]{}"]/u.test(stripped)) {
+		return { kind: "parse_error", detail: "unclosed choice declaration", truncated: true };
+	}
+	const syntax = parseChoiceSyntax(question, stripped);
+	if (syntax.kind === "keys") return evalKeysAsChoice(question, syntax.keys, stripped);
+	if (syntax.kind === "blank") return { kind: "missing_prediction", detail: "blank choice marker" };
+	if (syntax.kind === "invalid") return { kind: "invalid_format", detail: syntax.detail, raw: stripped };
+	if (syntax.kind === "ambiguous") return { kind: "parse_error", detail: syntax.detail };
+	return { kind: "parse_error", detail: "choice marker payload is not a clear label answer" };
+}
+
 function parseChoiceFragment(question: BlindQuestion, rawPayload: string): CandidateResult {
 	const trimmed = normalizeWidthTrim(rawPayload);
 	if (trimmed.length === 0) return { kind: "missing_prediction", detail: "empty fragment payload" };
@@ -996,9 +1080,25 @@ type TerminalFenceBlock = {
 	readonly inner: string;
 };
 
-function collectTerminalFenceBlocks(lines: readonly SourceLine[]): TerminalFenceBlock[] {
+type TerminalRegion = {
+	readonly blocks: readonly TerminalFenceBlock[];
+	readonly bareJson: readonly { readonly index: number; readonly parsed: ParsedBareJsonLine }[];
+};
+
+function isTerminalDeclarationLine(text: string): boolean {
+	return (
+		parseVisibleMarkerLine(text) !== null || choiceSentencePayload(text) !== null || parseBareJsonLine(text) !== null
+	);
+}
+
+/**
+ * Scans the contiguous terminal answer region from the last non-empty line backwards. Markers, bare JSON
+ * lines and complete fence blocks inside the same region are collected together so declaration order
+ * (fence before marker or marker before fence) never changes the conflict verdict.
+ */
+function scanTerminalRegion(lines: readonly SourceLine[], includeBareJson: boolean): TerminalRegion {
 	const last = lastNonEmptyLineIndex(lines.map((line) => line.text));
-	if (last < 0) return [];
+	if (last < 0) return { blocks: [], bareJson: [] };
 	const allBlocks: TerminalFenceBlock[] = [];
 	let index = 0;
 	while (index < lines.length) {
@@ -1046,15 +1146,31 @@ function collectTerminalFenceBlocks(lines: readonly SourceLine[]): TerminalFence
 		index++;
 	}
 	const terminal: TerminalFenceBlock[] = [];
+	let regionStart = last;
 	let cursor = last;
 	while (cursor >= 0) {
 		const block = allBlocks.find((candidate) => candidate.close === cursor);
-		if (!block) break;
-		terminal.unshift(block);
-		cursor = block.open - 1;
+		if (block) {
+			terminal.unshift(block);
+			regionStart = block.open;
+			cursor = block.open - 1;
+		} else if (isTerminalDeclarationLine(lines[cursor].text)) {
+			regionStart = cursor;
+			cursor--;
+		} else {
+			break;
+		}
 		while (cursor >= 0 && lines[cursor].text.trim().length === 0) cursor--;
 	}
-	return terminal;
+	const bareJson: { index: number; parsed: ParsedBareJsonLine }[] = [];
+	if (includeBareJson) {
+		for (let lineIndex = regionStart; lineIndex <= last; lineIndex++) {
+			if (terminal.some((block) => lineIndex >= block.open && lineIndex <= block.close)) continue;
+			const parsed = parseBareJsonLine(lines[lineIndex].text);
+			if (parsed) bareJson.push({ index: lineIndex, parsed });
+		}
+	}
+	return { blocks: terminal, bareJson };
 }
 
 function evaluateChoiceSentencePayload(question: BlindQuestion, payload: string): DetailedEvaluation | null {
@@ -1188,25 +1304,21 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 		!wholeParsed.ok || typeof wholeParsed.value !== "string" || isTrustedJsonStringDeclaration(wholeParsed.value);
 	const wholeJsonDeclaration = wholeParsed.ok && isJsonDeclarationValue(wholeParsed.value) && wholeStringTrusted;
 	if (wholeJsonDeclaration) {
-		const results =
-			Array.isArray(wholeParsed.value) || typeof wholeParsed.value === "string"
-				? [{ result: evalJsonValue(question, wholeParsed.value, whole.inner), rules: ["r1_content_json"] }]
-				: evaluateObjectDeclaration(question, wholeParsed.value as Record<string, unknown>).map((result) => ({
-						result,
-						rules: ["r1_content_json"],
-					}));
-		for (const item of results) {
-			pushDeclaration(declarations, seenSpans, {
-				rules: item.rules,
-				result: item.result,
-				channel: "content_json",
-				wrapper: whole.wrapper === "inline_code" ? "inline_code" : "plain",
-				line: 1,
-				span: { start: 0, end: content.trimEnd().length },
-			});
-		}
+		const rawValue = wholeParsed.value;
+		const result = isPlainObject(rawValue)
+			? combineCandidateResults(evaluateObjectDeclaration(question, rawValue))
+			: evalJsonValue(question, rawValue, whole.inner);
+		pushDeclaration(declarations, seenSpans, {
+			rules: ["r1_content_json"],
+			result,
+			channel: "content_json",
+			wrapper: whole.wrapper === "inline_code" ? "inline_code" : "plain",
+			line: 1,
+			span: { start: 0, end: content.trimEnd().length },
+		});
 	}
-	const blocks = collectTerminalFenceBlocks(lines);
+	const region = scanTerminalRegion(lines, !wholeJsonDeclaration);
+	const blocks = region.blocks;
 	for (const block of blocks) {
 		const prefix = content.slice(0, block.start);
 		if (UNTRUSTED_VISIBLE_CUE.test(prefix) || REASONING_UNTRUSTED_CUE.test(prefix)) continue;
@@ -1267,42 +1379,31 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 			span: { start: block.start, end: block.end },
 		});
 	}
-	// Trailing bare JSON final block; reject fence remnants and example/quotation contexts.
-	const trailingJsonLines: { readonly index: number; readonly parsed: ParsedBareJsonLine }[] = [];
-	if (!wholeJsonDeclaration) {
-		for (let index = lastIndex; index >= 0; index--) {
-			const parsed = parseBareJsonLine(lines[index].text);
-			if (!parsed) break;
-			trailingJsonLines.unshift({ index, parsed });
-		}
-	}
-	if (trailingJsonLines.length > 0) {
-		const prefixLines = lines.slice(0, trailingJsonLines[0].index).map((line) => line.text);
+	// Bare JSON declarations inside the contiguous terminal answer region.
+	if (region.bareJson.length > 0) {
+		const firstIndex = region.bareJson[0].index;
+		const prefixLines = lines.slice(0, firstIndex).map((line) => line.text);
 		const prefix = prefixLines.join("\n");
-		const hasFenceRemnant = prefixLines.some((line) => /^[ \t]*```/u.test(line)) || prefix.includes("```");
+		const hasFenceRemnant = prefixLines.some(
+			(line, index) => line.includes("```") && !blocks.some((block) => index >= block.open && index <= block.close),
+		);
 		if (!UNTRUSTED_VISIBLE_CUE.test(prefix) && !REASONING_UNTRUSTED_CUE.test(prefix) && !hasFenceRemnant) {
-			const answerShaped = trailingJsonLines.filter((item) => isAnswerShapedJsonValue(item.parsed.value));
-			const chosen = answerShaped.length > 0 ? answerShaped : [trailingJsonLines[trailingJsonLines.length - 1]];
+			const answerShaped = region.bareJson.filter((item) => isAnswerShapedJsonValue(item.parsed.value));
+			const chosen = answerShaped.length > 0 ? answerShaped : [region.bareJson[region.bareJson.length - 1]];
 			for (const item of chosen) {
 				const raw = item.parsed.value;
 				if (typeof raw === "string" && !isTrustedJsonStringDeclaration(raw)) continue;
-				const results =
-					Array.isArray(raw) || typeof raw === "string"
-						? [{ result: evalJsonValue(question, raw, item.parsed.rawText), rules: ["r1_content_json"] }]
-						: evaluateObjectDeclaration(question, raw as Record<string, unknown>).map((result) => ({
-								result,
-								rules: ["r1_content_json"],
-							}));
-				for (const entry of results) {
-					pushDeclaration(declarations, seenSpans, {
-						rules: entry.rules,
-						result: entry.result,
-						channel: "content_json",
-						wrapper: "bare_json",
-						line: item.index + 1,
-						span: { start: lines[item.index].start, end: lines[item.index].end },
-					});
-				}
+				const result = isPlainObject(raw)
+					? combineCandidateResults(evaluateObjectDeclaration(question, raw))
+					: evalJsonValue(question, raw, item.parsed.rawText);
+				pushDeclaration(declarations, seenSpans, {
+					rules: ["r1_content_json"],
+					result,
+					channel: "content_json",
+					wrapper: "bare_json",
+					line: item.index + 1,
+					span: { start: lines[item.index].start, end: lines[item.index].end },
+				});
 			}
 		}
 	}
@@ -1325,7 +1426,47 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 			});
 		}
 	}
-	if (declarations.length > 0) return { declarations };
+	if (declarations.length > 0) {
+		// An empty marker is tolerated only as a heading before a real later submission. A legal answer
+		// followed by an extra empty final-answer marker must not be swallowed.
+		for (const emptyIndex of emptyMarkerIndexes) {
+			if (declarations.some((declaration) => declaration.line != null && declaration.line - 1 > emptyIndex))
+				continue;
+			const marker = parsedMarkers.get(emptyIndex);
+			if (!marker) continue;
+			pushDeclaration(declarations, seenSpans, {
+				rules: [marker.rule],
+				result: { kind: "parse_error", detail: "empty answer marker is not a heading before a submission" },
+				channel: marker.kind === "alias" ? "visible_alias" : "content_marker",
+				wrapper: marker.wrapper,
+				line: emptyIndex + 1,
+				span: { start: lines[emptyIndex].start, end: lines[emptyIndex].end },
+			});
+		}
+		// Screen visible declarations with nearby example/retraction/abstention context. Tool calls and
+		// complete terminal fences keep their own prefix/conflict checks.
+		for (let index = 0; index < declarations.length; index++) {
+			const declaration = declarations[index];
+			if (declaration.channel === "terminal_fence") continue;
+			if (
+				declaration.channel === "content_json" &&
+				(declaration.wrapper === "plain" || declaration.wrapper === "inline_code")
+			) {
+				continue;
+			}
+			if (declaration.line === null || declaration.line === undefined) continue;
+			const reason = localUntrustedVisibleReason(lines, declaration.line - 1);
+			if (!reason) continue;
+			const rules = [...new Set([...(declaration.rules ?? declaration.source.split("+")), "r1_untrusted_context"])];
+			declarations[index] = {
+				...declaration,
+				source: rules.join("+"),
+				result: { kind: "parse_error", detail: reason },
+				rules,
+			};
+		}
+		return { declarations };
+	}
 
 	// 4. No explicit declaration: an unambiguous standalone answer or final-line choice label.
 	if (hasMalformedFallbackSyntax(content)) return { declarations };
@@ -1464,17 +1605,37 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 
 function analyzeReasoning(question: BlindQuestion, reasoning: string): RecoveryOutcome | null {
 	const lines = reasoning.split(/\r?\n/u);
-	const markerLines = lines.filter((line) => FROZEN_MARKER.test(line));
-	if (markerLines.length === 0) return null;
-	const declarations: Declaration[] = markerLines.map((line, index) => ({
-		source: "r1_reasoning_marker",
-		result: evaluateDeclaredPayload(question, markerPayload(line) ?? ""),
-		channel: "reasoning",
-		wrapper: null,
-		line: index + 1,
-		span: null,
-		rules: ["r1_reasoning_marker"],
-	}));
+	const declarations: Declaration[] = [];
+	const aliasDeclarations: Declaration[] = [];
+	for (let index = 0; index < lines.length; index++) {
+		const line = lines[index];
+		if (FROZEN_MARKER.test(line)) {
+			declarations.push({
+				source: "r1_reasoning_marker",
+				result: evaluateFrozenReasoningPayload(question, markerPayload(line) ?? ""),
+				channel: "reasoning",
+				wrapper: null,
+				line: index + 1,
+				span: null,
+				rules: ["r1_reasoning_marker"],
+			});
+			continue;
+		}
+		const visible = parseVisibleMarkerLine(line);
+		if (visible && visible.kind === "alias" && visible.payload.length > 0) {
+			const evaluated = evaluateDeclaredPayloadDetailed(question, visible.payload);
+			aliasDeclarations.push({
+				source: visible.rule,
+				result: evaluated.result,
+				channel: "reasoning_alias",
+				wrapper: visible.wrapper,
+				line: index + 1,
+				span: null,
+				rules: [visible.rule, ...evaluated.extraRules],
+			});
+		}
+	}
+	if (declarations.length === 0) return null;
 	const combined = combineDeclarations(declarations);
 	if (combined.status === "missing_prediction") return null;
 	if (combined.status !== "valid") {
@@ -1482,8 +1643,19 @@ function analyzeReasoning(question: BlindQuestion, reasoning: string): RecoveryO
 			status: "parse_error",
 			detail: "reasoning_content declarations are not a unique complete final marker",
 			evidence: ["reasoning_marker"],
-			declarationEvidence: evidenceOf(declarations),
+			declarationEvidence: evidenceOf([...declarations, ...aliasDeclarations]),
 		};
+	}
+	if (aliasDeclarations.length > 0) {
+		const allCombined = combineDeclarations([...declarations, ...aliasDeclarations]);
+		if (allCombined.status !== "valid") {
+			return {
+				status: "parse_error",
+				detail: "reasoning_content alias declaration conflicts with the frozen final marker",
+				evidence: ["reasoning_marker", "reasoning_alias_conflict"],
+				declarationEvidence: evidenceOf([...declarations, ...aliasDeclarations]),
+			};
+		}
 	}
 	const lastIndex = lastNonEmptyLineIndex(lines);
 	if (lastIndex < 0 || !FROZEN_MARKER.test(lines[lastIndex])) return null;
@@ -1752,6 +1924,9 @@ export function analyzeCompletion(question: BlindQuestion, completion: ParsedCom
 				d.result.kind === "needs_reformat",
 		);
 		const declarationEvidence = evidenceOf(declarations);
+		if (hasVisibleAbstention(completion.content)) {
+			return { status: "missing_prediction", detail: "explicit abstention", declarationEvidence };
+		}
 		if (fragmentDeclarations.length > 0) {
 			if (declarations.length === 1) {
 				const fragment = fragmentDeclarations[0].result.fragment;
@@ -1843,6 +2018,13 @@ function parseStrictArrayFromCompletion(question: BlindQuestion, completion: Par
 	const lines = completion.content.split(/\r?\n/u);
 	let aliasMalformed = false;
 	for (const line of lines) {
+		const fusedFence = FUSED_FENCE_OPEN.exec(line);
+		if (fusedFence) {
+			const parsedFused = tryParseJson(fusedFence[1] ?? "");
+			if (parsedFused.ok) arrays.push(parsedFused.value);
+			else aliasMalformed = true;
+			continue;
+		}
 		const visible = parseVisibleMarkerLine(line);
 		if (visible) {
 			if (visible.kind === "alias") {
