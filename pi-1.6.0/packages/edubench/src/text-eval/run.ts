@@ -473,6 +473,10 @@ export async function runQuestion(
 		}
 
 		const outcome: RecoveryOutcome = analyzeCompletion(question, completion);
+		const declarationDetail =
+			outcome.declarationEvidence && outcome.declarationEvidence.length > 0
+				? { declaration_evidence: outcome.declarationEvidence }
+				: {};
 		const isReinference = pendingAction === "r3_reinference";
 		if (outcome.status === "valid") {
 			const stage: TerminalState["stage"] = isReinference ? "R3" : declaredStage(outcome.source);
@@ -486,6 +490,7 @@ export async function runQuestion(
 				{
 					finish_reason: completion.finishReason,
 					recovered_from_reasoning: outcome.recoveredFromReasoning,
+					...declarationDetail,
 				},
 			);
 			terminal = validTerminal({
@@ -502,6 +507,7 @@ export async function runQuestion(
 			evidence.invalidFormat = true;
 			decision(currentAttemptId, isReinference ? "R3" : "R1", "analyze", "invalid_format", null, {
 				detail: outcome.detail,
+				...declarationDetail,
 			});
 			terminal = finalizeEvidence(
 				isReinference ? "r3_invalid_format" : "r1_invalid_format",
@@ -512,7 +518,10 @@ export async function runQuestion(
 		if (outcome.status === "conflict" || outcome.status === "parse_error") {
 			const detail = outcome.status === "conflict" ? outcome.detail : outcome.detail;
 			evidence.parseError = true;
-			decision(currentAttemptId, isReinference ? "R3" : "R1", "analyze", outcome.status, null, { detail });
+			decision(currentAttemptId, isReinference ? "R3" : "R1", "analyze", outcome.status, null, {
+				detail,
+				...declarationDetail,
+			});
 			terminal = finalizeEvidence(
 				isReinference ? "r3_parse_error" : outcome.status === "conflict" ? "r1_conflict" : "r1_parse_error",
 				isReinference ? "R3" : "R1",
@@ -523,6 +532,7 @@ export async function runQuestion(
 			evidence.missingPrediction = true;
 			decision(currentAttemptId, isReinference ? "R3" : "R1", "analyze", "missing_prediction", null, {
 				detail: outcome.detail,
+				...declarationDetail,
 			});
 			terminal = finalizeEvidence(
 				isReinference ? "r3_missing_prediction" : "r1_missing_prediction",
@@ -542,11 +552,13 @@ export async function runQuestion(
 				decision(currentAttemptId, "R1", "schedule_r2", "needs_reformat", outcome.fragment.kind, {
 					fragment_kind: outcome.fragment.kind,
 					fragment_length: outcome.fragment.raw.length,
+					...declarationDetail,
 				});
 				continue;
 			}
 			decision(currentAttemptId, isReinference ? "R3" : "R1", "analyze", "needs_reformat", null, {
 				detail: outcome.detail,
+				...declarationDetail,
 			});
 			terminal = finalizeEvidence(
 				isReinference ? "r3_needs_reformat" : "r1_needs_reformat",
@@ -563,11 +575,15 @@ export async function runQuestion(
 				isRetry = false;
 				retryOf = null;
 				transientFailuresOnAction = 0;
-				decision(currentAttemptId, "R1", "schedule_r3", outcome.status, null, { detail: outcome.detail });
+				decision(currentAttemptId, "R1", "schedule_r3", outcome.status, null, {
+					detail: outcome.detail,
+					...declarationDetail,
+				});
 				continue;
 			}
 			decision(currentAttemptId, isReinference ? "R3" : "R1", "analyze", outcome.status, null, {
 				detail: outcome.detail,
+				...declarationDetail,
 			});
 			terminal = finalizeEvidence(
 				isReinference ? "r3_technical_loss" : "r1_technical_loss",
