@@ -82,6 +82,7 @@ export async function callCompletion(input: CallCompletionInput): Promise<Comple
 			method: "POST",
 			headers,
 			body: JSON.stringify(input.body),
+			redirect: "manual",
 			signal: AbortSignal.timeout(input.timeoutMs),
 		});
 	} catch (error) {
@@ -94,6 +95,34 @@ export async function callCompletion(input: CallCompletionInput): Promise<Comple
 			duration_ms: duration,
 			raw_text: null,
 			error: isTimeout ? "request timed out" : `transport error: ${message}`,
+		};
+	}
+	if (response.status !== 200) {
+		let rawText: string | null = null;
+		let readError: string | null = null;
+		try {
+			rawText = await response.text();
+		} catch (error) {
+			readError = error instanceof Error ? error.message : String(error);
+		}
+		const duration = Math.round(performance.now() - started);
+		// Classify by HTTP status before reading the error body: a 4xx remains fatal even if its body is unreadable.
+		const transient = response.status === 408 || response.status === 429 || response.status >= 500;
+		if (transient) {
+			return {
+				status: "transient_error",
+				http_status: response.status,
+				duration_ms: duration,
+				raw_text: rawText,
+				error: `HTTP ${response.status}${readError === null ? "" : " (response body unreadable)"}`,
+			};
+		}
+		return {
+			status: "fatal_error",
+			http_status: response.status,
+			duration_ms: duration,
+			raw_text: rawText ?? "",
+			error: `HTTP ${response.status}${readError === null ? "" : " (response body unreadable)"}`,
 		};
 	}
 	let rawText: string;
@@ -110,25 +139,6 @@ export async function callCompletion(input: CallCompletionInput): Promise<Comple
 		};
 	}
 	const duration = Math.round(performance.now() - started);
-	if (response.status !== 200) {
-		const transient = response.status === 408 || response.status === 429 || response.status >= 500;
-		if (transient) {
-			return {
-				status: "transient_error",
-				http_status: response.status,
-				duration_ms: duration,
-				raw_text: rawText,
-				error: `HTTP ${response.status}`,
-			};
-		}
-		return {
-			status: "fatal_error",
-			http_status: response.status,
-			duration_ms: duration,
-			raw_text: rawText,
-			error: `HTTP ${response.status}`,
-		};
-	}
 	let parsedJson: unknown;
 	try {
 		parsedJson = JSON.parse(rawText) as unknown;

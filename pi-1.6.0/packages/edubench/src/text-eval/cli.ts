@@ -178,10 +178,16 @@ async function textRun(args: string[]): Promise<number> {
 			throw new Error("--backend-build does not match the saved run protocol");
 		}
 		const baseUrl = sanitizeBaseUrl((values["base-url"] as string | undefined) ?? saved.protocol.base_url);
+		if (baseUrl !== saved.protocol.base_url) {
+			throw new Error("--base-url does not match the saved run protocol");
+		}
 		const concurrency =
 			concurrencyRaw !== undefined
 				? parseIntegerOption(concurrencyRaw, "concurrency", 1)
 				: saved.protocol.concurrency;
+		if (concurrency !== saved.protocol.concurrency) {
+			throw new Error("--concurrency does not match the saved run protocol");
+		}
 		return withTextRunLock(saved.runDir, async () => {
 			const store = await RunStore.open(saved.runDir, { repairTail: true });
 			console.log(`Resuming run ${saved.protocol.run_id} at ${saved.runDir}`);
@@ -282,6 +288,7 @@ async function score(args: string[]): Promise<number> {
 			gold: stringOption,
 			"out-dir": stringOption,
 			"scoring-config": stringOption,
+			"allow-incomplete-draft": booleanOption,
 		},
 	});
 	const scoringConfig =
@@ -295,6 +302,7 @@ async function score(args: string[]): Promise<number> {
 		goldPath: resolve(required(values.gold as string | undefined, "gold")),
 		outDir: resolve((values["out-dir"] as string | undefined) ?? "predictions"),
 		scoringConfig,
+		allowIncomplete: values["allow-incomplete-draft"] === true,
 	});
 	console.log(formatSummaryDisplay(result.document));
 	console.log(`Predictions ${result.predictionsPath}`);

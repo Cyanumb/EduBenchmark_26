@@ -147,11 +147,11 @@ describe("R1 deterministic recovery", () => {
 
 	test("extracts only clear R2 fragments and never splits ambiguous or bracketed fill answers", () => {
 		const genericChoice = analyze(multi, { content: "推导略\n答案：A、C" });
-		expect(genericChoice).toMatchObject({ status: "needs_reformat" });
-		if (genericChoice.status === "needs_reformat") {
-			expect(genericChoice.fragment.kind).toBe("choice_tokens");
-			expect(genericChoice.fragment.expectedValues).toEqual(["A", "C"]);
-		}
+		expect(genericChoice).toMatchObject({
+			status: "valid",
+			prediction: ["A", "C"],
+			source: "r1_generic_marker",
+		});
 		const ambiguous = analyze(multi, { content: "推导略\n答案：A 或 C" });
 		expect(ambiguous.status).toBe("parse_error");
 		const pseudoArray = analyze(multi, { content: "推导略\nFINAL_ANSWER: [A, C]" });
@@ -160,11 +160,11 @@ describe("R1 deterministic recovery", () => {
 			expect(pseudoArray.fragment.expectedValues).toEqual(["A", "C"]);
 		}
 		const fillFragment = analyze(fill, { content: "推导过程……\n答案：1/2" });
-		expect(fillFragment).toMatchObject({ status: "needs_reformat" });
-		if (fillFragment.status === "needs_reformat") {
-			expect(fillFragment.fragment.kind).toBe("fill_value");
-			expect(fillFragment.fragment.expectedValues).toEqual(["1/2"]);
-		}
+		expect(fillFragment).toMatchObject({
+			status: "valid",
+			prediction: ["1/2"],
+			source: "r1_generic_marker",
+		});
 		expect(analyze(fill, { content: "推导……\nFINAL_ANSWER: [1, 2" }).status).toBe("parse_error");
 		expect(analyze(multi, { content: "推导……\nFINAL_ANSWER: [A", finish_reason: "length" }).status).toBe("truncated");
 		expect(
@@ -262,5 +262,129 @@ describe("classification and R2 mechanical verification", () => {
 		expect(resolveFailureReason({ invalidFormat: false, parseError: false, missingPrediction: false }, true)).toBe(
 			"request_failed",
 		);
+	});
+});
+
+describe("Phase 2 code-review regressions (A3/A4)", () => {
+	test("collects all declarations, rejects conflicts, and prefers explicit labels over option text", () => {
+		expect(
+			analyze(single, { content: "", reasoning_content: 'FINAL_ANSWER: ["A"]\nFINAL_ANSWER: ["C"]' }),
+		).toMatchObject({ status: "parse_error" });
+		expect(analyze(single, { content: '答案：A\nFINAL_ANSWER: ["C"]' })).toMatchObject({ status: "conflict" });
+		expect(analyze(single, { content: '["A"]\n["C"]' })).toMatchObject({ status: "conflict" });
+		const keyEqualsText = singleQuestion("key-text", { choices: { A: "B", B: "甲", C: "乙" } });
+		expect(analyze(keyEqualsText, { content: "B" })).toMatchObject({ status: "valid", prediction: ["B"] });
+		expect(analyze(keyEqualsText, { content: "甲" })).toMatchObject({ status: "valid", prediction: ["B"] });
+		expect(analyze(single, { content: '推理结束\n```json\n["A"]\n```' })).toMatchObject({
+			status: "valid",
+			prediction: ["A"],
+		});
+		expect(analyze(multi, { content: "答案：A、C" })).toMatchObject({
+			status: "valid",
+			prediction: ["A", "C"],
+			source: "r1_generic_marker",
+		});
+		expect(analyze(single, { content: "FINAL_ANSWER: [A, C]" })).toMatchObject({ status: "invalid_format" });
+		expect(analyze(multi, { content: "FINAL_ANSWER: [A, C]" })).toMatchObject({ status: "needs_reformat" });
+	});
+
+	test("guards length and missing tool calls against abstention, ambiguity, valid answers and format errors", () => {
+		expect(analyze(single, { content: "FINAL_ANSWER: 我不知道", finish_reason: "length" })).toMatchObject({
+			status: "missing_prediction",
+		});
+		expect(analyze(single, { content: "FINAL_ANSWER: A 或 C", finish_reason: "length" })).toMatchObject({
+			status: "parse_error",
+		});
+		expect(
+			analyze(single, { content: 'FINAL_ANSWER: ["B"]\nExplanation truncated...', finish_reason: "length" }),
+		).toMatchObject({ status: "valid", prediction: ["B"] });
+		expect(
+			analyze(single, { content: 'FINAL_ANSWER: ["A"]', finish_reason: "tool_calls", tool_calls: [] }),
+		).toMatchObject({ status: "valid", prediction: ["A"] });
+		expect(analyze(single, { content: "我不知道", finish_reason: "tool_calls", tool_calls: [] })).toMatchObject({
+			status: "missing_prediction",
+		});
+		expect(analyze(single, { content: "A 或 C", finish_reason: "tool_calls", tool_calls: [] })).toMatchObject({
+			status: "parse_error",
+		});
+		expect(analyze(single, { content: 'FINAL_ANSWER: ["Z"]', finish_reason: "length" })).toMatchObject({
+			status: "invalid_format",
+		});
+		expect(analyze(multi, { content: 'FINAL_ANSWER: ["A"]', finish_reason: "length" })).toMatchObject({
+			status: "valid",
+			prediction: ["A"],
+		});
+		expect(analyze(single, { content: 'FINAL_ANSWER: ["A", "C"', finish_reason: "length" })).toMatchObject({
+			status: "truncated",
+		});
+		expect(analyze(single, { content: "Let us compute", finish_reason: "length" })).toMatchObject({
+			status: "truncated",
+		});
+	});
+
+	test("identifies fill abstention, cut-off prose, tool acknowledgements and complete values", () => {
+		expect(analyze(fill, { content: "FINAL_ANSWER: 无法确定" })).toMatchObject({ status: "missing_prediction" });
+		expect(
+			analyze(fill, { content: "Let us first find the unknown value of", finish_reason: "length" }),
+		).toMatchObject({ status: "truncated" });
+		expect(
+			analyze(fill, {
+				content: "已提交",
+				finish_reason: "tool_calls",
+				tool_calls: [toolCall("submit_answer", { prediction: ["42"] })],
+			}),
+		).toMatchObject({ status: "valid", prediction: ["42"], source: "r1_tool_call" });
+		expect(analyze(fill, { content: "FINAL_ANSWER: 1/2" })).toMatchObject({
+			status: "valid",
+			prediction: ["1/2"],
+		});
+		expect(analyze(fill, { content: "牛顿" })).toMatchObject({ status: "valid", prediction: ["牛顿"] });
+		expect(analyze(fill, { content: "went" })).toMatchObject({ status: "valid", prediction: ["went"] });
+		expect(
+			analyze(fill, {
+				content: 'FINAL_ANSWER: ["43"]',
+				tool_calls: [toolCall("submit_answer", { prediction: ["42"] })],
+			}),
+		).toMatchObject({ status: "conflict" });
+	});
+
+	test("rejects contradictory repair declarations and enforces value/order preservation", () => {
+		const choiceFragment = {
+			kind: "choice_tokens" as const,
+			raw: "A",
+			expectedValues: ["A"],
+			sourceLine: "答案：A",
+		};
+		expect(
+			verifyRepairResponse(
+				single,
+				parsedCompletion({ content: 'FINAL_ANSWER: ["B"]\nFINAL_ANSWER: ["A"]' }),
+				choiceFragment,
+			).status,
+		).toBe("rejected");
+		expect(
+			verifyRepairResponse(
+				single,
+				parsedCompletion({
+					content: 'FINAL_ANSWER: ["A"]',
+					tool_calls: [toolCall("submit_answer", { prediction: ["B"] })],
+				}),
+				choiceFragment,
+			).status,
+		).toBe("rejected");
+		const ordered = {
+			kind: "choice_tokens" as const,
+			raw: "[C, A]",
+			expectedValues: ["C", "A"],
+			sourceLine: "[C, A]",
+		};
+		expect(verifyRepairResponse(multi, parsedCompletion({ content: 'FINAL_ANSWER: ["C", "A"]' }), ordered)).toEqual({
+			status: "accepted",
+			prediction: ["A", "C"],
+			raw: ["C", "A"],
+		});
+		expect(
+			verifyRepairResponse(multi, parsedCompletion({ content: 'FINAL_ANSWER: ["A", "C"]' }), ordered),
+		).toMatchObject({ status: "rejected" });
 	});
 });

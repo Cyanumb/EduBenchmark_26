@@ -7,7 +7,7 @@ import { loadGoldDataset } from "./blind.ts";
 import { DEFAULT_SCORING_CONFIG, fillAnswersMatch, resolveScoringConfig } from "./fill-blank.ts";
 import { average, canonicalJson, isPlainObject, safeFileToken, sha256Hex } from "./normalization.ts";
 import { classifyChoicePrediction, classifyFillPrediction } from "./recovery.ts";
-import { RunStore } from "./storage.ts";
+import { RunStore, withTextRunLock } from "./storage.ts";
 import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
@@ -300,9 +300,35 @@ const CONFIG_REQUIRED = [
 ] as const;
 const RATE_TOLERANCE = 1e-12;
 
-export function nearlyEqualRates(left: number | null, right: number | null): boolean {
+export function nearlyEqualRates(left: unknown, right: unknown): boolean {
 	if (left === null || right === null) return left === right;
+	if (typeof left !== "number" || typeof right !== "number") return false;
+	if (!Number.isFinite(left) || !Number.isFinite(right)) return false;
+	if (left < 0 || left > 1 || right < 0 || right > 1) return false;
 	return Math.abs(left - right) <= RATE_TOLERANCE;
+}
+
+function requireNonnegativeInteger(value: unknown, label: string): number {
+	if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+		throw new ScoringError(`${label} must be a non-negative integer`);
+	}
+	return value;
+}
+
+function requireRate(value: unknown, label: string): number | null {
+	if (value === null) return null;
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+		throw new ScoringError(`${label} must be null or a finite number between 0 and 1`);
+	}
+	return value;
+}
+
+function validateAnomalyBreakdown(value: unknown, label: string): void {
+	if (!isPlainObject(value)) throw new ScoringError(`${label} must be an object`);
+	expectExactKeySet(Object.keys(value), ANOMALY_REASONS, label);
+	for (const reason of ANOMALY_REASONS) {
+		requireNonnegativeInteger(value[reason], `${label}.${reason}`);
+	}
 }
 
 function requireNonEmptyString(value: unknown, label: string): string {
@@ -378,6 +404,44 @@ function validateConfigShape(config: unknown, blind: BlindDataset, scoring: Reso
 	}
 }
 
+const TYPE_SUMMARY_KEYS = [
+	"expected",
+	"attempted",
+	"valid",
+	"correct",
+	"incorrect",
+	"anomalies",
+	"accuracy",
+	"coverage",
+	"anomaly_rate",
+	"anomaly_by_reason",
+] as const;
+const GROUP_SUMMARY_KEYS = ["expected", "correct", "valid", "accuracy"] as const;
+
+function validateTypeSummaryFields(value: unknown, label: string): void {
+	if (!isPlainObject(value)) throw new ScoringError(`${label} must be an object`);
+	expectExactKeySet(Object.keys(value), TYPE_SUMMARY_KEYS, label);
+	for (const key of ["expected", "attempted", "valid", "correct", "incorrect", "anomalies"] as const) {
+		requireNonnegativeInteger(value[key], `${label}.${key}`);
+	}
+	for (const key of ["accuracy", "coverage", "anomaly_rate"] as const) {
+		requireRate(value[key], `${label}.${key}`);
+	}
+	validateAnomalyBreakdown(value.anomaly_by_reason, `${label}.anomaly_by_reason`);
+}
+
+function validateGroupMap(value: unknown, label: string): void {
+	if (!isPlainObject(value)) throw new ScoringError(`${label} must be an object`);
+	for (const [group, rawGroup] of Object.entries(value)) {
+		if (!isPlainObject(rawGroup)) throw new ScoringError(`${label}.${group} must be an object`);
+		expectExactKeySet(Object.keys(rawGroup), GROUP_SUMMARY_KEYS, `${label}.${group}`);
+		for (const key of ["expected", "correct", "valid"] as const) {
+			requireNonnegativeInteger(rawGroup[key], `${label}.${group}.${key}`);
+		}
+		requireRate(rawGroup.accuracy, `${label}.${group}.accuracy`);
+	}
+}
+
 function validateSummaryShape(summary: unknown): asserts summary is PredictionSummary {
 	if (!isPlainObject(summary)) throw new ScoringError("summary must be an object");
 	for (const key of SUMMARY_KEYS) {
@@ -386,9 +450,22 @@ function validateSummaryShape(summary: unknown): asserts summary is PredictionSu
 	for (const key of Object.keys(summary)) {
 		if (!SUMMARY_KEYS.has(key)) throw new ScoringError(`summary has unexpected field "${key}"`);
 	}
+	for (const key of ["expected", "attempted", "valid", "correct", "incorrect", "anomalies"] as const) {
+		requireNonnegativeInteger(summary[key], `summary.${key}`);
+	}
+	for (const key of ["accuracy", "coverage", "anomaly_rate", "macro_by_type"] as const) {
+		requireRate(summary[key], `summary.${key}`);
+	}
+	validateAnomalyBreakdown(summary.anomaly_by_reason, "summary.anomaly_by_reason");
 	if (!isPlainObject(summary.by_type)) throw new ScoringError("summary.by_type must be an object");
 	const byTypeKeys = Object.keys(summary.by_type);
 	expectExactKeySet(byTypeKeys, TEXT_QUESTION_TYPES, "summary.by_type");
+	for (const type of TEXT_QUESTION_TYPES) {
+		validateTypeSummaryFields(summary.by_type[type], `summary.by_type.${type}`);
+	}
+	for (const field of ["by_school_stage", "by_subject"] as const) {
+		validateGroupMap(summary[field], `summary.${field}`);
+	}
 }
 
 function expectExactKeySet(actual: readonly string[], expected: readonly string[], label: string): void {
@@ -515,6 +592,24 @@ export function validatePredictionsStructure(
 		if (row.score === null && row.loss_reason === "not_attempted") {
 			// accounted for by loss_reason
 		}
+		if (row.score !== null && row.prediction !== null) {
+			if (blindQuestion.question_type === "fill_blank") {
+				const classified = classifyFillPrediction(row.prediction);
+				if (classified.kind !== "valid") {
+					const detail = classified.kind === "needs_reformat" ? "needs reformat" : classified.detail;
+					throw new ScoringError(`Invalid fill_blank prediction structure at index ${index}: ${detail}`);
+				}
+			} else {
+				const classified = classifyChoicePrediction(blindQuestion, row.prediction);
+				if (classified.kind !== "valid") {
+					const detail = classified.kind === "needs_reformat" ? "needs reformat" : classified.detail;
+					throw new ScoringError(`Invalid choice prediction structure at index ${index}: ${detail}`);
+				}
+				if (new Set(classified.prediction).size !== row.prediction.length) {
+					throw new ScoringError(`Duplicate option keys in prediction at index ${index}`);
+				}
+			}
+		}
 		rows.push(row);
 	}
 	validateSummaryShape(doc.summary);
@@ -608,64 +703,99 @@ export async function scoreTextRun(input: {
 	readonly goldPath: string;
 	readonly outDir: string;
 	readonly scoringConfig?: unknown;
+	readonly allowIncomplete?: boolean;
 }): Promise<ScoreRunResult> {
 	const scoring = resolveScoringConfig(input.scoringConfig ?? DEFAULT_SCORING_CONFIG);
-	const store = await RunStore.open(input.runDir, { repairTail: false });
-	// Reject unterminated attempted questions and saved fatal errors before scoring.
-	for (const question of store.blind.questions) {
-		const events = store.eventsFor(question.id);
-		const intents = new Map<string, boolean>();
-		let fatal = false;
-		for (const event of events) {
-			if (event.type === "request_intent") intents.set(event.attempt_id, false);
-			else if (event.type === "request_result") {
-				intents.set(event.attempt_id, true);
-				if (event.status === "fatal_error") fatal = true;
+	const runDir = resolve(input.runDir);
+	return withTextRunLock(runDir, async () => {
+		// Sealed-run scoring is read-only under the run lock: never repair/rewrite logs or terminal index while grading.
+		const store = await RunStore.open(runDir, { repairTail: false, readOnly: true });
+		// Reject unterminated attempted questions and saved fatal errors before scoring.
+		for (const question of store.blind.questions) {
+			const events = store.eventsFor(question.id);
+			const intents = new Map<string, boolean>();
+			let fatal = false;
+			for (const event of events) {
+				if (event.type === "request_intent") intents.set(event.attempt_id, false);
+				else if (event.type === "request_result") {
+					intents.set(event.attempt_id, true);
+					if (event.status === "fatal_error") fatal = true;
+				}
+			}
+			if (fatal) throw new ScoringError("Run aborted on a fatal request error and cannot be scored");
+			if (store.terminals.has(question.id)) continue;
+			const hasOpenIntent = [...intents.values()].some((resolved) => !resolved);
+			if (hasOpenIntent)
+				throw new ScoringError("Run has unresolved request intents; resume and finalize before scoring");
+			if (intents.size > 0)
+				throw new ScoringError("Run has attempted questions without terminal state; resume before scoring");
+		}
+		const missingTerminals = store.blind.questions.filter((question) => !store.terminals.has(question.id)).length;
+		if (missingTerminals > 0 && input.allowIncomplete !== true) {
+			throw new ScoringError(
+				`Run is incomplete (${missingTerminals} questions have no terminal state); finish the run or pass --allow-incomplete-draft explicitly`,
+			);
+		}
+		const gold = await loadGoldDataset(input.goldPath, store.blind);
+		const document = buildPredictionsDocument({
+			protocol: store.protocol,
+			blind: store.blind,
+			gold,
+			terminals: store.terminals,
+			scoring,
+		});
+		const validated = validatePredictionsSemantics(document, store.blind, gold, scoring);
+		const json = `${JSON.stringify(validated, null, 2)}\n`;
+		const documentSha256 = sha256Hex(json);
+		await mkdir(resolve(input.outDir), { recursive: true });
+		const base = `Predictions_${safeFileToken(validated.model_id)}_${safeFileToken(validated.run_id)}`;
+		const predictionsPath = join(resolve(input.outDir), `${base}.json`);
+		const auditPath = join(
+			resolve(input.outDir),
+			`ScoringAudit_${safeFileToken(validated.model_id)}_${safeFileToken(validated.run_id)}.json`,
+		);
+		try {
+			const existing = await readFile(predictionsPath, "utf8");
+			if (existing !== json) {
+				throw new ScoringError("Refusing to overwrite an existing Predictions file with different content");
+			}
+		} catch (error) {
+			if (error instanceof ScoringError) throw error;
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		try {
+			const existingAudit = JSON.parse(await readFile(auditPath, "utf8")) as unknown;
+			if (
+				!isPlainObject(existingAudit) ||
+				existingAudit.predictions_sha256 !== documentSha256 ||
+				existingAudit.gold_sha256 !== gold.sha256
+			) {
+				throw new ScoringError("Refusing to overwrite an existing scoring audit for a different batch");
+			}
+		} catch (error) {
+			if (error instanceof ScoringError) throw error;
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				throw new ScoringError("Existing scoring audit is unreadable or for a different batch");
 			}
 		}
-		if (fatal) throw new ScoringError("Run aborted on a fatal request error and cannot be scored");
-		if (store.terminals.has(question.id)) continue;
-		const hasOpenIntent = [...intents.values()].some((resolved) => !resolved);
-		if (hasOpenIntent)
-			throw new ScoringError("Run has unresolved request intents; resume and finalize before scoring");
-		if (intents.size > 0)
-			throw new ScoringError("Run has attempted questions without terminal state; resume before scoring");
-	}
-	const gold = await loadGoldDataset(input.goldPath, store.blind);
-	const document = buildPredictionsDocument({
-		protocol: store.protocol,
-		blind: store.blind,
-		gold,
-		terminals: store.terminals,
-		scoring,
+		await atomicWrite(predictionsPath, json);
+		const audit = {
+			predictions_file: `${base}.json`,
+			predictions_sha256: documentSha256,
+			model_id: validated.model_id,
+			model_version: validated.model_version,
+			run_id: validated.run_id,
+			split: validated.split,
+			dataset_sha256: store.blind.sha256,
+			gold_sha256: gold.sha256,
+			scoring_version: scoring.config.version,
+			scoring_config: scoring.config,
+			scoring_config_sha256: scoring.configSha256,
+			scored_at: new Date().toISOString(),
+		};
+		await atomicWrite(auditPath, `${JSON.stringify(audit, null, 2)}\n`);
+		return { predictionsPath, auditPath, document: validated, documentSha256 };
 	});
-	const validated = validatePredictionsSemantics(document, store.blind, gold, scoring);
-	const json = `${JSON.stringify(validated, null, 2)}\n`;
-	const documentSha256 = sha256Hex(json);
-	await mkdir(resolve(input.outDir), { recursive: true });
-	const base = `Predictions_${safeFileToken(validated.model_id)}_${safeFileToken(validated.run_id)}`;
-	const predictionsPath = join(resolve(input.outDir), `${base}.json`);
-	const auditPath = join(
-		resolve(input.outDir),
-		`ScoringAudit_${safeFileToken(validated.model_id)}_${safeFileToken(validated.run_id)}.json`,
-	);
-	await atomicWrite(predictionsPath, json);
-	const audit = {
-		predictions_file: `${base}.json`,
-		predictions_sha256: documentSha256,
-		model_id: validated.model_id,
-		model_version: validated.model_version,
-		run_id: validated.run_id,
-		split: validated.split,
-		dataset_sha256: store.blind.sha256,
-		gold_sha256: gold.sha256,
-		scoring_version: scoring.config.version,
-		scoring_config: scoring.config,
-		scoring_config_sha256: scoring.configSha256,
-		scored_at: new Date().toISOString(),
-	};
-	await atomicWrite(auditPath, `${JSON.stringify(audit, null, 2)}\n`);
-	return { predictionsPath, auditPath, document: validated, documentSha256 };
 }
 
 export function formatSummaryDisplay(document: PredictionsDocument): string {

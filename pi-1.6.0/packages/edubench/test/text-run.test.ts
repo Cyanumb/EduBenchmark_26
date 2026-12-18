@@ -1,9 +1,19 @@
-import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { parseBlindDataset } from "../src/text-eval/blind.ts";
-import { buildInitialMessages, buildRequestBody, deriveSeed, requestSha256 } from "../src/text-eval/prompts.ts";
+import { runTextCommand } from "../src/text-eval/cli.ts";
+import { callCompletion } from "../src/text-eval/client.ts";
+import { ConfigError, sanitizeServerProps } from "../src/text-eval/config.ts";
+import {
+	buildInitialMessages,
+	buildReinferenceMessages,
+	buildRepairMessages,
+	buildRequestBody,
+	deriveSeed,
+	requestSha256,
+} from "../src/text-eval/prompts.ts";
 import { runQuestion, runTextBatch, TextRunFatalError } from "../src/text-eval/run.ts";
 import { buildProtocol, createTextRun, RunStore, StorageError } from "../src/text-eval/storage.ts";
 import type {
@@ -15,6 +25,7 @@ import type {
 } from "../src/text-eval/types.ts";
 import {
 	completionOf,
+	fillQuestion,
 	goldText,
 	type MockReply,
 	multipleQuestion,
@@ -225,7 +236,7 @@ describe("R2 format repair and R3 reinference", () => {
 				repairRequest = body;
 				return reply({ content: 'FINAL_ANSWER: ["A", "C"]' });
 			}
-			return reply({ content: "推导略\n答案：A、C" });
+			return reply({ content: "推导略\nFINAL_ANSWER: [A, C]" });
 		});
 		cleanup.push(server.close);
 		const fixture = await makeFixture({
@@ -244,7 +255,7 @@ describe("R2 format repair and R3 reinference", () => {
 		});
 		expect(repairRequest?.tools).toBeUndefined();
 		const repairMessages = JSON.stringify(repairRequest?.messages);
-		expect(repairMessages).toContain("A、C");
+		expect(repairMessages).toContain("[A, C]");
 		expect(repairMessages).not.toContain("下列各数中");
 		expect(repairMessages).not.toContain("是偶数的有");
 		expect(repairMessages).not.toContain("选项：");
@@ -267,7 +278,7 @@ describe("R2 format repair and R3 reinference", () => {
 		let calls = 0;
 		const server = await startMockServer(() => {
 			calls++;
-			if (calls === 1) return reply({ content: "推导略\n答案：A、C" });
+			if (calls === 1) return reply({ content: "推导略\nFINAL_ANSWER: [A, C]" });
 			return reply({ content: 'FINAL_ANSWER: ["A", "D"]' });
 		});
 		cleanup.push(server.close);
@@ -841,5 +852,725 @@ describe("concurrency and gold isolation", () => {
 			concurrency: 1,
 		});
 		expect(server.requests).toHaveLength(1);
+	});
+});
+
+describe("Phase 2 code-review regressions (A1/A2/A5)", () => {
+	const legitServerProps = {
+		default_generation_settings: {
+			params: {
+				seed: 4294967295,
+				temperature: 0.8,
+				top_k: 40,
+				top_p: 0.95,
+				min_p: 0.05,
+				max_tokens: 12288,
+				n_predict: -1,
+				chat_format: "Content-only",
+				reasoning_format: "none",
+				reasoning_in_content: false,
+				ignore_eos: false,
+				stream: false,
+				generation_prompt: "GENERATION_PROMPT_SENTINEL",
+				samplers: ["top_k", "top_p"],
+				"speculative.types": "none",
+				lora: [],
+			},
+			n_ctx: 16384,
+		},
+		total_slots: 1,
+		model_alias: "qwen3.5-2b",
+		model_ftype: "Q4_K - Medium",
+		model_path: "C:\\private-models\\qwen3.5-2b\\Qwen3.5-2B-Q4_K_M.gguf",
+		modalities: { vision: false, video: false, audio: false },
+		media_marker: "[img]",
+		endpoint_slots: true,
+		endpoint_props: true,
+		endpoint_metrics: true,
+		ui: false,
+		ui_settings: {},
+		chat_template: "CHAT_TEMPLATE_RAW_SENTINEL {{ messages }}",
+		chat_template_caps: {
+			supports_object_arguments: true,
+			supports_parallel_tool_calls: true,
+			supports_preserve_reasoning: false,
+			supports_reasoning_effort: false,
+			supports_string_content: true,
+			supports_system_role: true,
+			supports_tool_calls: true,
+			supports_tools: true,
+			supports_typed_content: false,
+		},
+		bos_token: "BOS_TOKEN_SENTINEL",
+		eos_token: "EOS_TOKEN_SENTINEL",
+		build_info: "b11669-fixture",
+		is_sleeping: false,
+		cors_proxy_enabled: false,
+	};
+
+	test("renders question, option and repair fragment text literally without dollar or template substitution", () => {
+		const trickyQuestion = "price $$ / $& / $' / $` / $1 / {optionsBlock} / {question} / {fragment}";
+		const tricky = singleQuestion("tricky", {
+			question: trickyQuestion,
+			choices: { E: "$&", A: "$$", C: "{optionsBlock}", B: "$'" },
+		});
+		const parsed = parseBlindDataset(JSON.stringify([tricky]), { split: "dev" });
+		const question = parsed.questions[0];
+		expect(question.question).toBe(trickyQuestion);
+		expect(Object.keys(question.choices)).toEqual(["E", "A", "C", "B"]);
+		const initial = buildInitialMessages(question);
+		const reinf = buildReinferenceMessages(question);
+		for (const message of [initial[1].content, reinf[1].content]) {
+			expect(message).toContain(trickyQuestion);
+			for (const [key, value] of Object.entries(tricky.choices)) {
+				expect(message).toContain(`${key}. ${value}`);
+			}
+			expect(message.indexOf("E. $&")).toBeLessThan(message.indexOf("A. $$"));
+			expect(message.indexOf("A. $$")).toBeLessThan(message.indexOf("C. {optionsBlock}"));
+			expect(message.indexOf("C. {optionsBlock}")).toBeLessThan(message.indexOf("B. $'"));
+		}
+		const fragment = "答案：$& $$ $' $` $1 {fragment} {optionsBlock}";
+		const repair = buildRepairMessages(fragment);
+		expect(repair[1].content).toContain(fragment);
+		expect(repair[1].content).not.toContain("题型：");
+		const request = buildRequestBody({
+			model_id: "qwen3.5-2b",
+			thinking: "off",
+			decoding: {
+				temperature: 0.2,
+				top_p: 0.95,
+				top_k: 40,
+				min_p: 0.05,
+				max_tokens: 512,
+				seed_mode: "sha256-id-v1",
+			},
+			messages: initial,
+			seed: deriveSeed(question.id),
+			includeTools: true,
+		});
+		expect(request.messages[1].content).toContain(trickyQuestion);
+	});
+
+	test("sanitizes legal llama.cpp /props and rejects arbitrary, nested or array props before runs or requests", async () => {
+		const summary = sanitizeServerProps(legitServerProps);
+		expect(summary).toMatchObject({
+			total_slots: 1,
+			model_alias: "qwen3.5-2b",
+			model_ftype: "Q4_K - Medium",
+			model_file: "Qwen3.5-2B-Q4_K_M.gguf",
+			build_info: "b11669-fixture",
+			modalities: { vision: false, video: false, audio: false },
+			default_generation_settings: { n_ctx: 16384, params: { max_tokens: 12288 } },
+		});
+		expect(summary).not.toHaveProperty("chat_template");
+		expect(summary).not.toHaveProperty("model_path");
+		expect(summary).not.toHaveProperty("bos_token");
+		expect(summary).not.toHaveProperty("eos_token");
+		const summaryText = JSON.stringify(summary);
+		for (const sentinel of [
+			"CHAT_TEMPLATE_RAW_SENTINEL",
+			"private-models",
+			"BOS_TOKEN_SENTINEL",
+			"EOS_TOKEN_SENTINEL",
+			"GENERATION_PROMPT_SENTINEL",
+		]) {
+			expect(summaryText).not.toContain(sentinel);
+		}
+		const invalidProps: readonly unknown[] = [
+			{ answers: ["PRIVATE_IN_PROPS"], answer_text: ["PRIVATE_SENTINEL"], credentials: "NOT_A_REAL_KEY" },
+			[],
+			[legitServerProps],
+			{ ...legitServerProps, answer_text: ["PRIVATE_SENTINEL"] },
+			{
+				...legitServerProps,
+				default_generation_settings: { n_ctx: 1, params: { answers: ["PRIVATE_SENTINEL"] } },
+			},
+			{ ...legitServerProps, modalities: { vision: "PRIVATE_SENTINEL" } },
+			{ ...legitServerProps, chat_template_caps: { supports_tools: ["PRIVATE_SENTINEL"] } },
+			{ ...legitServerProps, ui_settings: { answers: "PRIVATE_SENTINEL" } },
+			{ ...legitServerProps, default_generation_settings: [1, 2, 3] },
+		];
+		for (const bad of invalidProps) {
+			let caught: unknown;
+			try {
+				sanitizeServerProps(bad);
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(ConfigError);
+			const message = (caught as Error).message;
+			expect(message).not.toContain("PRIVATE_SENTINEL");
+			expect(message).not.toContain("NOT_A_REAL_KEY");
+			expect(message).not.toContain("PRIVATE_IN_PROPS");
+		}
+
+		const server = await startMockServer(() => reply({ content: 'FINAL_ANSWER: ["C"]' }));
+		cleanup.push(server.close);
+		const roots = await Promise.all([
+			mkdtemp(join(tmpdir(), "edubench-props-api-")),
+			mkdtemp(join(tmpdir(), "edubench-props-cli-")),
+		]);
+		for (const dir of roots) cleanup.push(() => rm(dir, { recursive: true, force: true }));
+		const [root, cliRoot] = roots;
+		const blind = parseBlindDataset(JSON.stringify([singleQuestion("s1")]), { split: "dev" });
+		const protocol = buildProtocol({
+			runId: "props-legal",
+			split: "dev",
+			modelId: "qwen3.5-2b",
+			modelVersion: "Q4_K_M-fixture",
+			datasetVersion: "dev-synthetic",
+			datasetSha256: blind.sha256,
+			datasetCount: 1,
+			thinking: "off",
+			decoding: {
+				temperature: 0.2,
+				top_p: 0.95,
+				top_k: 40,
+				min_p: 0.05,
+				max_tokens: 512,
+				seed_mode: "sha256-id-v1",
+			},
+			concurrency: 1,
+			backendBuild: "b11669-fixture",
+			baseUrl: server.baseUrl,
+			retryBackoffMs: 0,
+			timeoutMs: 5000,
+		});
+		for (const bad of invalidProps) {
+			const before = await readdir(root);
+			await expect(createTextRun({ outputRoot: root, protocol, blind, serverProps: bad })).rejects.toBeInstanceOf(
+				ConfigError,
+			);
+			expect(await readdir(root)).toEqual(before);
+		}
+		expect(server.requests).toHaveLength(0);
+		const legalDir = await createTextRun({
+			outputRoot: root,
+			protocol,
+			blind,
+			serverProps: legitServerProps,
+		});
+		const legalSnapshot = await readFile(join(legalDir, "snapshot.json"), "utf8");
+		expect(legalSnapshot).toContain("chat_template_sha256");
+		expect(legalSnapshot).not.toContain("CHAT_TEMPLATE_RAW_SENTINEL");
+		expect(legalSnapshot).not.toContain("private-models");
+		expect(legalSnapshot).not.toContain("PRIVATE_SENTINEL");
+		const snapshotObject = JSON.parse(legalSnapshot) as { server_props: Record<string, unknown> };
+		expect(snapshotObject.server_props).toHaveProperty("model_file", "Qwen3.5-2B-Q4_K_M.gguf");
+		expect(snapshotObject.server_props).not.toHaveProperty("model_path");
+		expect(snapshotObject.server_props).not.toHaveProperty("chat_template");
+		const legalStore = await RunStore.open(legalDir, { repairTail: true });
+		await runTextBatch(legalStore, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(1);
+		expect(legalStore.terminals.get("s1")).toMatchObject({ outcome: "valid", prediction: ["C"] });
+
+		// CLI path: fake or array props return nonzero before any request or run directory; legal props pass.
+		const blindPath = join(cliRoot, "blind.json");
+		await writeFile(blindPath, JSON.stringify([singleQuestion("s1")]), "utf8");
+		const fakePropsPath = join(cliRoot, "fake-props.json");
+		await writeFile(
+			fakePropsPath,
+			JSON.stringify({
+				answers: ["PRIVATE_IN_PROPS"],
+				answer_text: ["PRIVATE_SENTINEL"],
+				credentials: "NOT_A_REAL_KEY",
+			}),
+			"utf8",
+		);
+		const arrayPropsPath = join(cliRoot, "array-props.json");
+		await writeFile(arrayPropsPath, JSON.stringify([legitServerProps]), "utf8");
+		const baseArgs = [
+			"--split",
+			"dev",
+			"--blind",
+			blindPath,
+			"--no-shuffle",
+			"--model",
+			"qwen3.5-2b",
+			"--model-version",
+			"fixture",
+			"--base-url",
+			server.baseUrl,
+			"--thinking",
+			"off",
+			"--max-tokens",
+			"512",
+			"--output-dir",
+			cliRoot,
+		];
+		expect(
+			await runTextCommand("text-run", [...baseArgs, "--server-props", fakePropsPath, "--run-id", "fakeprops"]),
+		).toBe(1);
+		expect(
+			await runTextCommand("text-run", [...baseArgs, "--server-props", arrayPropsPath, "--run-id", "arrayprops"]),
+		).toBe(1);
+		expect(server.requests).toHaveLength(1);
+		expect((await readdir(cliRoot)).filter((entry) => entry.startsWith("run-"))).toEqual([]);
+		const legalPropsPath = join(cliRoot, "legal-props.json");
+		await writeFile(legalPropsPath, JSON.stringify(legitServerProps), "utf8");
+		expect(
+			await runTextCommand("text-run", [...baseArgs, "--server-props", legalPropsPath, "--run-id", "legalprops"]),
+		).toBe(0);
+		expect(server.requests).toHaveLength(2);
+		const cliSnapshot = await readFile(join(cliRoot, "run-legalprops", "snapshot.json"), "utf8");
+		expect(cliSnapshot).toContain("chat_template_sha256");
+		expect(cliSnapshot).not.toContain("private-models");
+		expect(cliSnapshot).not.toContain("PRIVATE_SENTINEL");
+	});
+
+	test("fake gold sentinels swapped or removed across R0/T/R2/R3 and both modes leave requests/decisions/terminals identical", async () => {
+		const questions = [
+			singleQuestion("artificial-s", { question: "SENTINEL_SINGLE_Q" }),
+			multipleQuestion("artificial-m", { question: "SENTINEL_MULTI_Q" }),
+			fillQuestion("artificial-f", { question: "SENTINEL_FILL_Q ______" }),
+		];
+		const root = await mkdtemp(join(tmpdir(), "edubench-sentinel-phases-"));
+		cleanup.push(() => rm(root, { recursive: true, force: true }));
+		const goldPath = join(root, "fixture-gold.json");
+		for (const mode of ["off", "high"] as const) {
+			let reference: string | undefined;
+			for (const markerId of ["ALPHA", "BETA", null] as const) {
+				if (markerId) {
+					await writeFile(
+						goldPath,
+						JSON.stringify([
+							{
+								id: "artificial-s",
+								answers: [markerId === "ALPHA" ? "A" : "C"],
+								answer_text: [`PRIVATE_${markerId}`],
+							},
+						]),
+						"utf8",
+					);
+				} else {
+					await rm(goldPath, { force: true });
+				}
+				const queue: MockReply[] = [
+					{ status: 503, body: { error: { message: "busy" } } },
+					reply({ content: 'FINAL_ANSWER: ["B"]' }),
+					reply({ content: "推导略\nFINAL_ANSWER: [A, C]" }),
+					reply({ content: 'FINAL_ANSWER: ["A", "C"]' }),
+					reply({ content: "推导未完成", finish_reason: "length" }),
+					reply({ content: 'FINAL_ANSWER: ["42"]' }),
+				];
+				const server = await startMockServer(() => {
+					const next = queue.shift();
+					if (!next) throw new Error("unexpected mock request");
+					return next;
+				});
+				cleanup.push(server.close);
+				const runId = `sentinel-${mode}-${markerId ?? "none"}`;
+				const blindText = JSON.stringify(questions);
+				const blind = parseBlindDataset(blindText, { split: "dev" });
+				const protocol = buildProtocol({
+					runId,
+					split: "dev",
+					modelId: "qwen3.5-2b",
+					modelVersion: "fixture",
+					datasetVersion: "fixture",
+					datasetSha256: blind.sha256,
+					datasetCount: questions.length,
+					thinking: mode,
+					decoding: {
+						temperature: 0.2,
+						top_p: 0.95,
+						top_k: 40,
+						min_p: 0.05,
+						max_tokens: 512,
+						seed_mode: "sha256-id-v1",
+					},
+					concurrency: 1,
+					backendBuild: "b11669-fixture",
+					baseUrl: server.baseUrl,
+					retryBackoffMs: 0,
+					timeoutMs: 10000,
+				});
+				const runDir = await createTextRun({ outputRoot: root, protocol, blind });
+				const store = await RunStore.open(runDir, { repairTail: true });
+				await runTextBatch(store, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+				expect(server.requests).toHaveLength(6);
+				expect(store.terminals.get("artificial-s")).toMatchObject({
+					outcome: "valid",
+					prediction: ["B"],
+					stage: "R0",
+					attempts_used: 2,
+				});
+				expect(store.terminals.get("artificial-m")).toMatchObject({
+					outcome: "valid",
+					prediction: ["A", "C"],
+					stage: "R2",
+					attempts_used: 2,
+				});
+				expect(store.terminals.get("artificial-f")).toMatchObject({
+					outcome: "valid",
+					prediction: ["42"],
+					stage: "R3",
+					attempts_used: 2,
+				});
+				const phases = intentEvents(store).map((intent) => intent.phase);
+				expect(phases).toContain("t_retry");
+				expect(phases).toContain("r2_repair");
+				expect(phases).toContain("r3_reinference");
+				const eventsPath = join(runDir, "events.jsonl");
+				const eventText = await readFile(eventsPath, "utf8");
+				const snapshotText = await readFile(join(runDir, "snapshot.json"), "utf8");
+				const terminalText = await readFile(join(runDir, "terminals.json"), "utf8");
+				for (const text of [eventText, snapshotText, terminalText, JSON.stringify(server.requests)]) {
+					expect(text).not.toContain("PRIVATE_");
+				}
+				const events = eventText
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line) as Record<string, unknown>);
+				const decisions = events
+					.filter((event) => event.type === "recovery_decision")
+					.map(({ run_id: _runId, seq: _seq, ts: _ts, ...rest }) => rest);
+				const evidence = JSON.stringify({
+					requests: server.requests.map((request) => request.body),
+					decisions,
+					terminals: Array.from(store.terminals.values()),
+				});
+				if (reference === undefined) reference = evidence;
+				else expect(evidence).toBe(reference);
+			}
+		}
+	});
+
+	test("offline replay completes a third persisted response without new requests and can be reopened repeatedly", async () => {
+		let calls = 0;
+		const server = await startMockServer(() => {
+			calls++;
+			if (calls === 1) return { status: 503, body: { error: { message: "busy" } } };
+			if (calls === 2) return { status: 429, body: { error: { message: "rate" } } };
+			return reply({ content: 'FINAL_ANSWER: ["C"]' });
+		});
+		cleanup.push(server.close);
+		const fixture = await makeFixture({ questions: [singleQuestion("s1")], baseUrl: server.baseUrl });
+		await runTextBatch(fixture.store, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+		const eventsPath = join(fixture.runDir, "events.jsonl");
+		const lines = (await readFile(eventsPath, "utf8")).trim().split("\n");
+		const lastResult = lines.findLastIndex((line) => JSON.parse(line).type === "request_result");
+		await writeFile(eventsPath, `${lines.slice(0, lastResult + 1).join("\n")}\n`, "utf8");
+		await writeFile(join(fixture.runDir, "terminals.json"), "{}\n", "utf8");
+		const replay = await RunStore.open(fixture.runDir, { repairTail: true });
+		await runTextBatch(replay, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+		expect(replay.terminals.get("s1")).toMatchObject({
+			outcome: "valid",
+			prediction: ["C"],
+			attempts_used: 3,
+		});
+		const reopened = await RunStore.open(fixture.runDir, { repairTail: false });
+		expect(reopened.terminals.get("s1")).toEqual(replay.terminals.get("s1"));
+		await runTextBatch(reopened, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+		expect(reopened.terminals.get("s1")).toEqual(replay.terminals.get("s1"));
+	});
+
+	test("offline replay of a third in-flight intent converges to request_failed without a fourth request", async () => {
+		let calls = 0;
+		const server = await startMockServer(() => {
+			calls++;
+			if (calls === 1) return { status: 503, body: { error: { message: "busy" } } };
+			if (calls === 2) return { status: 429, body: { error: { message: "rate" } } };
+			return reply({ content: 'FINAL_ANSWER: ["C"]' });
+		});
+		cleanup.push(server.close);
+		const fixture = await makeFixture({ questions: [singleQuestion("s1")], baseUrl: server.baseUrl });
+		await runTextBatch(fixture.store, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+		const eventsPath = join(fixture.runDir, "events.jsonl");
+		const lines = (await readFile(eventsPath, "utf8")).trim().split("\n");
+		const lastIntent = lines.findLastIndex((line) => JSON.parse(line).type === "request_intent");
+		await writeFile(eventsPath, `${lines.slice(0, lastIntent + 1).join("\n")}\n`, "utf8");
+		await writeFile(join(fixture.runDir, "terminals.json"), "{}\n", "utf8");
+		const replay = await RunStore.open(fixture.runDir, { repairTail: true });
+		await runTextBatch(replay, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+		expect(replay.terminals.get("s1")).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "request_failed",
+			attempted: true,
+			attempts_used: 3,
+		});
+		const reopened = await RunStore.open(fixture.runDir, { repairTail: false });
+		expect(reopened.terminals.get("s1")).toEqual(replay.terminals.get("s1"));
+		await runTextBatch(reopened, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+	});
+
+	test("offline replay completes a third R2 repair response with zero new requests", async () => {
+		let calls = 0;
+		const server = await startMockServer((request) => {
+			calls++;
+			const text = JSON.stringify(request.body.messages);
+			if (!text.includes("答案片段")) return reply({ content: "推导略\nFINAL_ANSWER: [A, C]" });
+			if (calls === 2) return { status: 503, body: { error: { message: "busy" } } };
+			return reply({ content: 'FINAL_ANSWER: ["A", "C"]' });
+		});
+		cleanup.push(server.close);
+		const fixture = await makeFixture({ questions: [multipleQuestion("m1")], baseUrl: server.baseUrl });
+		await runTextBatch(fixture.store, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+		expect(fixture.store.terminals.get("m1")).toMatchObject({
+			outcome: "valid",
+			prediction: ["A", "C"],
+			stage: "R2",
+			attempts_used: 3,
+		});
+		const eventsPath = join(fixture.runDir, "events.jsonl");
+		const lines = (await readFile(eventsPath, "utf8")).trim().split("\n");
+		const lastResult = lines.findLastIndex((line) => JSON.parse(line).type === "request_result");
+		await writeFile(eventsPath, `${lines.slice(0, lastResult + 1).join("\n")}\n`, "utf8");
+		await writeFile(join(fixture.runDir, "terminals.json"), "{}\n", "utf8");
+		const replay = await RunStore.open(fixture.runDir, { repairTail: true });
+		await runTextBatch(replay, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+		expect(replay.terminals.get("m1")).toMatchObject({
+			outcome: "valid",
+			prediction: ["A", "C"],
+			stage: "R2",
+			attempts_used: 3,
+		});
+		const reopened = await RunStore.open(fixture.runDir, { repairTail: false });
+		expect(reopened.terminals.get("m1")).toEqual(replay.terminals.get("m1"));
+		await runTextBatch(reopened, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+	});
+
+	test("offline replay completes a third R3 response with zero new requests", async () => {
+		let calls = 0;
+		const server = await startMockServer((request) => {
+			calls++;
+			const text = JSON.stringify(request.body.messages);
+			if (!text.includes("上一次作答没有产生完整可解析的最终答案")) {
+				return reply({ content: "推导未完成", finish_reason: "length" });
+			}
+			if (calls === 2) return { status: 429, body: { error: { message: "rate" } } };
+			return reply({ content: 'FINAL_ANSWER: ["C"]' });
+		});
+		cleanup.push(server.close);
+		const fixture = await makeFixture({ questions: [singleQuestion("s1")], baseUrl: server.baseUrl });
+		await runTextBatch(fixture.store, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+		expect(fixture.store.terminals.get("s1")).toMatchObject({
+			outcome: "valid",
+			prediction: ["C"],
+			stage: "R3",
+			attempts_used: 3,
+		});
+		const eventsPath = join(fixture.runDir, "events.jsonl");
+		const lines = (await readFile(eventsPath, "utf8")).trim().split("\n");
+		const lastResult = lines.findLastIndex((line) => JSON.parse(line).type === "request_result");
+		await writeFile(eventsPath, `${lines.slice(0, lastResult + 1).join("\n")}\n`, "utf8");
+		await writeFile(join(fixture.runDir, "terminals.json"), "{}\n", "utf8");
+		const replay = await RunStore.open(fixture.runDir, { repairTail: true });
+		await runTextBatch(replay, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+		expect(replay.terminals.get("s1")).toMatchObject({
+			outcome: "valid",
+			prediction: ["C"],
+			stage: "R3",
+			attempts_used: 3,
+		});
+		const reopened = await RunStore.open(fixture.runDir, { repairTail: false });
+		expect(reopened.terminals.get("s1")).toEqual(replay.terminals.get("s1"));
+		await runTextBatch(reopened, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(3);
+	});
+
+	test("repairs a valid final record missing LF and rejects a newline-terminated incomplete record as corruption", async () => {
+		const server = await startMockServer(() => reply({ content: 'FINAL_ANSWER: ["C"]' }));
+		cleanup.push(server.close);
+		const fixture = await makeFixture({ questions: [singleQuestion("s1")], baseUrl: server.baseUrl });
+		await runTextBatch(fixture.store, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		const eventsPath = join(fixture.runDir, "events.jsonl");
+		const lines = (await readFile(eventsPath, "utf8")).trim().split("\n");
+		const prefix = lines.filter((line) => {
+			const event = JSON.parse(line) as { type: string };
+			return event.type === "request_intent" || event.type === "request_result";
+		});
+		await writeFile(eventsPath, prefix.join("\n"), "utf8");
+		await writeFile(join(fixture.runDir, "terminals.json"), "{}\n", "utf8");
+		const opened = await RunStore.open(fixture.runDir, { repairTail: true });
+		expect((await readFile(eventsPath, "utf8")).endsWith("\n")).toBe(true);
+		await runTextBatch(opened, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(1);
+		expect(opened.terminals.get("s1")).toMatchObject({ outcome: "valid", prediction: ["C"] });
+		const reopened = await RunStore.open(fixture.runDir, { repairTail: true });
+		expect(reopened.terminals.get("s1")).toEqual(opened.terminals.get("s1"));
+		expect(reopened.events.every((event, index) => event.seq === index + 1)).toBe(true);
+		const complete = await readFile(eventsPath, "utf8");
+		await writeFile(eventsPath, `${complete}{broken\n`, "utf8");
+		await expect(RunStore.open(fixture.runDir, { repairTail: true })).rejects.toThrow(/Corrupt events.jsonl/);
+	});
+
+	test("rejects tampered requests even with recomputed hashes, unknown events, post-terminal events and mismatched counts", async () => {
+		const server = await startMockServer(() => reply({ content: 'FINAL_ANSWER: ["C"]' }));
+		cleanup.push(server.close);
+		const fixture = await makeFixture({ questions: [singleQuestion("s1")], baseUrl: server.baseUrl });
+		await runTextBatch(fixture.store, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		const eventsPath = join(fixture.runDir, "events.jsonl");
+		const protocolPath = join(fixture.runDir, "protocol.json");
+		const goodProtocol = await readFile(protocolPath, "utf8");
+		const goodLines = (await readFile(eventsPath, "utf8")).trim().split("\n");
+		const writeEvents = async (lines: readonly string[]) => {
+			await writeFile(eventsPath, `${lines.join("\n")}\n`, "utf8");
+		};
+		const expectRejected = async (lines: readonly string[], pattern: RegExp) => {
+			await writeEvents(lines);
+			await expect(RunStore.open(fixture.runDir, { repairTail: true })).rejects.toThrow(pattern);
+			await writeEvents(goodLines);
+		};
+
+		const unknownType = JSON.parse(goodLines[1]) as Record<string, unknown>;
+		unknownType.type = "mystery_event";
+		await expectRejected([goodLines[0], JSON.stringify(unknownType), ...goodLines.slice(2)], /unknown event type/);
+
+		const hashTampered = JSON.parse(goodLines[0]) as {
+			request: { chat_template_kwargs: { enable_thinking: boolean } };
+		};
+		hashTampered.request.chat_template_kwargs.enable_thinking = true;
+		await expectRejected([JSON.stringify(hashTampered), ...goodLines.slice(1)], /hash does not match/);
+
+		const protocolTampered = JSON.parse(goodLines[0]) as {
+			request: { chat_template_kwargs: { enable_thinking: boolean } };
+			request_sha256: string;
+		};
+		protocolTampered.request.chat_template_kwargs.enable_thinking = true;
+		protocolTampered.request_sha256 = requestSha256(
+			protocolTampered.request as unknown as Parameters<typeof requestSha256>[0],
+		);
+		await expectRejected(
+			[JSON.stringify(protocolTampered), ...goodLines.slice(1)],
+			/does not match the frozen protocol/,
+		);
+
+		const maxTokensTampered = JSON.parse(goodLines[0]) as {
+			request: { max_tokens: number };
+			request_sha256: string;
+		};
+		maxTokensTampered.request.max_tokens = 9999;
+		maxTokensTampered.request_sha256 = requestSha256(
+			maxTokensTampered.request as unknown as Parameters<typeof requestSha256>[0],
+		);
+		await expectRejected(
+			[JSON.stringify(maxTokensTampered), ...goodLines.slice(1)],
+			/does not match the frozen protocol/,
+		);
+
+		const attemptNoTampered = JSON.parse(goodLines[0]) as { attempt_no: number };
+		attemptNoTampered.attempt_no = 2;
+		await expectRejected([JSON.stringify(attemptNoTampered), ...goodLines.slice(1)], /attempt_no is not sequential/);
+
+		const attemptsTampered = JSON.parse(goodLines.at(-1) as string) as {
+			terminal: { attempts_used: number };
+		};
+		attemptsTampered.terminal.attempts_used = 2;
+		await expectRejected([...goodLines.slice(0, -1), JSON.stringify(attemptsTampered)], /attempts_used/);
+
+		const attemptedTampered = JSON.parse(goodLines.at(-1) as string) as {
+			terminal: { attempted: boolean };
+		};
+		attemptedTampered.terminal.attempted = false;
+		await expectRejected([...goodLines.slice(0, -1), JSON.stringify(attemptedTampered)], /attempted flag/);
+
+		const firstIntent = JSON.parse(goodLines[0]) as Record<string, unknown>;
+		const afterTerminal = {
+			...firstIntent,
+			seq: goodLines.length + 1,
+			attempt_id: "after-terminal-a2",
+			attempt_no: 2,
+			phase: "t_retry",
+			retry_of: firstIntent.attempt_id,
+		};
+		await expectRejected(
+			[...goodLines, JSON.stringify(afterTerminal)],
+			/after the question already reached a terminal state/,
+		);
+
+		const tamperedProtocol = JSON.parse(goodProtocol) as { recovery_version: string };
+		tamperedProtocol.recovery_version = "text-recover-v1";
+		await writeFile(protocolPath, `${JSON.stringify(tamperedProtocol, null, 2)}\n`, "utf8");
+		await expect(RunStore.open(fixture.runDir, { repairTail: true })).rejects.toThrow(/Unsupported recovery_version/);
+		await writeFile(protocolPath, goodProtocol, "utf8");
+
+		const twoServer = await startMockServer(() => reply({ content: 'FINAL_ANSWER: ["C"]' }));
+		cleanup.push(twoServer.close);
+		const twoFixture = await makeFixture({
+			questions: [singleQuestion("s1"), singleQuestion("s2")],
+			baseUrl: twoServer.baseUrl,
+		});
+		await runTextBatch(twoFixture.store, { baseUrl: twoServer.baseUrl, apiKey: null, concurrency: 1 });
+		const twoEventsPath = join(twoFixture.runDir, "events.jsonl");
+		const twoLines = (await readFile(twoEventsPath, "utf8")).trim().split("\n");
+		const terminalIndex = twoLines.findIndex((line) => {
+			const event = JSON.parse(line) as { type: string; terminal?: { question_id: string } };
+			return event.type === "terminal" && event.terminal?.question_id === "s1";
+		});
+		expect(terminalIndex).toBeGreaterThanOrEqual(0);
+		const mismatchedTerminal = JSON.parse(twoLines[terminalIndex]) as { question_id: string };
+		mismatchedTerminal.question_id = "s2";
+		const alteredLines = [...twoLines];
+		alteredLines[terminalIndex] = JSON.stringify(mismatchedTerminal);
+		await writeFile(twoEventsPath, `${alteredLines.join("\n")}\n`, "utf8");
+		await expect(RunStore.open(twoFixture.runDir, { repairTail: true })).rejects.toThrow(
+			/does not match its payload/,
+		);
+	});
+
+	test("does not follow redirects and keeps 4xx fatal even when the error body is unreadable", async () => {
+		const server = await startMockServer(() => ({
+			status: 307,
+			headers: { location: "/v1/chat/completions" },
+			body: {},
+		}));
+		cleanup.push(server.close);
+		const question = singleQuestion("s1");
+		const body = buildRequestBody({
+			model_id: "qwen3.5-2b",
+			thinking: "off",
+			decoding: {
+				temperature: 0.2,
+				top_p: 0.95,
+				top_k: 40,
+				min_p: 0.05,
+				max_tokens: 512,
+				seed_mode: "sha256-id-v1",
+			},
+			messages: buildInitialMessages(question),
+			seed: deriveSeed(question.id),
+			includeTools: true,
+		});
+		const redirectResult = await callCompletion({
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			body,
+			timeoutMs: 5000,
+		});
+		expect(redirectResult).toMatchObject({ status: "fatal_error", http_status: 307 });
+		expect(server.requests).toHaveLength(1);
+
+		const originalFetch = globalThis.fetch;
+		try {
+			globalThis.fetch = (async () =>
+				({
+					status: 400,
+					text: async () => {
+						throw new Error("body unreadable");
+					},
+				}) as unknown as Response) as unknown as typeof fetch;
+			const fatalResult = await callCompletion({
+				baseUrl: "http://127.0.0.1:1/v1",
+				apiKey: null,
+				body,
+				timeoutMs: 5000,
+			});
+			expect(fatalResult).toMatchObject({ status: "fatal_error", http_status: 400 });
+			expect(fatalResult.status === "fatal_error" && fatalResult.error).toMatch(/unreadable/);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
 	});
 });

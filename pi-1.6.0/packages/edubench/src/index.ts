@@ -31,6 +31,7 @@ export {
 	comparePredictionFiles,
 	formatComparisonMarkdown,
 } from "./text-eval/compare.ts";
+export { ConfigError, sanitizeServerProps } from "./text-eval/config.ts";
 export {
 	DEFAULT_SCORING_CONFIG,
 	fillAnswersMatch,

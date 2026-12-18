@@ -36,7 +36,19 @@ describe("strict blind dataset loader", () => {
 			{ record: { ...base, choices: { A: "1" } }, pattern: /at least two options/ },
 			{ record: { ...base, choices: { A: "1", B: " " } }, pattern: /option values must be non-empty strings/ },
 			{ record: { ...base, choices: { A: "1", " a ": "2" } }, pattern: /option keys/ },
-			{ record: { ...base, choices: { A: "1", a: "2" } }, pattern: /duplicate or empty option key/ },
+			{ record: { ...base, choices: { A: "1", a: "2" } }, pattern: /option keys must be single uppercase/ },
+			{
+				record: { ...base, choices: { A: "1", B: "2", answers: sentinel } },
+				pattern: /forbidden option key/,
+			},
+			{
+				record: { ...base, choices: JSON.parse(`{"A":"1","B":"2","__proto__":"${sentinel}"}`) },
+				pattern: /forbidden option key/,
+			},
+			{
+				record: { ...base, choices: { A: "1", B: "2", AB: sentinel } },
+				pattern: /option keys must be single uppercase/,
+			},
 			{
 				record: { ...fillQuestion("f"), choices: { A: "1", B: "2" } },
 				pattern: /fill_blank questions must have an empty choices object/,
@@ -57,6 +69,38 @@ describe("strict blind dataset loader", () => {
 			expect((caught as Error).message).toMatch(pattern);
 			expect((caught as Error).message).not.toContain(sentinel);
 		}
+	});
+
+	test("rejects nested answer metadata, prototype keys and non-object choices without echoing values", () => {
+		const sentinel = "NESTED_BLIND_SENTINEL_98765";
+		const base = singleQuestion("q1");
+		const cases: readonly string[] = [
+			JSON.stringify([{ ...base, choices: { A: "甲", B: "乙", answers: sentinel } }]),
+			JSON.stringify([{ ...base, choices: { A: "甲", B: "乙", answer_text: sentinel } }]),
+			JSON.stringify([{ ...base, choices: JSON.parse(`{"A":"甲","B":"乙","__proto__":"${sentinel}"}`) }]),
+			JSON.stringify([{ ...base, choices: JSON.parse(`{"A":"甲","B":"乙","constructor":"${sentinel}"}`) }]),
+			JSON.stringify([{ ...base, choices: [] }]),
+			JSON.stringify([
+				JSON.parse(
+					`{"id":"q1","school_stage":"高中","grade":10,"subject":"数学","question_type":"single_choice","question":"x","choices":{"A":"1","B":"2"},"answers":"${sentinel}"}`,
+				),
+			]),
+		];
+		for (const raw of cases) {
+			let caught: unknown;
+			try {
+				parseBlindDataset(raw, { split: "dev" });
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toBeInstanceOf(BlindDatasetError);
+			expect((caught as Error).message).not.toContain(sentinel);
+		}
+		// Legitimate option labels are single uppercase letters and are not limited to A-D.
+		const withFiveAndZ = singleQuestion("q1", {
+			choices: { A: "1", B: "2", C: "3", D: "4", E: "5", Z: "26" },
+		});
+		expect(parseBlindDataset(JSON.stringify([withFiveAndZ]), { split: "dev" }).questions[0].choices.Z).toBe("26");
 	});
 
 	test("rejects invalid JSON, non-arrays, empty datasets and duplicate ids", () => {

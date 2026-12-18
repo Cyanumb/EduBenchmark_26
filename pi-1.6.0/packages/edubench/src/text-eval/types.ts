@@ -78,7 +78,7 @@ export type TextProtocol = {
 	readonly prompt_version: string;
 	readonly prompt_sha256: string;
 	readonly tool_schema_sha256: string;
-	readonly recovery_version: "text-recover-v1";
+	readonly recovery_version: "text-recover-v2";
 	readonly max_requests_per_question: 3;
 	readonly retry_backoff_ms: number;
 	readonly timeout_ms: number;
@@ -89,7 +89,7 @@ export type TextProtocol = {
 	readonly protocol_hash: string;
 };
 
-export type ImmutableProtocolFields = Omit<TextProtocol, "protocol_hash" | "base_url" | "concurrency">;
+export type ImmutableProtocolFields = Omit<TextProtocol, "protocol_hash">;
 
 export type BasePhase = "r0" | "r2_repair" | "r3_reinference";
 export type AttemptPhase = BasePhase | "t_retry";

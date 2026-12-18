@@ -100,7 +100,7 @@ function parseBlindRecord(record: unknown, index: number, seen: Set<string>): Bl
 		if (!BLIND_FIELD_SET.has(key)) throw new BlindDatasetError(`${location}: unexpected field "${key}"`);
 	}
 	for (const field of BLIND_FIELDS) {
-		if (!(field in record)) throw new BlindDatasetError(`${location}: missing required field "${field}"`);
+		if (!Object.hasOwn(record, field)) throw new BlindDatasetError(`${location}: missing required field "${field}"`);
 	}
 	const id = record.id;
 	if (typeof id !== "string" || id.trim().length === 0) {
@@ -144,14 +144,21 @@ function parseBlindRecord(record: unknown, index: number, seen: Set<string>): Bl
 		if (typeof choice !== "string" || choice.trim().length === 0) {
 			throw new BlindDatasetError(`${location}: option values must be non-empty strings`);
 		}
-		if (rawKey.trim().length === 0 || rawKey !== rawKey.trim()) {
-			throw new BlindDatasetError(
-				`${location}: option keys must be non-empty strings without surrounding whitespace`,
-			);
+		if (
+			rawKey === "answers" ||
+			rawKey === "answer_text" ||
+			rawKey === "__proto__" ||
+			rawKey === "constructor" ||
+			rawKey === "prototype"
+		) {
+			throw new BlindDatasetError(`${location}: forbidden option key`);
+		}
+		if (!/^[A-Z]$/.test(rawKey)) {
+			throw new BlindDatasetError(`${location}: option keys must be single uppercase ASCII letters A-Z`);
 		}
 		const normalized = normalizeChoiceLabel(rawKey);
-		if (normalized.length === 0 || normalizedKeys.has(normalized)) {
-			throw new BlindDatasetError(`${location}: duplicate or empty option key after normalization`);
+		if (normalizedKeys.has(normalized)) {
+			throw new BlindDatasetError(`${location}: duplicate option key`);
 		}
 		normalizedKeys.add(normalized);
 		choices[rawKey] = choice;

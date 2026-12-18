@@ -304,7 +304,7 @@ export async function runQuestion(
 	let fragment: RepairFragment | null = null;
 	let transientFailuresOnAction = 0;
 	let cursor = 0;
-	let attemptsUsed = attempts.length;
+	let attemptsUsed = 0;
 	let terminal: TerminalState | null = null;
 
 	const decision = (
@@ -355,6 +355,7 @@ export async function runQuestion(
 				throw new StorageError("Saved retry_of link does not match the deterministic trial state machine");
 			}
 			cursor++;
+			attemptsUsed++;
 			attempt = existing;
 			if (attempt.result.status === "fatal_error") {
 				throw new TextRunFatalError(

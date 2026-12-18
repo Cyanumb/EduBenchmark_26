@@ -8,8 +8,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import lockfile from "proper-lockfile";
 import { parseBlindDataset } from "./blind.ts";
+import { sanitizeServerProps } from "./config.ts";
 import { canonicalJson, isPlainObject, sanitizeUrlForLog, sha256Hex } from "./normalization.ts";
 import {
+	buildInitialMessages,
+	buildReinferenceMessages,
+	buildRepairMessages,
+	buildRequestBody,
+	deriveSeed,
 	MAX_REQUESTS_PER_QUESTION,
 	PREDICTIONS_PROTOCOL_VERSION,
 	PROMPT_VERSION,
@@ -20,6 +26,7 @@ import {
 	REPAIR_SYSTEM_PROMPT,
 	REPAIR_USER_TEMPLATE,
 	RUN_PROTOCOL_VERSION,
+	requestSha256,
 	SEED_MODE,
 	SUBMIT_ANSWER_TOOL,
 	SYSTEM_PROMPT_INITIAL,
@@ -29,6 +36,8 @@ import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
 	type BlindDataset,
+	type BlindQuestion,
+	type CompletionRequestBody,
 	type DecodingConfig,
 	type EventBase,
 	type ImmutableProtocolFields,
@@ -96,12 +105,12 @@ export function buildProtocol(input: BuildProtocolInput): TextProtocol {
 		timeout_ms: input.timeoutMs,
 		decoding: input.decoding,
 		backend_build: input.backendBuild,
+		concurrency: input.concurrency,
+		base_url: sanitizeUrlForLog(input.baseUrl),
 	};
 	const protocolHash = hashProtocolFields(immutable);
 	return {
 		...immutable,
-		concurrency: input.concurrency,
-		base_url: sanitizeUrlForLog(input.baseUrl),
 		protocol_hash: protocolHash,
 	};
 }
@@ -127,6 +136,8 @@ function immutableFields(protocol: TextProtocol): ImmutableProtocolFields {
 		timeout_ms: protocol.timeout_ms,
 		decoding: protocol.decoding,
 		backend_build: protocol.backend_build,
+		concurrency: protocol.concurrency,
+		base_url: protocol.base_url,
 	};
 }
 
@@ -278,7 +289,7 @@ function codeCommit(): string | null {
 
 export function buildSnapshotFields(
 	protocol: TextProtocol,
-	extra?: { readonly serverProps?: unknown },
+	extra?: { readonly sanitizedServerProps?: unknown },
 ): Record<string, unknown> {
 	return {
 		protocol,
@@ -299,7 +310,7 @@ export function buildSnapshotFields(
 		code: { commit: codeCommit() },
 		endpoint: { base_url: sanitizeUrlForLog(protocol.base_url) },
 		backend_build: protocol.backend_build,
-		...(extra?.serverProps === undefined ? {} : { server_props: extra.serverProps }),
+		...(extra?.sanitizedServerProps === undefined ? {} : { server_props: extra.sanitizedServerProps }),
 	};
 }
 
@@ -309,6 +320,8 @@ export async function createTextRun(input: {
 	readonly blind: BlindDataset;
 	readonly serverProps?: unknown;
 }): Promise<string> {
+	// Validate optional server props before any directory, snapshot or request is created.
+	const sanitizedServerProps = input.serverProps === undefined ? undefined : sanitizeServerProps(input.serverProps);
 	const root = resolve(input.outputRoot);
 	await mkdir(root, { recursive: true });
 	const runDir = join(root, `run-${input.protocol.run_id}`);
@@ -324,7 +337,7 @@ export async function createTextRun(input: {
 		await atomicWrite(join(runDir, "terminals.json"), "{}\n");
 		await atomicWrite(
 			join(runDir, "snapshot.json"),
-			`${JSON.stringify(buildSnapshotFields(input.protocol, { serverProps: input.serverProps }), null, 2)}\n`,
+			`${JSON.stringify(buildSnapshotFields(input.protocol, { sanitizedServerProps }), null, 2)}\n`,
 		);
 		return runDir;
 	} catch (error) {
@@ -362,11 +375,15 @@ export async function loadRunFiles(runDirInput: string): Promise<{
 		throw new StorageError("Saved blind snapshot count does not match protocol");
 	}
 	if (blind.sha256 !== protocol.dataset_sha256) throw new StorageError("Blind snapshot fingerprint mismatch");
-	let snapshot: unknown = null;
+	let snapshot: unknown;
 	try {
 		snapshot = await readJsonFile(join(runDir, "snapshot.json"));
 	} catch {
-		snapshot = null;
+		throw new StorageError("Cannot read or parse snapshot.json from run directory");
+	}
+	if (!isPlainObject(snapshot)) throw new StorageError("snapshot.json must be a JSON object");
+	if (!isPlainObject(snapshot.protocol) || canonicalJson(snapshot.protocol) !== canonicalJson(protocol)) {
+		throw new StorageError("snapshot.json protocol does not match protocol.json");
 	}
 	return { runDir, protocol, blind, snapshot };
 }
@@ -412,16 +429,29 @@ export class RunStore {
 		this.terminalWriteChain = Promise.resolve();
 	}
 
-	static async open(runDirInput: string, options: { readonly repairTail: boolean }): Promise<RunStore> {
+	static async open(
+		runDirInput: string,
+		options: { readonly repairTail: boolean; readonly readOnly?: boolean },
+	): Promise<RunStore> {
 		const files = await loadRunFiles(runDirInput);
 		const eventsPath = join(files.runDir, "events.jsonl");
-		const { events, repaired } = await readEvents(eventsPath, files.protocol, files.blind, options.repairTail);
-		if (repaired)
+		const { events, needsRewrite } = await readEvents(eventsPath, files.protocol, files.blind, options.repairTail);
+		if (needsRewrite) {
+			if (options.readOnly === true) {
+				throw new StorageError("events.jsonl requires tail repair; resume or reopen in write mode first");
+			}
 			await atomicWrite(
 				eventsPath,
 				events.map((event) => JSON.stringify(event)).join("\n") + (events.length > 0 ? "\n" : ""),
 			);
-		const terminals = await loadTerminals(files.runDir, files.protocol, files.blind, events);
+		}
+		const terminals = await loadTerminals(
+			files.runDir,
+			files.protocol,
+			files.blind,
+			events,
+			options.readOnly === true,
+		);
 		return new RunStore({
 			runDir: files.runDir,
 			protocol: files.protocol,
@@ -517,6 +547,19 @@ function validateTerminal(terminal: TerminalState, blind: BlindDataset): void {
 	}
 }
 
+const EVENT_TYPES = new Set(["request_intent", "request_result", "recovery_decision", "terminal"]);
+const BASE_PHASES = new Set(["r0", "r2_repair", "r3_reinference"]);
+const ATTEMPT_PHASES = new Set(["r0", "r2_repair", "r3_reinference", "t_retry"]);
+const RESULT_STATUSES = new Set([
+	"response",
+	"transport_error",
+	"http_error",
+	"bad_response",
+	"interrupted",
+	"fatal_error",
+]);
+const DECISION_STAGES = new Set(["R0", "R1", "R2", "R3", "FINAL"]);
+
 function parseEvent(raw: unknown, index: number, protocol: TextProtocol, blindIds: Set<string>): RunEvent {
 	const location = `events.jsonl line ${index + 1}`;
 	if (!isPlainObject(raw)) throw new StorageError(`${location}: event must be an object`);
@@ -527,7 +570,9 @@ function parseEvent(raw: unknown, index: number, protocol: TextProtocol, blindId
 	if (typeof raw.question_id !== "string" || !blindIds.has(raw.question_id)) {
 		throw new StorageError(`${location}: unknown question id or foreign record`);
 	}
-	if (typeof raw.type !== "string") throw new StorageError(`${location}: missing event type`);
+	if (typeof raw.type !== "string" || !EVENT_TYPES.has(raw.type)) {
+		throw new StorageError(`${location}: unknown event type`);
+	}
 	if (typeof raw.ts !== "string") throw new StorageError(`${location}: missing timestamp`);
 	return raw as unknown as RunEvent;
 }
@@ -537,17 +582,18 @@ async function readEvents(
 	protocol: TextProtocol,
 	blind: BlindDataset,
 	repairTail: boolean,
-): Promise<{ events: RunEvent[]; repaired: boolean }> {
+): Promise<{ events: RunEvent[]; needsRewrite: boolean }> {
 	let text: string;
 	try {
 		text = await readFile(path, "utf8");
 	} catch {
 		throw new StorageError("Cannot read events.jsonl");
 	}
+	const hasTrailingNewline = text.endsWith("\n");
 	const lines = text.split("\n");
 	const blindIds = new Set(blind.questions.map((q) => q.id));
 	const events: RunEvent[] = [];
-	let repaired = false;
+	let truncatedTail = false;
 	for (let index = 0; index < lines.length; index++) {
 		const line = lines[index];
 		if (line.trim() === "") continue;
@@ -555,9 +601,11 @@ async function readEvents(
 		try {
 			parsed = JSON.parse(line);
 		} catch {
-			const rest = lines.slice(index + 1);
-			if (repairTail && rest.every((remaining) => remaining.trim() === "")) {
-				repaired = true;
+			const isLastSegment = index === lines.length - 1;
+			const restEmpty = lines.slice(index + 1).every((remaining) => remaining.trim() === "");
+			// Only an unterminated final line (no LF) is an incomplete tail; a newline-terminated bad record is corruption.
+			if (repairTail && !hasTrailingNewline && isLastSegment && restEmpty) {
+				truncatedTail = true;
 				break;
 			}
 			throw new StorageError(`Corrupt events.jsonl at line ${index + 1}`);
@@ -567,27 +615,125 @@ async function readEvents(
 		events.push(event);
 	}
 	validateEventRelations(events, protocol, blind);
-	return { events, repaired };
+	const needsRewrite = truncatedTail || (text.length > 0 && !hasTrailingNewline);
+	return { events, needsRewrite };
+}
+
+function validateIntentRequest(event: RequestIntentEvent, protocol: TextProtocol, question: BlindQuestion): void {
+	if (typeof event.attempt_id !== "string" || event.attempt_id.length === 0) {
+		throw new StorageError("Invalid attempt_id in request intent");
+	}
+	if (typeof event.request_sha256 !== "string" || !SHA_PATTERN.test(event.request_sha256)) {
+		throw new StorageError("Invalid request_sha256 in request intent");
+	}
+	if (!isPlainObject(event.request)) throw new StorageError("Invalid request body in intent");
+	if (requestSha256(event.request as unknown as CompletionRequestBody) !== event.request_sha256) {
+		throw new StorageError("Request body hash does not match request_sha256");
+	}
+	const seed = deriveSeed(question.id);
+	const enableThinking = protocol.thinking === "high";
+	let expectedBody: CompletionRequestBody;
+	if (event.base_phase === "r2_repair") {
+		const request = event.request as unknown as CompletionRequestBody;
+		const messages = request.messages;
+		if (!Array.isArray(messages) || messages.length !== 2) {
+			throw new StorageError("Repair request must contain exactly system and user messages");
+		}
+		const systemMessage = messages[0];
+		const userMessage = messages[1];
+		if (
+			!isPlainObject(systemMessage) ||
+			!isPlainObject(userMessage) ||
+			systemMessage.role !== "system" ||
+			userMessage.role !== "user" ||
+			typeof systemMessage.content !== "string" ||
+			typeof userMessage.content !== "string"
+		) {
+			throw new StorageError("Repair request messages are malformed");
+		}
+		const prefix = "答案片段：\n";
+		const suffix = "\n\n目标格式：FINAL_ANSWER: [JSON 字符串数组]。保持片段中的值和顺序完全不变，只补全格式。";
+		if (!userMessage.content.startsWith(prefix) || !userMessage.content.endsWith(suffix)) {
+			throw new StorageError("Repair request does not follow the frozen repair template");
+		}
+		const fragment = userMessage.content.slice(prefix.length, userMessage.content.length - suffix.length);
+		expectedBody = buildRequestBody({
+			model_id: protocol.model_id,
+			thinking: protocol.thinking,
+			decoding: protocol.decoding,
+			messages: buildRepairMessages(fragment),
+			seed,
+			includeTools: false,
+		});
+	} else {
+		const messages = event.base_phase === "r0" ? buildInitialMessages(question) : buildReinferenceMessages(question);
+		expectedBody = buildRequestBody({
+			model_id: protocol.model_id,
+			thinking: protocol.thinking,
+			decoding: protocol.decoding,
+			messages,
+			seed,
+			includeTools: true,
+		});
+	}
+	if (canonicalJson(event.request) !== canonicalJson(expectedBody)) {
+		throw new StorageError("Request body does not match the frozen protocol, prompt or decoding settings");
+	}
+	if (event.seed !== seed || event.enable_thinking !== enableThinking) {
+		throw new StorageError("Request intent seed or enable_thinking does not match the frozen protocol");
+	}
 }
 
 function validateEventRelations(events: readonly RunEvent[], protocol: TextProtocol, blind: BlindDataset): void {
 	const intents = new Map<string, RequestIntentEvent>();
 	const results = new Map<string, RequestResultEvent>();
 	const terminals = new Map<string, TerminalState>();
-	const questionIds = new Set(blind.questions.map((q) => q.id));
-	const attemptsByQuestion = new Map<string, number>();
+	const questionById = new Map(blind.questions.map((question) => [question.id, question]));
+	const attemptsByQuestion = new Map<
+		string,
+		{ count: number; lastAttemptId: string | null; lastBasePhase: string | null }
+	>();
+	const terminatedQuestions = new Set<string>();
 	for (const event of events) {
+		const question = questionById.get(event.question_id);
+		if (!question) throw new StorageError("Event references unknown question");
+		if (terminatedQuestions.has(event.question_id) && event.type !== "terminal") {
+			throw new StorageError("Event appears after the question already reached a terminal state");
+		}
 		if (event.type === "request_intent") {
 			if (intents.has(event.attempt_id)) throw new StorageError("Duplicate request intent attempt_id");
 			if (typeof event.attempt_id !== "string" || typeof event.request_sha256 !== "string") {
 				throw new StorageError("Invalid request intent event");
 			}
-			if (!isPlainObject(event.request)) throw new StorageError("Invalid request body in intent");
-			const count = attemptsByQuestion.get(event.question_id) ?? 0;
-			if (count >= protocol.max_requests_per_question) {
+			if (!BASE_PHASES.has(event.base_phase) || !ATTEMPT_PHASES.has(event.phase)) {
+				throw new StorageError("Invalid phase in request intent");
+			}
+			if (typeof event.attempt_no !== "number" || !Number.isInteger(event.attempt_no)) {
+				throw new StorageError("Invalid attempt_no in request intent");
+			}
+			const attempts = attemptsByQuestion.get(event.question_id) ?? {
+				count: 0,
+				lastAttemptId: null,
+				lastBasePhase: null,
+			};
+			if (attempts.count >= protocol.max_requests_per_question) {
 				throw new StorageError("Request budget exceeded in event log");
 			}
-			attemptsByQuestion.set(event.question_id, count + 1);
+			if (event.attempt_no !== attempts.count + 1) {
+				throw new StorageError("Request attempt_no is not sequential for this question");
+			}
+			if (event.phase === "t_retry") {
+				if (event.retry_of !== attempts.lastAttemptId || event.base_phase !== attempts.lastBasePhase) {
+					throw new StorageError("Transport retry must repeat the immediately previous attempt of the same phase");
+				}
+			} else if (event.phase !== event.base_phase || event.retry_of !== null) {
+				throw new StorageError("Non-retry request phase must equal base_phase and have retry_of null");
+			}
+			validateIntentRequest(event, protocol, question);
+			attempts.count++;
+			attempts.lastAttemptId = event.attempt_id;
+			attempts.lastBasePhase = event.base_phase;
+			attemptsByQuestion.set(event.question_id, attempts);
 			intents.set(event.attempt_id, event);
 		} else if (event.type === "request_result") {
 			if (results.has(event.attempt_id)) throw new StorageError("Duplicate request result attempt_id");
@@ -597,8 +743,27 @@ function validateEventRelations(events: readonly RunEvent[], protocol: TextProto
 			if (intent.phase !== event.phase || intent.base_phase !== event.base_phase) {
 				throw new StorageError("Request result phase mismatch");
 			}
+			if (!RESULT_STATUSES.has(event.status)) throw new StorageError("Invalid request result status");
+			if (typeof event.duration_ms !== "number" || !Number.isFinite(event.duration_ms) || event.duration_ms < 0) {
+				throw new StorageError("Invalid request result duration");
+			}
+			if (event.status === "response") {
+				const response = event.response;
+				if (
+					!isPlainObject(response) ||
+					typeof response.finishReason !== "string" ||
+					typeof response.content !== "string" ||
+					!Array.isArray(response.toolCalls)
+				) {
+					throw new StorageError("Response result is missing saved completion fields");
+				}
+			}
 			results.set(event.attempt_id, event);
 		} else if (event.type === "terminal") {
+			validateTerminal(event.terminal, blind);
+			if (event.terminal.question_id !== event.question_id) {
+				throw new StorageError("Terminal event question_id does not match its payload");
+			}
 			const existing = terminals.get(event.question_id);
 			if (existing) {
 				if (canonicalJson(existing) !== canonicalJson(event.terminal)) {
@@ -607,24 +772,46 @@ function validateEventRelations(events: readonly RunEvent[], protocol: TextProto
 			} else {
 				terminals.set(event.question_id, event.terminal);
 			}
-		} else if (event.type === "recovery_decision") {
-			if (!questionIds.has(event.question_id)) throw new StorageError("Decision event references unknown question");
+			const count = attemptsByQuestion.get(event.question_id)?.count ?? 0;
+			if (event.terminal.attempts_used !== count) {
+				throw new StorageError("Terminal attempts_used does not match the request intent count");
+			}
+			if (event.terminal.attempted !== count > 0) {
+				throw new StorageError("Terminal attempted flag does not match the request intent count");
+			}
+			terminatedQuestions.add(event.question_id);
+		} else {
+			if (!DECISION_STAGES.has(event.stage)) throw new StorageError("Invalid recovery decision stage");
+			if (typeof event.action !== "string") throw new StorageError("Invalid recovery decision action");
+			if (event.attempt_id !== null) {
+				if (typeof event.attempt_id !== "string" || !intents.has(event.attempt_id)) {
+					throw new StorageError("Recovery decision references an unknown attempt");
+				}
+				if (intents.get(event.attempt_id)?.question_id !== event.question_id) {
+					throw new StorageError("Recovery decision question mismatch");
+				}
+			}
 		}
 	}
 }
 
 async function loadTerminals(
 	runDir: string,
-	protocol: TextProtocol,
+	_protocol: TextProtocol,
 	blind: BlindDataset,
 	events: readonly RunEvent[],
+	readOnly: boolean,
 ): Promise<Map<string, TerminalState>> {
 	const path = join(runDir, "terminals.json");
+	const fileExists = existsSync(path);
+	if (!fileExists && readOnly) throw new StorageError("terminals.json is missing in read-only mode");
 	let raw: unknown = {};
-	try {
-		raw = await readJsonFile(path);
-	} catch {
-		raw = {};
+	if (fileExists) {
+		try {
+			raw = await readJsonFile(path);
+		} catch {
+			throw new StorageError("terminals.json is not valid JSON");
+		}
 	}
 	if (!isPlainObject(raw)) throw new StorageError("terminals.json must be an object");
 	const index = new Map<string, TerminalState>();
@@ -661,11 +848,11 @@ async function loadTerminals(
 			dirty = true;
 		}
 	}
-	if (dirty || !existsSync(path)) {
+	if (dirty || !fileExists) {
+		if (readOnly) throw new StorageError("Terminals index requires recovery; resume or reopen in write mode first");
 		await mkdir(dirname(path), { recursive: true });
 		await atomicWrite(path, `${JSON.stringify(Object.fromEntries(index), null, 2)}\n`);
 	}
-	void protocol;
 	return index;
 }
 

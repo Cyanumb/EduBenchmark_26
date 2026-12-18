@@ -1,3 +1,6 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { parseBlindDataset, parseGoldDataset } from "../src/text-eval/blind.ts";
 import { ComparisonError, comparePredictionDocuments } from "../src/text-eval/compare.ts";
@@ -11,11 +14,13 @@ import {
 import {
 	buildPredictionsDocument,
 	computeSummary,
+	nearlyEqualRates,
 	ScoringError,
+	scoreTextRun,
 	validatePredictionsSemantics,
 	validatePredictionsStructure,
 } from "../src/text-eval/score.ts";
-import { buildProtocol } from "../src/text-eval/storage.ts";
+import { buildProtocol, createTextRun, RunStore } from "../src/text-eval/storage.ts";
 import type {
 	AnomalyReason,
 	BlindDataset,
@@ -26,7 +31,7 @@ import type {
 	TerminalState,
 	ThinkingMode,
 } from "../src/text-eval/types.ts";
-import { fillQuestion, goldRecord, multipleQuestion, singleQuestion } from "./text-fixtures.ts";
+import { fillQuestion, goldRecord, goldText, multipleQuestion, singleQuestion } from "./text-fixtures.ts";
 
 function makeBlind(questions: readonly BlindQuestion[], split: BlindDataset["split"] = "dev"): BlindDataset {
 	const text = JSON.stringify(questions);
@@ -623,5 +628,130 @@ describe("common valid sample comparison", () => {
 		expect(comparison.common_size).toBe(4);
 		expect(comparison.delta.label).toBe("off - off");
 		expect(comparison.delta.macro_by_type_pp).not.toBeNull();
+	});
+});
+
+describe("Phase 2 code-review regressions (C3/C4 validation and sealed scoring)", () => {
+	test("rejects malformed option keys, blank fill values, non-finite or string rates before comparison", () => {
+		const questions = [singleQuestion("s1"), multipleQuestion("m1"), fillQuestion("f1")];
+		const blind = makeBlind(questions);
+		const gold = makeGold(questions, { s1: ["C"], m1: ["A", "C"], f1: ["1/2"] });
+		const doc = makeDoc({
+			blind,
+			gold,
+			terminals: new Map<string, TerminalState>([
+				["s1", valid("s1", ["C"])],
+				["m1", valid("m1", ["A", "C"])],
+				["f1", valid("f1", ["1/2"])],
+			]),
+		});
+		const clone = (): PredictionsDocument => JSON.parse(JSON.stringify(doc)) as PredictionsDocument;
+
+		const badSingle = clone() as unknown as { predictions: Record<string, unknown>[] };
+		badSingle.predictions[0].prediction = ["Z", "X"];
+		expect(() => validatePredictionsStructure(badSingle, blind)).toThrow(ScoringError);
+		expect(() => comparePredictionDocuments(doc, badSingle, blind)).toThrow(/Invalid choice prediction structure/);
+
+		const singleMultiple = clone() as unknown as { predictions: Record<string, unknown>[] };
+		singleMultiple.predictions[0].prediction = ["A", "C"];
+		expect(() => validatePredictionsStructure(singleMultiple, blind)).toThrow(/single_choice/);
+
+		const duplicateMulti = clone() as unknown as { predictions: Record<string, unknown>[] };
+		duplicateMulti.predictions[1].prediction = ["A", "A"];
+		expect(() => validatePredictionsStructure(duplicateMulti, blind)).toThrow(/Duplicate option keys/);
+
+		const blankFill = clone() as unknown as { predictions: Record<string, unknown>[] };
+		blankFill.predictions[2].prediction = ["　"];
+		expect(() => validatePredictionsStructure(blankFill, blind)).toThrow(/fill_blank/);
+
+		const badStringRate = clone() as unknown as { summary: Record<string, unknown> };
+		badStringRate.summary.accuracy = "1";
+		expect(() => validatePredictionsStructure(badStringRate, blind)).toThrow(/summary\.accuracy/);
+		expect(() => comparePredictionDocuments(doc, badStringRate, blind)).toThrow(/summary\.accuracy/);
+
+		const badGroupRate = clone() as unknown as { summary: { by_subject: Record<string, Record<string, unknown>> } };
+		badGroupRate.summary.by_subject.数学.accuracy = "1";
+		expect(() => validatePredictionsStructure(badGroupRate, blind)).toThrow(/by_subject/);
+
+		const badTypeRate = clone() as unknown as { summary: { by_type: Record<string, Record<string, unknown>> } };
+		badTypeRate.summary.by_type.single_choice.accuracy = "1";
+		expect(() => validatePredictionsStructure(badTypeRate, blind)).toThrow(/by_type\.single_choice\.accuracy/);
+
+		const nonFiniteRate = clone() as unknown as { summary: Record<string, unknown> };
+		nonFiniteRate.summary.accuracy = Number.NaN;
+		expect(() => validatePredictionsStructure(nonFiniteRate, blind)).toThrow(/summary\.accuracy/);
+		const outOfRange = clone() as unknown as { summary: Record<string, unknown> };
+		outOfRange.summary.macro_by_type = 1.5;
+		expect(() => validatePredictionsStructure(outOfRange, blind)).toThrow(/macro_by_type/);
+
+		expect(nearlyEqualRates(1, 1)).toBe(true);
+		expect(nearlyEqualRates(null, null)).toBe(true);
+		expect(nearlyEqualRates(1, null)).toBe(false);
+		expect(nearlyEqualRates("1", 1)).toBe(false);
+		expect(nearlyEqualRates(Number.NaN, Number.NaN)).toBe(false);
+		expect(nearlyEqualRates(1.1, 1.1)).toBe(false);
+	});
+
+	test("requires complete terminating runs by default, scores read-only under lock and never overwrites a different batch", async () => {
+		const root = await mkdtemp(join(tmpdir(), "edubench-score-sealed-"));
+		try {
+			const questions = [singleQuestion("s1"), singleQuestion("s2")];
+			const blind = makeBlind(questions);
+			const goldPath = join(root, "gold.json");
+			await writeFile(goldPath, goldText(questions.map((question) => goldRecord(question, ["C"]))), "utf8");
+			const protocol = makeProtocol(blind, { runId: "sealed-score-001" });
+			const runDir = await createTextRun({ outputRoot: join(root, "runs"), protocol, blind });
+			const store = await RunStore.open(runDir, { repairTail: true });
+			await store.writeTerminal(anomaly("s1", "not_attempted", false));
+			const eventsBefore = await readFile(join(runDir, "events.jsonl"), "utf8");
+			const terminalsBefore = await readFile(join(runDir, "terminals.json"), "utf8");
+			const outDir = join(root, "preds");
+
+			await expect(scoreTextRun({ runDir, goldPath, outDir })).rejects.toThrow(/Run is incomplete/);
+			await expect(readFile(join(outDir, "Predictions_qwen3.5-2b_sealed-score-001.json"), "utf8")).rejects.toThrow();
+
+			const scored = await scoreTextRun({ runDir, goldPath, outDir, allowIncomplete: true });
+			const predictionsPath = join(outDir, "Predictions_qwen3.5-2b_sealed-score-001.json");
+			expect(scored.predictionsPath).toBe(predictionsPath);
+			const document = JSON.parse(await readFile(predictionsPath, "utf8")) as PredictionsDocument;
+			expect(document.summary).toMatchObject({
+				expected: 2,
+				attempted: 0,
+				valid: 0,
+				anomalies: 2,
+				coverage: 0,
+				anomaly_rate: 1,
+				accuracy: null,
+				macro_by_type: null,
+			});
+			expect(document.predictions).toEqual([
+				{ id: "s1", prediction: null, score: null, loss_reason: "not_attempted" },
+				{ id: "s2", prediction: null, score: null, loss_reason: "not_attempted" },
+			]);
+			expect(await readFile(join(runDir, "events.jsonl"), "utf8")).toBe(eventsBefore);
+			expect(await readFile(join(runDir, "terminals.json"), "utf8")).toBe(terminalsBefore);
+
+			// Re-scoring the identical sealed batch is idempotent.
+			const rescored = await scoreTextRun({ runDir, goldPath, outDir, allowIncomplete: true });
+			expect(rescored.documentSha256).toBe(scored.documentSha256);
+
+			// Existing different predictions or audit files are never overwritten.
+			await writeFile(predictionsPath, '{"tampered":true}\n', "utf8");
+			await expect(scoreTextRun({ runDir, goldPath, outDir, allowIncomplete: true })).rejects.toThrow(
+				/Refusing to overwrite/,
+			);
+
+			const outDir2 = join(root, "preds2");
+			const first = await scoreTextRun({ runDir, goldPath, outDir: outDir2, allowIncomplete: true });
+			const auditPath = first.auditPath;
+			const audit = JSON.parse(await readFile(auditPath, "utf8")) as Record<string, unknown>;
+			audit.predictions_sha256 = "0".repeat(64);
+			await writeFile(auditPath, `${JSON.stringify(audit)}\n`, "utf8");
+			await expect(scoreTextRun({ runDir, goldPath, outDir: outDir2, allowIncomplete: true })).rejects.toThrow(
+				/scoring audit/,
+			);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
 	});
 });

@@ -13,8 +13,8 @@ import type {
 
 export const PREDICTIONS_PROTOCOL_VERSION = "text-predictions-v1";
 export const RUN_PROTOCOL_VERSION = "text-run-v1";
-export const PROMPT_VERSION = "text-prompt-v1";
-export const RECOVERY_VERSION = "text-recover-v1";
+export const PROMPT_VERSION = "text-prompt-v2";
+export const RECOVERY_VERSION = "text-recover-v2";
 export const MAX_REQUESTS_PER_QUESTION = 3;
 export const SEED_MODE = "sha256-id-v1" as const;
 export const SUBMIT_ANSWER_TOOL_NAME = "submit_answer";
@@ -72,6 +72,7 @@ export function promptFingerprint(): { readonly promptSha256: string; readonly t
 	const promptSha256 = sha256Hex(
 		canonicalJson({
 			version: PROMPT_VERSION,
+			implementation: "literal-interpolation-v1",
 			systemInitial: SYSTEM_PROMPT_INITIAL,
 			questionUserTemplate: QUESTION_USER_TEMPLATE,
 			repairSystem: REPAIR_SYSTEM_PROMPT,
@@ -102,10 +103,8 @@ function optionsBlock(question: BlindQuestion): string {
 }
 
 function questionUserContent(question: BlindQuestion): string {
-	return QUESTION_USER_TEMPLATE.replace("{typeLabel}", typeLabel(question.question_type))
-		.replace("{question}", question.question)
-		.replace("{optionsBlock}", optionsBlock(question))
-		.trimEnd();
+	// Single-pass template interpolation keeps question and option text literal (no $& / $$ / {placeholder} re-interpretation).
+	return `题型：${typeLabel(question.question_type)}\n\n题目：\n${question.question}\n\n${optionsBlock(question)}`.trimEnd();
 }
 
 export function buildInitialMessages(question: BlindQuestion): readonly ChatMessage[] {
@@ -118,7 +117,10 @@ export function buildInitialMessages(question: BlindQuestion): readonly ChatMess
 export function buildRepairMessages(fragment: string): readonly ChatMessage[] {
 	return [
 		{ role: "system", content: REPAIR_SYSTEM_PROMPT },
-		{ role: "user", content: REPAIR_USER_TEMPLATE.replace("{fragment}", fragment) },
+		{
+			role: "user",
+			content: `答案片段：\n${fragment}\n\n目标格式：FINAL_ANSWER: [JSON 字符串数组]。保持片段中的值和顺序完全不变，只补全格式。`,
+		},
 	];
 }
 

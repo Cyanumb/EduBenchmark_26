@@ -239,7 +239,7 @@ describe("text-run CLI contract", () => {
 		expect(high.code, high.stderr).toBe(0);
 		const highRunDir = join(runsDir, "run-cli-high-001");
 		const highRequests = mock.requests.slice(offRequests.length);
-		expect(highRequests.length).toBe(6);
+		expect(highRequests.length).toBe(5);
 		expect(
 			highRequests.every(
 				(req) => (req.body.chat_template_kwargs as { enable_thinking: boolean }).enable_thinking === true,
@@ -252,9 +252,9 @@ describe("text-run CLI contract", () => {
 		>;
 		expect(highTerminals.m1).toMatchObject({
 			outcome: "valid",
-			stage: "R2",
-			source: "r2_format_repair",
-			attempts_used: 2,
+			stage: "R1",
+			source: "r1_generic_marker",
+			attempts_used: 1,
 		});
 		expect(highTerminals.f1).toMatchObject({ outcome: "valid", stage: "R3", attempts_used: 2 });
 		expect(highTerminals.s1).toMatchObject({ outcome: "valid", stage: "R0", attempts_used: 1 });
@@ -377,6 +377,19 @@ describe("text-run CLI contract", () => {
 		const mismatch = await cli(["text-run", "--no-shuffle", "--resume", offRunDir, "--thinking", "high"]);
 		expect(mismatch.code).toBe(1);
 		expect(mismatch.stderr).toMatch(/does not match the saved run protocol/);
+		const baseMismatch = await cli([
+			"text-run",
+			"--no-shuffle",
+			"--resume",
+			offRunDir,
+			"--base-url",
+			"http://127.0.0.1:1/v1",
+		]);
+		expect(baseMismatch.code).toBe(1);
+		expect(baseMismatch.stderr).toMatch(/--base-url does not match the saved run protocol/);
+		const concurrencyMismatch = await cli(["text-run", "--no-shuffle", "--resume", offRunDir, "--concurrency", "3"]);
+		expect(concurrencyMismatch.code).toBe(1);
+		expect(concurrencyMismatch.stderr).toMatch(/--concurrency does not match the saved run protocol/);
 	});
 
 	test("score refuses bad gold keys and writes no Predictions file", async () => {

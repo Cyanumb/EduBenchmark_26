@@ -1,4 +1,4 @@
-/** Deterministic R1 recovery, R2 fragment extraction/verification and response analysis (text-recover-v1). */
+/** Deterministic R1 recovery, R2 fragment extraction/verification and response analysis (text-recover-v2). */
 
 import { isPlainObject, normalizeChoiceLabel, normalizeWidthTrim } from "./normalization.ts";
 import { SUBMIT_ANSWER_TOOL_NAME } from "./prompts.ts";
@@ -8,7 +8,7 @@ export type CandidateResult =
 	| { readonly kind: "valid"; readonly prediction: readonly string[]; readonly raw: unknown }
 	| { readonly kind: "invalid_format"; readonly detail: string; readonly raw?: unknown }
 	| { readonly kind: "missing_prediction"; readonly detail: string }
-	| { readonly kind: "parse_error"; readonly detail: string }
+	| { readonly kind: "parse_error"; readonly detail: string; readonly truncated?: boolean }
 	| { readonly kind: "conflict"; readonly detail: string }
 	| { readonly kind: "needs_reformat"; readonly fragment: RepairFragment };
 
@@ -171,6 +171,9 @@ function parseChoiceSyntax(question: BlindQuestion, payload: string): ChoiceSynt
 	if (trimmed.length === 0) return { kind: "blank" };
 	if (/[\r\n]/u.test(payload)) return { kind: "not_syntax" };
 	const info = choiceInfo(question);
+	// Explicit single-letter label wins over option full-text mapping (a key may equal another option's text).
+	const directLabel = info.normalizedToKey.get(normalizeChoiceLabel(trimmed));
+	if (directLabel) return { kind: "keys", keys: [directLabel] };
 	const directText = info.textToKeys.get(trimmed);
 	if (directText && directText.length === 1) return { kind: "keys", keys: [directText[0]] };
 	if (directText && directText.length > 1) return { kind: "ambiguous", detail: "option text maps to multiple keys" };
@@ -208,38 +211,7 @@ function parseChoiceSyntax(question: BlindQuestion, payload: string): ChoiceSynt
 	return { kind: "not_syntax" };
 }
 
-function parseChoiceFragment(question: BlindQuestion, rawPayload: string): CandidateResult {
-	const trimmed = normalizeWidthTrim(rawPayload);
-	if (trimmed.length === 0) return { kind: "missing_prediction", detail: "empty fragment payload" };
-	const info = choiceInfo(question);
-	const bracketPseudo = /^\[(.*)\]$/su.exec(trimmed);
-	if (bracketPseudo) {
-		const inner = normalizeWidthTrim(bracketPseudo[1]);
-		if (inner.length === 0) return { kind: "missing_prediction", detail: "empty pseudo array" };
-		if (/(?:或者|或|\bor\b|和|与|及|\band\b)/iu.test(inner)) {
-			return { kind: "parse_error", detail: "ambiguous connector inside answer fragment" };
-		}
-		const parts = inner.split(/[,，、;；\s]+/u).filter((part) => part.length > 0);
-		const keys: string[] = [];
-		for (const part of parts) {
-			const match = matchChoiceEntry(question, info, part);
-			if (match.kind === "key") keys.push(match.key);
-			else if (match.kind === "keys") keys.push(...match.keys);
-			else if (match.kind === "blank") continue;
-			else return { kind: "invalid_format", detail: "unknown option key inside answer fragment" };
-		}
-		if (keys.length === 0) return { kind: "missing_prediction", detail: "no keys inside answer fragment" };
-		return needsReformatChoice(rawPayload, keys, rawPayload);
-	}
-	const syntax = parseChoiceSyntax(question, rawPayload);
-	if (syntax.kind === "keys") return needsReformatChoice(rawPayload, syntax.keys, rawPayload);
-	if (syntax.kind === "blank") return { kind: "missing_prediction", detail: "blank fragment" };
-	if (syntax.kind === "invalid") return { kind: "invalid_format", detail: syntax.detail };
-	if (syntax.kind === "ambiguous") return { kind: "parse_error", detail: syntax.detail };
-	return { kind: "parse_error", detail: "answer fragment is not a clear choice label list" };
-}
-
-function needsReformatChoice(rawLine: string, keys: readonly string[], _raw: string): CandidateResult {
+function needsReformatChoice(rawLine: string, keys: readonly string[]): CandidateResult {
 	return {
 		kind: "needs_reformat",
 		fragment: {
@@ -277,7 +249,10 @@ function evalChoiceValue(question: BlindQuestion, value: unknown): CandidateResu
 }
 
 function evalFillValue(value: unknown): CandidateResult {
-	if (typeof value === "string") return classifyFillPrediction([value]);
+	if (typeof value === "string") {
+		if (ABSTENTION.test(value.trim())) return { kind: "missing_prediction", detail: "explicit abstention" };
+		return classifyFillPrediction([value]);
+	}
 	return classifyFillPrediction(value);
 }
 
@@ -289,6 +264,7 @@ function evalJsonValue(question: BlindQuestion, value: unknown, rawText: string)
 	}
 	if (value === null) return { kind: "missing_prediction", detail: "null declaration" };
 	if (typeof value === "string") {
+		if (ABSTENTION.test(value.trim())) return { kind: "missing_prediction", detail: "explicit abstention" };
 		return question.question_type === "fill_blank"
 			? classifyFillPrediction([value])
 			: evalChoiceString(question, value);
@@ -297,7 +273,13 @@ function evalJsonValue(question: BlindQuestion, value: unknown, rawText: string)
 		if (question.question_type === "fill_blank") return classifyFillPrediction([rawText.trim()]);
 		return { kind: "invalid_format", detail: "choice declaration must be an array or string", raw: value };
 	}
-	return { kind: "parse_error", detail: "JSON declaration object is not an answer wrapper" };
+	if (isPlainObject(value)) {
+		if ("prediction" in value || "selected_choices" in value) {
+			return combineCandidateResults(evaluateObjectDeclaration(question, value));
+		}
+		return { kind: "parse_error", detail: "JSON declaration object is not an answer wrapper" };
+	}
+	return { kind: "parse_error", detail: "JSON declaration is not an answer value" };
 }
 
 function evaluateObjectDeclaration(question: BlindQuestion, object: Record<string, unknown>): CandidateResult[] {
@@ -317,6 +299,28 @@ function evaluateObjectDeclaration(question: BlindQuestion, object: Record<strin
 	}
 	if (results.length === 0) return [{ kind: "parse_error", detail: "JSON object has no prediction field" }];
 	return results;
+}
+
+function combineCandidateResults(results: readonly CandidateResult[]): CandidateResult {
+	if (results.length === 0) return { kind: "parse_error", detail: "empty declaration object" };
+	if (results.length === 1) return results[0];
+	const invalid = results.find((result) => result.kind === "invalid_format");
+	if (invalid) return invalid;
+	const valid = results.filter(
+		(result): result is Extract<CandidateResult, { kind: "valid" }> => result.kind === "valid",
+	);
+	if (valid.length === results.length) {
+		const canonical = new Set(valid.map((result) => JSON.stringify(result.prediction)));
+		if (canonical.size === 1) return { kind: "valid", prediction: valid[0].prediction, raw: valid[0].raw };
+		return { kind: "conflict", detail: "object fields disagree" };
+	}
+	const missing = results.find((result) => result.kind === "missing_prediction");
+	if (missing && valid.length === 0) return missing;
+	const parse = results.find(
+		(result): result is Extract<CandidateResult, { kind: "parse_error" }> => result.kind === "parse_error",
+	);
+	if (parse) return parse;
+	return { kind: "parse_error", detail: "object declaration is not uniquely usable" };
 }
 
 function stripVerifiableWrappers(text: string): string {
@@ -358,16 +362,93 @@ function markerPayload(line: string): string | null {
 const ABSTENTION =
 	/(?:无法确定|无法作答|无法判断|不能确定|不知道|不会做|不确定|无法给出|不能给出|i\s*(?:don't|do not)\s*know|i\s*(?:can't|cannot)\s*(?:determine|answer)|unable\s+to\s+(?:determine|answer))/iu;
 
+const ACKNOWLEDGEMENT =
+	/^(?:已提交(?:答案)?|提交成功|已作答|答案已提交|已完成提交|已给出答案|已填写|submitted|submission\s+(?:complete|done)|done|ok(?:ay)?|好的?)[。.!！?？\s]*$/iu;
+
 const FILL_DERIVATION_CUE =
-	/(?:因为|所以|因此|解析|推导|步骤|详解|说明|理由|解得|可得|由题意|由此|综上|故(?:而)?|答案(?:是|为|[:：])|therefore|because|explanation|solution|the answer is)/iu;
+	/(?:因为|所以|因此|解析|推导|步骤|详解|说明|理由|解得|可得|由题意|由此|综上|故(?:而)?|答案(?:是|为|[:：])|首先|接下来|我们|therefore|because|explanation|solution|the answer is)/iu;
+
+// Sentence-like starts require a following word so a single-word English answer such as "find" is not rejected.
+const PROSE_STARTER =
+	/^(?:let\s+us\b|let's\b|we\s+|we're\b|i\s+|i'm\b|first(?:ly)?\s+|now\s+|next\s+|then\s+|so\s+|thus\s+|therefore\b|because\b|since\s+|to\s+find\b|we\s+need\b|we\s+can\b|we\s+should\b|let\s+me\b|the\s+question\b|given\s+|consider\s+|suppose\s+|assume\s+|compute\s+|calculate\s+|solve\s+|find\s+)/iu;
+
+const TRAILING_FUNCTION_WORDS = new Set([
+	"of",
+	"the",
+	"a",
+	"an",
+	"to",
+	"and",
+	"or",
+	"but",
+	"if",
+	"that",
+	"which",
+	"who",
+	"in",
+	"on",
+	"at",
+	"by",
+	"for",
+	"with",
+	"from",
+	"as",
+	"is",
+	"are",
+	"was",
+	"were",
+	"be",
+	"been",
+	"being",
+	"has",
+	"have",
+	"had",
+	"do",
+	"does",
+	"did",
+	"will",
+	"would",
+	"can",
+	"could",
+	"should",
+	"may",
+	"might",
+	"must",
+	"because",
+	"when",
+	"while",
+	"where",
+	"how",
+	"what",
+	"why",
+]);
+
+function looksLikeCompleteFillValue(text: string): boolean {
+	if (text.length === 0 || text.length > 160) return false;
+	if (/[\r\n]/u.test(text)) return false;
+	if (ACKNOWLEDGEMENT.test(text)) return false;
+	if (ABSTENTION.test(text)) return false;
+	if (FILL_DERIVATION_CUE.test(text)) return false;
+	if (PROSE_STARTER.test(text)) return false;
+	if (/(?:\.\.\.|…)\s*$/u.test(text)) return false;
+	if (/[[{(（【]$/u.test(text)) return false;
+	if (/\s/u.test(text)) {
+		const words = text.match(/[A-Za-z]+(?:'[A-Za-z]+)?/g) ?? [];
+		if (words.length > 6) return false;
+		if (words.length >= 4) {
+			const last = words[words.length - 1].toLowerCase();
+			if (TRAILING_FUNCTION_WORDS.has(last)) return false;
+		}
+	}
+	return true;
+}
 
 function isStandaloneFillValue(content: string): string | null {
 	const trimmed = content.trim();
 	if (trimmed.length === 0 || trimmed.length > 160) return null;
 	if (/[\r\n]/u.test(trimmed)) return null;
 	if (/^[[\]{}]/u.test(trimmed)) return null;
-	if (FILL_DERIVATION_CUE.test(trimmed)) return null;
-	if (ABSTENTION.test(trimmed)) return null;
+	if (!looksLikeCompleteFillValue(trimmed)) return null;
 	return trimmed;
 }
 
@@ -378,24 +459,30 @@ type Declaration = {
 
 type ContentAnalysis = {
 	readonly declarations: Declaration[];
-	readonly reasoningRecovered?: { readonly prediction: readonly string[]; readonly rawPrediction: unknown };
 };
 
-function evaluateMarkerPayload(question: BlindQuestion, payload: string): CandidateResult {
+function evaluateDeclaredPayload(question: BlindQuestion, payload: string): CandidateResult {
 	const stripped = stripVerifiableWrappers(payload);
 	if (stripped.length === 0) return { kind: "missing_prediction", detail: "empty answer marker" };
+	if (ABSTENTION.test(stripped)) return { kind: "missing_prediction", detail: "explicit abstention" };
 	const parsed = tryParseJson(stripped);
 	if (parsed.ok) {
 		return evalJsonValue(question, parsed.value, stripped);
 	}
 	if (question.question_type === "fill_blank") {
-		if (/^[[\]{}]/u.test(stripped) || /[\r\n]/u.test(payload)) {
-			return { kind: "parse_error", detail: "broken fill_blank declaration" };
+		if (/^[[\]{}"]/u.test(stripped) || /[\r\n]/u.test(payload)) {
+			return { kind: "parse_error", detail: "broken fill_blank declaration", truncated: true };
+		}
+		if (!looksLikeCompleteFillValue(stripped)) {
+			return { kind: "parse_error", detail: "incomplete or non-value fill_blank declaration", truncated: true };
 		}
 		return classifyFillPrediction([stripped]);
 	}
 	const bracketPseudo = /^\[.*\]$/su.test(stripped);
 	if (bracketPseudo) return parseChoiceFragment(question, stripped);
+	if (/^[[\]{}"]/u.test(stripped)) {
+		return { kind: "parse_error", detail: "unclosed choice declaration", truncated: true };
+	}
 	const syntax = parseChoiceSyntax(question, stripped);
 	if (syntax.kind === "keys") return evalKeysAsChoice(question, syntax.keys, stripped);
 	if (syntax.kind === "blank") return { kind: "missing_prediction", detail: "blank choice marker" };
@@ -404,126 +491,123 @@ function evaluateMarkerPayload(question: BlindQuestion, payload: string): Candid
 	return { kind: "parse_error", detail: "choice marker payload is not a clear label answer" };
 }
 
+function parseChoiceFragment(question: BlindQuestion, rawPayload: string): CandidateResult {
+	const trimmed = normalizeWidthTrim(rawPayload);
+	if (trimmed.length === 0) return { kind: "missing_prediction", detail: "empty fragment payload" };
+	const info = choiceInfo(question);
+	const bracketPseudo = /^\[(.*)\]$/su.exec(trimmed);
+	if (bracketPseudo) {
+		const inner = normalizeWidthTrim(bracketPseudo[1]);
+		if (inner.length === 0) return { kind: "missing_prediction", detail: "empty pseudo array" };
+		if (/(?:或者|或|\bor\b|和|与|及|\band\b)/iu.test(inner)) {
+			return { kind: "parse_error", detail: "ambiguous connector inside answer fragment" };
+		}
+		const parts = inner.split(/[,，、;；\s]+/u).filter((part) => part.length > 0);
+		const keys: string[] = [];
+		for (const part of parts) {
+			const match = matchChoiceEntry(question, info, part);
+			if (match.kind === "key") keys.push(match.key);
+			else if (match.kind === "keys") keys.push(...match.keys);
+			else if (match.kind === "blank") continue;
+			else return { kind: "invalid_format", detail: "unknown option key inside answer fragment" };
+		}
+		if (keys.length === 0) return { kind: "missing_prediction", detail: "no keys inside answer fragment" };
+		if (question.question_type === "single_choice" && keys.length !== 1) {
+			return { kind: "invalid_format", detail: "single_choice requires exactly one option key", raw: trimmed };
+		}
+		return needsReformatChoice(rawPayload, keys);
+	}
+	if (/^[[\]{}"]/u.test(trimmed)) {
+		return { kind: "parse_error", detail: "unclosed or malformed answer fragment", truncated: true };
+	}
+	const syntax = parseChoiceSyntax(question, rawPayload);
+	if (syntax.kind === "keys") return needsReformatChoice(rawPayload, syntax.keys);
+	if (syntax.kind === "blank") return { kind: "missing_prediction", detail: "blank fragment" };
+	if (syntax.kind === "invalid") return { kind: "invalid_format", detail: syntax.detail };
+	if (syntax.kind === "ambiguous") return { kind: "parse_error", detail: syntax.detail };
+	return { kind: "parse_error", detail: "answer fragment is not a clear choice label list" };
+}
+
+function isJsonDeclarationValue(value: unknown): boolean {
+	if (Array.isArray(value) || typeof value === "string") return true;
+	return isPlainObject(value) && ("prediction" in value || "selected_choices" in value);
+}
+
+function addJsonDeclaration(question: BlindQuestion, raw: unknown, rawText: string, declarations: Declaration[]): void {
+	if (Array.isArray(raw) || typeof raw === "string") {
+		declarations.push({ source: "r1_content_json", result: evalJsonValue(question, raw, rawText) });
+		return;
+	}
+	if (isPlainObject(raw)) {
+		for (const result of evaluateObjectDeclaration(question, raw)) {
+			declarations.push({ source: "r1_content_json", result });
+		}
+	}
+}
+
 function analyzeContent(question: BlindQuestion, content: string): ContentAnalysis {
 	const declarations: Declaration[] = [];
 	const lines = content.split(/\r?\n/u);
 	const lastIndex = lastNonEmptyLineIndex(lines);
 	if (lastIndex < 0) return { declarations };
 
-	// 1. Frozen FINAL_ANSWER / 最终答案 marker lines.
-	const markerLineIndexes: number[] = [];
-	for (const [index, line] of lines.entries()) {
-		if (index <= lastIndex && FROZEN_MARKER.test(line)) markerLineIndexes.push(index);
-	}
-	if (markerLineIndexes.length > 0) {
-		if (!markerLineIndexes.includes(lastIndex)) {
-			return {
-				declarations: [
-					{
-						source: "r1_content_marker",
-						result: { kind: "parse_error", detail: "answer marker is not on the final line" },
-					},
-				],
-			};
+	// 1. All explicit marker lines anywhere in the visible content are collected; conflicts are resolved later.
+	for (const line of lines) {
+		if (FROZEN_MARKER.test(line)) {
+			declarations.push({
+				source: "r1_content_marker",
+				result: evaluateDeclaredPayload(question, markerPayload(line) ?? ""),
+			});
+		} else if (GENERIC_MARKER.test(line)) {
+			declarations.push({
+				source: "r1_generic_marker",
+				result: evaluateDeclaredPayload(question, markerPayload(line) ?? ""),
+			});
 		}
-		for (const index of markerLineIndexes) {
-			const payload = markerPayload(lines[index]) ?? "";
-			declarations.push({ source: "r1_content_marker", result: evaluateMarkerPayload(question, payload) });
-		}
-		return { declarations };
 	}
 
-	// 2. Complete JSON on the whole content or its final line/code fence.
+	// 2. Complete JSON declarations: whole content, trailing fenced block (complete open/close pair), and JSON lines.
 	const strippedWhole = stripVerifiableWrappers(content);
 	const wholeParsed = tryParseJson(strippedWhole);
-	if (
-		wholeParsed.ok &&
-		(Array.isArray(wholeParsed.value) || isPlainObject(wholeParsed.value) || typeof wholeParsed.value === "string")
-	) {
-		if (Array.isArray(wholeParsed.value) || typeof wholeParsed.value === "string") {
-			declarations.push({
-				source: "r1_content_json",
-				result: evalJsonValue(question, wholeParsed.value, strippedWhole),
-			});
-			return { declarations };
-		}
-		if (
-			isPlainObject(wholeParsed.value) &&
-			("prediction" in wholeParsed.value || "selected_choices" in wholeParsed.value)
-		) {
-			for (const result of evaluateObjectDeclaration(question, wholeParsed.value)) {
-				declarations.push({ source: "r1_content_json", result });
-			}
-			return { declarations };
-		}
+	if (wholeParsed.ok && isJsonDeclarationValue(wholeParsed.value)) {
+		addJsonDeclaration(question, wholeParsed.value, strippedWhole, declarations);
 	}
-	const lastLine = lines[lastIndex].trim();
-	const lastFenceOpen = content.lastIndexOf("```");
-	if (lastFenceOpen >= 0 && content.slice(lastFenceOpen).trim().endsWith("```")) {
-		const tail = content.slice(lastFenceOpen);
-		const inner = stripVerifiableWrappers(tail);
+	const fenceMatch = /(?:^|\r?\n)[ \t]*```[A-Za-z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*$/u.exec(content);
+	if (fenceMatch) {
+		const inner = fenceMatch[1].trim();
 		const parsed = tryParseJson(inner);
-		if (
-			parsed.ok &&
-			(Array.isArray(parsed.value) || isPlainObject(parsed.value) || typeof parsed.value === "string")
-		) {
-			if (Array.isArray(parsed.value) || typeof parsed.value === "string") {
-				declarations.push({ source: "r1_content_json", result: evalJsonValue(question, parsed.value, inner) });
-				return { declarations };
-			}
-			if (isPlainObject(parsed.value) && ("prediction" in parsed.value || "selected_choices" in parsed.value)) {
-				for (const result of evaluateObjectDeclaration(question, parsed.value)) {
-					declarations.push({ source: "r1_content_json", result });
-				}
-				return { declarations };
-			}
+		if (parsed.ok && isJsonDeclarationValue(parsed.value)) {
+			addJsonDeclaration(question, parsed.value, inner, declarations);
 		}
 	}
-	if (lastLine.startsWith("[") || lastLine.startsWith("{") || lastLine.startsWith('"')) {
-		const parsed = tryParseJson(stripVerifiableWrappers(lastLine));
-		if (parsed.ok) {
-			if (Array.isArray(parsed.value) || typeof parsed.value === "string") {
-				declarations.push({
-					source: "r1_content_json",
-					result: evalJsonValue(question, parsed.value, lastLine),
-				});
-				return { declarations };
-			}
-			if (isPlainObject(parsed.value) && ("prediction" in parsed.value || "selected_choices" in parsed.value)) {
-				for (const result of evaluateObjectDeclaration(question, parsed.value)) {
-					declarations.push({ source: "r1_content_json", result });
-				}
-				return { declarations };
-			}
-		} else if (question.question_type !== "fill_blank" && /^\[.*\]$/su.test(lastLine)) {
-			const fragment = parseChoiceFragment(question, lastLine);
-			if (fragment.kind !== "needs_reformat" && fragment.kind !== "parse_error") {
-				declarations.push({ source: "r1_content_json", result: fragment });
-				return { declarations };
-			}
+	for (const line of lines) {
+		const trimmedLine = line.trim();
+		if (trimmedLine.length === 0) continue;
+		if (FROZEN_MARKER.test(line) || GENERIC_MARKER.test(line)) continue;
+		if (!/^[[{"]./u.test(trimmedLine)) continue;
+		const parsed = tryParseJson(stripVerifiableWrappers(trimmedLine));
+		if (parsed.ok && isJsonDeclarationValue(parsed.value)) {
+			addJsonDeclaration(question, parsed.value, trimmedLine, declarations);
 		}
 	}
+	if (declarations.length > 0) return { declarations };
 
-	// 3. Standalone short answer / unique final choice line.
+	// 3. No explicit declaration: an unambiguous standalone answer or final-line choice label.
+	const lastLine = lines[lastIndex].trim();
 	if (question.question_type === "fill_blank") {
 		const standalone = isStandaloneFillValue(content);
 		if (standalone !== null) {
 			declarations.push({ source: "r1_standalone", result: classifyFillPrediction([standalone]) });
-			return { declarations };
-		}
-		if (!ABSTENTION.test(content)) {
-			const generic = markerPayload(lines[lastIndex]);
-			if (generic !== null) {
-				const result = evaluateFragmentFromMarker(question, lines[lastIndex], generic);
-				if (result) declarations.push({ source: "r1_generic_marker", result });
-				if (declarations.length > 0) return { declarations };
-			}
 		}
 		return { declarations };
 	}
 
 	const wholeTrim = content.trim();
 	if (!/[\r\n]/u.test(wholeTrim)) {
+		if (/^[[{"]./u.test(wholeTrim)) {
+			declarations.push({ source: "r1_content_last_line", result: evaluateDeclaredPayload(question, wholeTrim) });
+			return { declarations };
+		}
 		const syntax = parseChoiceSyntax(question, wholeTrim);
 		if (syntax.kind === "keys") {
 			declarations.push({ source: "r1_standalone", result: evalKeysAsChoice(question, syntax.keys, wholeTrim) });
@@ -545,7 +629,11 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 			return { declarations };
 		}
 	}
-	if (lastIndex > 0 && lastLine.length > 0) {
+	if (lastLine.length > 0) {
+		if (/^[[{"]./u.test(lastLine)) {
+			declarations.push({ source: "r1_content_last_line", result: evaluateDeclaredPayload(question, lastLine) });
+			return { declarations };
+		}
 		const lastSyntax = parseChoiceSyntax(question, lastLine);
 		if (lastSyntax.kind === "keys") {
 			declarations.push({
@@ -561,46 +649,39 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 			});
 			return { declarations };
 		}
-	}
-	const generic = markerPayload(lastLine);
-	if (generic !== null) {
-		const result = evaluateFragmentFromMarker(question, lastLine, generic);
-		if (result) declarations.push({ source: "r1_generic_marker", result });
+		if (lastSyntax.kind === "ambiguous" && lastIndex > 0) {
+			declarations.push({
+				source: "r1_content_last_line",
+				result: { kind: "parse_error", detail: lastSyntax.detail },
+			});
+			return { declarations };
+		}
 	}
 	return { declarations };
 }
 
-function evaluateFragmentFromMarker(question: BlindQuestion, line: string, payload: string): CandidateResult | null {
-	const trimmed = payload.trim();
-	if (question.question_type === "fill_blank") {
-		if (trimmed.length === 0) return { kind: "missing_prediction", detail: "empty answer fragment" };
-		if (/^[[\]{}]/u.test(trimmed)) return { kind: "parse_error", detail: "broken fill answer fragment" };
+function analyzeReasoning(question: BlindQuestion, reasoning: string): RecoveryOutcome | null {
+	const markerLines = reasoning.split(/\r?\n/u).filter((line) => FROZEN_MARKER.test(line));
+	if (markerLines.length === 0) return null;
+	const declarations: Declaration[] = markerLines.map((line) => ({
+		source: "r1_reasoning_marker",
+		result: evaluateDeclaredPayload(question, markerPayload(line) ?? ""),
+	}));
+	const combined = combineDeclarations(declarations);
+	if (combined.status === "valid") {
 		return {
-			kind: "needs_reformat",
-			fragment: {
-				kind: "fill_value",
-				raw: trimmed,
-				expectedValues: [trimmed],
-				sourceLine: line,
-			},
+			status: "valid",
+			prediction: combined.prediction,
+			source: "r1_reasoning_marker",
+			rawPrediction: combined.rawPrediction,
+			recoveredFromReasoning: true,
 		};
 	}
-	return parseChoiceFragment(question, trimmed);
-}
-
-function analyzeReasoning(
-	question: BlindQuestion,
-	reasoning: string,
-): { prediction: readonly string[]; rawPrediction: unknown } | null {
-	const lines = reasoning.split(/\r?\n/u);
-	const lastIndex = lastNonEmptyLineIndex(lines);
-	if (lastIndex < 0) return null;
-	const lastLine = lines[lastIndex];
-	if (!/^\s*(?:FINAL_ANSWER|最终答案)\s*[:：]/iu.test(lastLine) && !/^\s*最终答案为/u.test(lastLine)) return null;
-	const payload = markerPayload(lastLine) ?? "";
-	const result = evaluateMarkerPayload(question, payload);
-	if (result.kind === "valid") return { prediction: result.prediction, rawPrediction: result.raw };
-	return null;
+	return {
+		status: "parse_error",
+		detail: "reasoning_content declarations are not a unique complete final marker",
+		evidence: ["reasoning_marker"],
+	};
 }
 
 function collectToolDeclarations(
@@ -697,11 +778,7 @@ export function analyzeCompletion(question: BlindQuestion, completion: ParsedCom
 	const contentAnalysis = analyzeContent(question, completion.content);
 	declarations.push(...contentAnalysis.declarations);
 
-	// Frozen adapter marker in reasoning_content is only a strict fallback when visible content/tool has no declaration.
-	const reasoningCandidate = analyzeReasoning(question, completion.reasoningContent ?? "");
-
 	if (declarations.length > 0) {
-		const direct = declarations.filter((d) => d.result.kind !== "needs_reformat");
 		const fragmentDeclarations = declarations.filter(
 			(d): d is Declaration & { result: Extract<CandidateResult, { kind: "needs_reformat" }> } =>
 				d.result.kind === "needs_reformat",
@@ -711,62 +788,39 @@ export function analyzeCompletion(question: BlindQuestion, completion: ParsedCom
 				const fragment = fragmentDeclarations[0].result.fragment;
 				return { status: "needs_reformat", detail: "clear answer fragment needs format repair", fragment };
 			}
-			// Mixed declaration evidence: treat multiple non-equivalent declarations as conflict.
-			const combined = combineDeclarations(direct);
-			return { status: "conflict", detail: `conflicting declarations (${combined.status})` };
+			return { status: "conflict", detail: "fragment declaration conflicts with another declaration" };
 		}
 		const combined = combineDeclarations(declarations);
-		if (combined.status === "parse_error" && completion.finishReason === "length") {
-			const hasInvalid = declarations.some((d) => d.result.kind === "invalid_format");
-			const hasMissing = declarations.some((d) => d.result.kind === "missing_prediction");
-			const hasConflict = declarations.some((d) => d.result.kind === "conflict");
-			if (!hasInvalid && !hasMissing && !hasConflict) {
-				return { status: "truncated", detail: "declaration truncated at output limit" };
-			}
+		if (
+			combined.status === "parse_error" &&
+			completion.finishReason === "length" &&
+			declarations.every(
+				(d) =>
+					d.result.kind === "parse_error" &&
+					(d.result as Extract<CandidateResult, { kind: "parse_error" }>).truncated === true,
+			)
+		) {
+			return { status: "truncated", detail: "incomplete declaration truncated at output limit" };
 		}
 		return combined;
 	}
 
-	// No visible declaration: try strict reasoning fallback when adapters leaked a final marker into reasoning_content.
-	if (reasoningCandidate && !ABSTENTION.test(completion.content)) {
-		return {
-			status: "valid",
-			prediction: reasoningCandidate.prediction,
-			source: "r1_reasoning_marker",
-			rawPrediction: reasoningCandidate.rawPrediction,
-			recoveredFromReasoning: true,
-		};
-	}
-
 	const content = completion.content;
 	const trimmed = content.trim();
+	// Explicit abstention in the visible response always wins over reasoning-channel fallback and length status.
 	if (ABSTENTION.test(trimmed)) return { status: "missing_prediction", detail: "explicit abstention" };
-	if (completion.finishReason === "length")
+
+	// Visible content/tool has no declaration: strict, unique frozen-marker fallback from reasoning_content only.
+	const reasoningOutcome = analyzeReasoning(question, completion.reasoningContent ?? "");
+	if (reasoningOutcome) return reasoningOutcome;
+
+	if (completion.finishReason === "length") {
 		return { status: "truncated", detail: "output truncated with no complete answer" };
+	}
 	if (completion.finishReason === "tool_calls" && completion.toolCalls.length === 0) {
 		return { status: "protocol_loss", detail: "finish_reason tool_calls without tool calls" };
 	}
 	if (trimmed.length === 0) return { status: "missing_prediction", detail: "empty response content" };
-
-	// Choice: final-line pseudo-array fragment without a marker.
-	if (question.question_type !== "fill_blank") {
-		const lines = content.split(/\r?\n/u);
-		const lastIndex = lastNonEmptyLineIndex(lines);
-		if (lastIndex >= 0) {
-			const lastLine = lines[lastIndex].trim();
-			if (/^\[.*\]$/su.test(lastLine)) {
-				const fragment = parseChoiceFragment(question, lastLine);
-				if (fragment.kind === "needs_reformat") {
-					return { status: "needs_reformat", detail: "pseudo-array answer fragment", fragment: fragment.fragment };
-				}
-				if (fragment.kind === "invalid_format") {
-					return { status: "invalid_format", detail: fragment.detail, rawCandidate: fragment.raw };
-				}
-				if (fragment.kind === "parse_error")
-					return { status: "parse_error", detail: fragment.detail, evidence: ["fragment"] };
-			}
-		}
-	}
 	return { status: "parse_error", detail: "no unambiguous final answer declaration", evidence: ["derivation_only"] };
 }
 
@@ -803,15 +857,12 @@ function parseStrictArrayFromCompletion(question: BlindQuestion, completion: Par
 		else arrays.push(value);
 	}
 	const lines = completion.content.split(/\r?\n/u);
-	const lastIndex = lastNonEmptyLineIndex(lines);
-	if (lastIndex >= 0) {
-		const line = lines[lastIndex];
-		if (FROZEN_MARKER.test(line)) {
-			const payload = markerPayload(line) ?? "";
-			const parsed = tryParseJson(stripVerifiableWrappers(payload));
-			if (!parsed.ok) return { kind: "rejected", detail: "repair marker payload is not valid JSON" };
-			arrays.push(parsed.value);
-		}
+	for (const line of lines) {
+		if (!FROZEN_MARKER.test(line) && !GENERIC_MARKER.test(line)) continue;
+		const payload = markerPayload(line) ?? "";
+		const parsed = tryParseJson(stripVerifiableWrappers(payload));
+		if (!parsed.ok) return { kind: "rejected", detail: "repair marker payload is not valid JSON" };
+		arrays.push(parsed.value);
 	}
 	if (arrays.length === 0) return { kind: "missing" };
 	if (arrays.length > 1) {

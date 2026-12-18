@@ -140,6 +140,7 @@ export type MockReply = {
 	readonly status?: number;
 	readonly body?: unknown;
 	readonly rawBody?: string;
+	readonly headers?: Readonly<Record<string, string>>;
 	readonly delayMs?: number;
 };
 
@@ -198,7 +199,11 @@ export async function startMockServer(
 		if (response.destroyed || response.writableEnded) return;
 		const status = reply.status ?? 200;
 		const payload = reply.rawBody ?? JSON.stringify(reply.body ?? {});
-		response.writeHead(status, { "content-type": "application/json", connection: "close" });
+		response.writeHead(status, {
+			"content-type": "application/json",
+			connection: "close",
+			...(reply.headers ?? {}),
+		});
 		response.end(payload);
 	}
 	await new Promise<void>((resolve, reject) => {
