@@ -1,4 +1,4 @@
-/** Deterministic R1 recovery, R2 fragment extraction/verification and response analysis (text-recover-v2). */
+/** Deterministic R1 recovery, R2 fragment extraction/verification and response analysis (text-recover-v3). */
 
 import { isPlainObject, normalizeChoiceLabel, normalizeWidthTrim } from "./normalization.ts";
 import { SUBMIT_ANSWER_TOOL_NAME } from "./prompts.ts";
@@ -250,27 +250,34 @@ function evalChoiceValue(question: BlindQuestion, value: unknown): CandidateResu
 
 function evalFillValue(value: unknown): CandidateResult {
 	if (typeof value === "string") {
-		if (ABSTENTION.test(value.trim())) return { kind: "missing_prediction", detail: "explicit abstention" };
+		if (isAbstentionValue(value)) return { kind: "missing_prediction", detail: "explicit abstention" };
 		return classifyFillPrediction([value]);
+	}
+	if (Array.isArray(value)) {
+		for (const entry of value) {
+			if (typeof entry === "string" && isAbstentionValue(entry)) {
+				return { kind: "missing_prediction", detail: "explicit abstention" };
+			}
+		}
+		return classifyFillPrediction(value);
 	}
 	return classifyFillPrediction(value);
 }
 
 function evalJsonValue(question: BlindQuestion, value: unknown, rawText: string): CandidateResult {
 	if (Array.isArray(value)) {
-		return question.question_type === "fill_blank"
-			? classifyFillPrediction(value)
-			: classifyChoicePrediction(question, value);
+		return question.question_type === "fill_blank" ? evalFillValue(value) : classifyChoicePrediction(question, value);
 	}
 	if (value === null) return { kind: "missing_prediction", detail: "null declaration" };
 	if (typeof value === "string") {
-		if (ABSTENTION.test(value.trim())) return { kind: "missing_prediction", detail: "explicit abstention" };
-		return question.question_type === "fill_blank"
-			? classifyFillPrediction([value])
-			: evalChoiceString(question, value);
+		if (isAbstentionValue(value)) return { kind: "missing_prediction", detail: "explicit abstention" };
+		return question.question_type === "fill_blank" ? evalFillValue(value) : evalChoiceString(question, value);
 	}
 	if (typeof value === "number" || typeof value === "boolean") {
-		if (question.question_type === "fill_blank") return classifyFillPrediction([rawText.trim()]);
+		if (question.question_type === "fill_blank") {
+			if (isAbstentionValue(rawText)) return { kind: "missing_prediction", detail: "explicit abstention" };
+			return classifyFillPrediction([rawText.trim()]);
+		}
 		return { kind: "invalid_format", detail: "choice declaration must be an array or string", raw: value };
 	}
 	if (isPlainObject(value)) {
@@ -359,8 +366,38 @@ function markerPayload(line: string): string | null {
 	return null;
 }
 
-const ABSTENTION =
-	/(?:无法确定|无法作答|无法判断|不能确定|不知道|不会做|不确定|无法给出|不能给出|i\s*(?:don't|do not)\s*know|i\s*(?:can't|cannot)\s*(?:determine|answer)|unable\s+to\s+(?:determine|answer))/iu;
+const ABSTENTION_ATOM =
+	"(?:(?:我\\s*)?(?:无法确定(?:答案)?|不能确定(?:答案)?|不知道(?:答案)?|不确定(?:答案)?|无法给出(?:答案)?|不能给出(?:答案)?)|无法作答|无法判断|不会做|不能作答|i\\s*(?:don't|do not)\\s*know(?:\\s+the\\s+answer)?|i\\s*(?:can't|cannot)\\s*(?:determine|answer)(?:\\s+it)?|unable\\s+to\\s+(?:determine|answer))";
+
+// Whole-value abstention check for fill-blank arrays/tool payloads; anchored so ordinary values are not rejected by substring.
+const ABSTENTION_VALUE = new RegExp(`^${ABSTENTION_ATOM}[。.!！?？\\s]*$`, "iu");
+const ABSTENTION_SENTENCE = new RegExp(
+	`^${ABSTENTION_ATOM}(?:[，,。.!！?？;；\\s]+${ABSTENTION_ATOM})*[。.!！?？\\s]*$`,
+	"iu",
+);
+
+function isAbstentionValue(value: string): boolean {
+	return ABSTENTION_VALUE.test(normalizeWidthTrim(value));
+}
+
+function isAbstentionExpression(value: string): boolean {
+	const normalized = normalizeWidthTrim(value);
+	return ABSTENTION_VALUE.test(normalized) || ABSTENTION_SENTENCE.test(normalized);
+}
+
+function hasVisibleAbstention(content: string): boolean {
+	const lines = content
+		.split(/\r?\n/u)
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0);
+	return lines.some((line) => ABSTENTION_SENTENCE.test(normalizeWidthTrim(line)));
+}
+
+const UNTRUSTED_VISIBLE_CUE =
+	/(?:示例|样例|举例|例如|比如|引述|引用|示范|格式(?:如下|示例|样例|为|是)|仅供(?:参考|示例)|不是(?:最终|答案)|非最终|草稿|example|e\.g\.|for\s+example|sample|illustrat|format\s+(?:example|shown|below|is|for)|not\s+(?:the\s+)?final|draft|tentative)/iu;
+
+const REASONING_UNTRUSTED_CUE =
+	/(?:示例|样例|举例|例如|比如|引述|引用|示范|格式(?:如下|示例|样例|为|是)|仅供(?:参考|示例)|不是(?:最终|答案)|非最终|草稿|撤回|撤销|作废|更正|忽略(?:上述|以上|前面)|不要采用|example|e\.g\.|for\s+example|sample|illustrat|format\s+(?:example|shown|below|is|for)|retract|withdraw|cancel|ignore\s+(?:the\s+)?(?:above|previous)|not\s+(?:the\s+)?final|draft|tentative)/iu;
 
 const ACKNOWLEDGEMENT =
 	/^(?:已提交(?:答案)?|提交成功|已作答|答案已提交|已完成提交|已给出答案|已填写|submitted|submission\s+(?:complete|done)|done|ok(?:ay)?|好的?)[。.!！?？\s]*$/iu;
@@ -427,7 +464,7 @@ function looksLikeCompleteFillValue(text: string): boolean {
 	if (text.length === 0 || text.length > 160) return false;
 	if (/[\r\n]/u.test(text)) return false;
 	if (ACKNOWLEDGEMENT.test(text)) return false;
-	if (ABSTENTION.test(text)) return false;
+	if (isAbstentionExpression(text)) return false;
 	if (FILL_DERIVATION_CUE.test(text)) return false;
 	if (PROSE_STARTER.test(text)) return false;
 	if (/(?:\.\.\.|…)\s*$/u.test(text)) return false;
@@ -464,7 +501,7 @@ type ContentAnalysis = {
 function evaluateDeclaredPayload(question: BlindQuestion, payload: string): CandidateResult {
 	const stripped = stripVerifiableWrappers(payload);
 	if (stripped.length === 0) return { kind: "missing_prediction", detail: "empty answer marker" };
-	if (ABSTENTION.test(stripped)) return { kind: "missing_prediction", detail: "explicit abstention" };
+	if (isAbstentionExpression(stripped)) return { kind: "missing_prediction", detail: "explicit abstention" };
 	const parsed = tryParseJson(stripped);
 	if (parsed.ok) {
 		return evalJsonValue(question, parsed.value, stripped);
@@ -512,8 +549,12 @@ function parseChoiceFragment(question: BlindQuestion, rawPayload: string): Candi
 			else return { kind: "invalid_format", detail: "unknown option key inside answer fragment" };
 		}
 		if (keys.length === 0) return { kind: "missing_prediction", detail: "no keys inside answer fragment" };
-		if (question.question_type === "single_choice" && keys.length !== 1) {
-			return { kind: "invalid_format", detail: "single_choice requires exactly one option key", raw: trimmed };
+		if (question.question_type === "single_choice") {
+			if (keys.length !== 1) {
+				return { kind: "invalid_format", detail: "single_choice requires exactly one option key", raw: trimmed };
+			}
+			// Unambiguous single key in a bracketed pseudo-array is safe to accept directly in R1.
+			return evalKeysAsChoice(question, keys, trimmed);
 		}
 		return needsReformatChoice(rawPayload, keys);
 	}
@@ -545,6 +586,27 @@ function addJsonDeclaration(question: BlindQuestion, raw: unknown, rawText: stri
 	}
 }
 
+type ParsedBareJsonLine = {
+	readonly value: unknown;
+	readonly rawText: string;
+};
+
+function parseBareJsonLine(text: string): ParsedBareJsonLine | null {
+	const trimmed = text.trim();
+	if (!/^[[{"]./u.test(trimmed)) return null;
+	const parsed = tryParseJson(stripVerifiableWrappers(trimmed));
+	if (!parsed.ok) return null;
+	const value = parsed.value;
+	if (!Array.isArray(value) && !isPlainObject(value) && typeof value !== "string") return null;
+	return { value, rawText: trimmed };
+}
+
+function isAnswerShapedJsonValue(value: unknown): boolean {
+	if (Array.isArray(value)) return value.every((entry) => typeof entry === "string");
+	if (typeof value === "string") return true;
+	return isPlainObject(value) && ("prediction" in value || "selected_choices" in value);
+}
+
 function analyzeContent(question: BlindQuestion, content: string): ContentAnalysis {
 	const declarations: Declaration[] = [];
 	const lines = content.split(/\r?\n/u);
@@ -566,7 +628,8 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 		}
 	}
 
-	// 2. Complete JSON declarations: whole content, trailing fenced block (complete open/close pair), and JSON lines.
+	// 2. Complete JSON declarations: whole content, trailing fenced block (complete open/close pair), and a
+	//    trailing bare-JSON final block. Example/quotation cues and calculation arrays inside derivation are ignored.
 	const strippedWhole = stripVerifiableWrappers(content);
 	const wholeParsed = tryParseJson(strippedWhole);
 	if (wholeParsed.ok && isJsonDeclarationValue(wholeParsed.value)) {
@@ -574,20 +637,29 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 	}
 	const fenceMatch = /(?:^|\r?\n)[ \t]*```[A-Za-z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*$/u.exec(content);
 	if (fenceMatch) {
-		const inner = fenceMatch[1].trim();
-		const parsed = tryParseJson(inner);
-		if (parsed.ok && isJsonDeclarationValue(parsed.value)) {
-			addJsonDeclaration(question, parsed.value, inner, declarations);
+		const prefix = content.slice(0, fenceMatch.index);
+		if (!UNTRUSTED_VISIBLE_CUE.test(prefix)) {
+			const inner = fenceMatch[1].trim();
+			const parsed = tryParseJson(inner);
+			if (parsed.ok && isJsonDeclarationValue(parsed.value)) {
+				addJsonDeclaration(question, parsed.value, inner, declarations);
+			}
 		}
 	}
-	for (const line of lines) {
-		const trimmedLine = line.trim();
-		if (trimmedLine.length === 0) continue;
-		if (FROZEN_MARKER.test(line) || GENERIC_MARKER.test(line)) continue;
-		if (!/^[[{"]./u.test(trimmedLine)) continue;
-		const parsed = tryParseJson(stripVerifiableWrappers(trimmedLine));
-		if (parsed.ok && isJsonDeclarationValue(parsed.value)) {
-			addJsonDeclaration(question, parsed.value, trimmedLine, declarations);
+	const trailingJsonLines: { readonly index: number; readonly parsed: ParsedBareJsonLine }[] = [];
+	for (let index = lastIndex; index >= 0; index--) {
+		const parsed = parseBareJsonLine(lines[index]);
+		if (!parsed) break;
+		trailingJsonLines.unshift({ index, parsed });
+	}
+	if (trailingJsonLines.length > 0) {
+		const prefix = lines.slice(0, trailingJsonLines[0].index).join("\n");
+		if (!UNTRUSTED_VISIBLE_CUE.test(prefix)) {
+			const answerShaped = trailingJsonLines.filter((item) => isAnswerShapedJsonValue(item.parsed.value));
+			const chosen = answerShaped.length > 0 ? answerShaped : [trailingJsonLines[trailingJsonLines.length - 1]];
+			for (const item of chosen) {
+				addJsonDeclaration(question, item.parsed.value, item.parsed.rawText, declarations);
+			}
 		}
 	}
 	if (declarations.length > 0) return { declarations };
@@ -603,8 +675,10 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 	}
 
 	const wholeTrim = content.trim();
+	if (ACKNOWLEDGEMENT.test(wholeTrim)) return { declarations };
 	if (!/[\r\n]/u.test(wholeTrim)) {
 		if (/^[[{"]./u.test(wholeTrim)) {
+			if (parseBareJsonLine(wholeTrim) !== null) return { declarations };
 			declarations.push({ source: "r1_content_last_line", result: evaluateDeclaredPayload(question, wholeTrim) });
 			return { declarations };
 		}
@@ -631,6 +705,7 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 	}
 	if (lastLine.length > 0) {
 		if (/^[[{"]./u.test(lastLine)) {
+			if (parseBareJsonLine(lastLine) !== null) return { declarations };
 			declarations.push({ source: "r1_content_last_line", result: evaluateDeclaredPayload(question, lastLine) });
 			return { declarations };
 		}
@@ -661,26 +736,31 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 }
 
 function analyzeReasoning(question: BlindQuestion, reasoning: string): RecoveryOutcome | null {
-	const markerLines = reasoning.split(/\r?\n/u).filter((line) => FROZEN_MARKER.test(line));
+	const lines = reasoning.split(/\r?\n/u);
+	const markerLines = lines.filter((line) => FROZEN_MARKER.test(line));
 	if (markerLines.length === 0) return null;
 	const declarations: Declaration[] = markerLines.map((line) => ({
 		source: "r1_reasoning_marker",
 		result: evaluateDeclaredPayload(question, markerPayload(line) ?? ""),
 	}));
 	const combined = combineDeclarations(declarations);
-	if (combined.status === "valid") {
+	if (combined.status === "missing_prediction") return null;
+	if (combined.status !== "valid") {
 		return {
-			status: "valid",
-			prediction: combined.prediction,
-			source: "r1_reasoning_marker",
-			rawPrediction: combined.rawPrediction,
-			recoveredFromReasoning: true,
+			status: "parse_error",
+			detail: "reasoning_content declarations are not a unique complete final marker",
+			evidence: ["reasoning_marker"],
 		};
 	}
+	const lastIndex = lastNonEmptyLineIndex(lines);
+	if (lastIndex < 0 || !FROZEN_MARKER.test(lines[lastIndex])) return null;
+	if (REASONING_UNTRUSTED_CUE.test(reasoning)) return null;
 	return {
-		status: "parse_error",
-		detail: "reasoning_content declarations are not a unique complete final marker",
-		evidence: ["reasoning_marker"],
+		status: "valid",
+		prediction: combined.prediction,
+		source: "r1_reasoning_marker",
+		rawPrediction: combined.rawPrediction,
+		recoveredFromReasoning: true,
 	};
 }
 
@@ -808,7 +888,7 @@ export function analyzeCompletion(question: BlindQuestion, completion: ParsedCom
 	const content = completion.content;
 	const trimmed = content.trim();
 	// Explicit abstention in the visible response always wins over reasoning-channel fallback and length status.
-	if (ABSTENTION.test(trimmed)) return { status: "missing_prediction", detail: "explicit abstention" };
+	if (hasVisibleAbstention(content)) return { status: "missing_prediction", detail: "explicit abstention" };
 
 	// Visible content/tool has no declaration: strict, unique frozen-marker fallback from reasoning_content only.
 	const reasoningOutcome = analyzeReasoning(question, completion.reasoningContent ?? "");
@@ -836,6 +916,7 @@ type StrictArrayParse =
 
 function parseStrictArrayFromCompletion(question: BlindQuestion, completion: ParsedCompletion): StrictArrayParse {
 	const arrays: unknown[] = [];
+	let structuredDeclaration = false;
 	for (const rawCall of completion.toolCalls) {
 		if (!isPlainObject(rawCall)) continue;
 		const fn = isPlainObject(rawCall.function) ? rawCall.function : undefined;
@@ -853,18 +934,25 @@ function parseStrictArrayFromCompletion(question: BlindQuestion, completion: Par
 			return { kind: "rejected", detail: "repair must not use selected_choices" };
 		}
 		const value = argsRaw.prediction;
+		structuredDeclaration = true;
 		if (typeof value === "string" && question.question_type === "fill_blank") arrays.push([value]);
 		else arrays.push(value);
 	}
 	const lines = completion.content.split(/\r?\n/u);
 	for (const line of lines) {
-		if (!FROZEN_MARKER.test(line) && !GENERIC_MARKER.test(line)) continue;
-		const payload = markerPayload(line) ?? "";
-		const parsed = tryParseJson(stripVerifiableWrappers(payload));
-		if (!parsed.ok) return { kind: "rejected", detail: "repair marker payload is not valid JSON" };
-		arrays.push(parsed.value);
+		if (FROZEN_MARKER.test(line) || GENERIC_MARKER.test(line)) {
+			structuredDeclaration = true;
+			const payload = markerPayload(line) ?? "";
+			const parsed = tryParseJson(stripVerifiableWrappers(payload));
+			if (!parsed.ok) return { kind: "rejected", detail: "repair marker payload is not valid JSON" };
+			arrays.push(parsed.value);
+			continue;
+		}
+		// Any extra bare JSON declaration in a repair response must also agree; conflicting declarations are rejected.
+		const extra = parseBareJsonLine(line);
+		if (extra) arrays.push(extra.value);
 	}
-	if (arrays.length === 0) return { kind: "missing" };
+	if (!structuredDeclaration) return { kind: "missing" };
 	if (arrays.length > 1) {
 		const canonical = new Set(arrays.map((value) => JSON.stringify(value)));
 		if (canonical.size !== 1) return { kind: "rejected", detail: "repair response has conflicting declarations" };

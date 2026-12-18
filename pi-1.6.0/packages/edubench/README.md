@@ -6,11 +6,12 @@ EduBench runs Gaokao single-choice and multiple-choice questions through at most
 
 ## Text-only blind evaluation (formal path)
 
-The legacy Pi commands above are kept unchanged for regression. The formal text-question bank workflow lives in a separate, blind-only entry point that reads only the 7-field blind manifest, never accepts gold answers or shuffling, records real `chat_template_kwargs.enable_thinking` on every request, applies the layered `text-recover-v2` recovery protocol (with literal `text-prompt-v2` interpolation and strict server-props sanitization) and persists full request/response evidence. Scoring and Predictions export are offline and gold-independent from the runner:
+The legacy Pi commands above are kept unchanged for regression. The formal text-question bank workflow lives in a separate, blind-only entry point that reads only the 7-field blind manifest, never accepts gold answers or shuffling, records real `chat_template_kwargs.enable_thinking` on every request, applies the layered `text-recover-v3` recovery protocol (with literal `text-prompt-v2` interpolation and strict server-props sanitization), streams event logs with a bounded-memory terminal index and persists full request/response evidence. Formal test runs require a clean git worktree, verified model/SHA, server props/template/build bindings, a complete sealed run and no incomplete-draft scoring. Scoring and Predictions export are offline and gold-independent from the runner:
 
-- `edubench text-run` — blind execution with `--no-shuffle`, deterministic per-ID seeds, hard 3-request budget, atomic terminal index and idempotent resume.
-- `edubench score` — offline `fill-width-trim-v1` grading, five-reason anomaly taxonomy, `Predictions_<model_id>_<run_id>.json` export and self-verification.
-- `edubench compare-predictions` — common-valid-sample comparison with per-type metrics and percentage-point deltas.
+- `edubench text-run` — blind execution with `--no-shuffle`, deterministic per-ID seeds, hard 3-request budget, streaming validation, incremental terminal index, same-process `timing.json` and idempotent resume; writes `seal.json`/`seal.sha256` only through `seal-run`.
+- `edubench seal-run` — seals a completed run over protocol, blind snapshot, event log, terminal index, raw-response digest and code/model/template/server fingerprints.
+- `edubench score` — offline `fill-width-trim-v1` grading, five-reason anomaly taxonomy, `Predictions_<model_id>_<run_id>.json` export, self-verification and `ScoringAudit_*` (`scoring-audit-v2`, including `seal_sha256` when sealed).
+- `edubench compare-predictions` — verifies both ScoringAudit files against Predictions bytes, same gold/blind/scoring/protocol before common-valid-sample comparison with per-type metrics, percentage-point deltas and `audit_binding`.
 
 See [文字题库盲评链路](docs/text-blind-evaluation.md) for the contract, command examples, file layout and tests.
 

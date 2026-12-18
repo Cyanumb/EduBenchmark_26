@@ -78,7 +78,7 @@ export type TextProtocol = {
 	readonly prompt_version: string;
 	readonly prompt_sha256: string;
 	readonly tool_schema_sha256: string;
-	readonly recovery_version: "text-recover-v2";
+	readonly recovery_version: "text-recover-v3";
 	readonly max_requests_per_question: 3;
 	readonly retry_backoff_ms: number;
 	readonly timeout_ms: number;
@@ -86,6 +86,10 @@ export type TextProtocol = {
 	readonly concurrency: number;
 	readonly backend_build: string | null;
 	readonly base_url: string;
+	readonly code_commit: string | null;
+	readonly model_sha256: string | null;
+	readonly chat_template_sha256: string | null;
+	readonly server_props_sha256: string | null;
 	readonly protocol_hash: string;
 };
 

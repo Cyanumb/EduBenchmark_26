@@ -387,4 +387,123 @@ describe("Phase 2 code-review regressions (A3/A4)", () => {
 			verifyRepairResponse(multi, parsedCompletion({ content: 'FINAL_ANSWER: ["A", "C"]' }), ordered),
 		).toMatchObject({ status: "rejected" });
 	});
+
+	test("M1: reasoning fallback requires a unique final-position marker without example/retraction cues", () => {
+		expect(
+			analyze(single, {
+				content: "",
+				reasoning_content: '例如：\nFINAL_ANSWER: ["B"]\n这只是示例，不是最终答案',
+				finish_reason: "length",
+			}),
+		).toMatchObject({ status: "truncated" });
+		expect(
+			analyze(single, {
+				content: "",
+				reasoning_content: 'FINAL_ANSWER: ["A"]\n等等，上面撤回。',
+				finish_reason: "length",
+			}),
+		).toMatchObject({ status: "truncated" });
+		expect(
+			analyze(single, {
+				content: "",
+				reasoning_content: '思考过程……\nFINAL_ANSWER: ["A"]',
+			}),
+		).toMatchObject({
+			status: "valid",
+			prediction: ["A"],
+			source: "r1_reasoning_marker",
+			recoveredFromReasoning: true,
+		});
+		expect(
+			analyze(single, {
+				content: "",
+				reasoning_content: 'FINAL_ANSWER: ["A"]\nFINAL_ANSWER: ["C"]',
+				finish_reason: "stop",
+			}),
+		).toMatchObject({ status: "parse_error" });
+		expect(
+			analyze(single, {
+				content: "",
+				reasoning_content: '示例 FINAL_ANSWER: ["B"]\nFINAL_ANSWER: ["B"]',
+				finish_reason: "stop",
+			}),
+		).toMatchObject({ status: "missing_prediction" });
+	});
+
+	test("M1: visible bare JSON is trusted only as a final answer block, excluding examples and derivation arrays", () => {
+		expect(
+			analyze(single, {
+				content: '格式示例如下：\n["B"]\n我不知道答案。',
+			}),
+		).toMatchObject({ status: "missing_prediction" });
+		expect(analyze(single, { content: '格式示例：\n["B"]' })).toMatchObject({ status: "parse_error" });
+		expect(analyze(single, { content: '推导过程\n[1,2]\n["C"]' })).toMatchObject({
+			status: "valid",
+			prediction: ["C"],
+		});
+		expect(analyze(single, { content: '["A"]\n["C"]' })).toMatchObject({ status: "conflict" });
+		expect(analyze(single, { content: "FINAL_ANSWER: [B]" })).toMatchObject({
+			status: "valid",
+			prediction: ["B"],
+		});
+		expect(
+			analyze(single, {
+				content: "OK",
+				tool_calls: [toolCall("submit_answer", { prediction: ["A"] })],
+			}),
+		).toMatchObject({ status: "valid", prediction: ["A"], source: "r1_tool_call" });
+	});
+
+	test("M1: fill-blank abstention in marker, JSON or tool wrappers is missing_prediction without harming normal values", () => {
+		expect(analyze(fill, { content: 'FINAL_ANSWER: ["无法确定"]' })).toMatchObject({
+			status: "missing_prediction",
+		});
+		expect(analyze(fill, { content: '["无法确定"]' })).toMatchObject({ status: "missing_prediction" });
+		expect(
+			analyze(fill, {
+				content: "",
+				tool_calls: [toolCall("submit_answer", { prediction: ["无法确定"] })],
+			}),
+		).toMatchObject({ status: "missing_prediction" });
+		expect(
+			analyze(fill, {
+				content: "",
+				tool_calls: [toolCall("submit_answer", { prediction: "无法确定" })],
+			}),
+		).toMatchObject({ status: "missing_prediction" });
+		expect(analyze(fill, { content: "不确定度" })).toMatchObject({ status: "valid", prediction: ["不确定度"] });
+	});
+
+	test("M1: strict R2 repair rejects conflicting bare JSON declarations and marker-free bare JSON", () => {
+		const fragment = {
+			kind: "choice_tokens" as const,
+			raw: "A",
+			expectedValues: ["A"],
+			sourceLine: "答案：A",
+		};
+		expect(
+			verifyRepairResponse(single, parsedCompletion({ content: 'FINAL_ANSWER: ["A"]\n["B"]' }), fragment).status,
+		).toBe("rejected");
+		expect(
+			verifyRepairResponse(
+				single,
+				parsedCompletion({
+					content: "OK",
+					tool_calls: [toolCall("submit_answer", { prediction: ["A"] })],
+				}),
+				{ ...fragment, kind: "choice_tokens", raw: "A", expectedValues: ["A"], sourceLine: "答案：A" },
+			).status,
+		).toBe("accepted");
+		expect(
+			verifyRepairResponse(
+				single,
+				parsedCompletion({
+					content: '["A"]',
+					tool_calls: [toolCall("submit_answer", { prediction: ["A"] })],
+				}),
+				fragment,
+			).status,
+		).toBe("accepted");
+		expect(verifyRepairResponse(single, parsedCompletion({ content: '["A"]' }), fragment).status).toBe("rejected");
+	});
 });

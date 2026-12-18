@@ -49,6 +49,16 @@ export type RunBatchOptions = {
 		readonly pending: number;
 		readonly questionId: string;
 	}) => void;
+	readonly onRequestStart?: (info: {
+		readonly questionId: string;
+		readonly attemptId: string;
+		readonly monoMs: number;
+	}) => void;
+	readonly onRequestFinished?: (info: {
+		readonly questionId: string;
+		readonly attemptId: string;
+		readonly monoMs: number;
+	}) => void;
 };
 
 export type RunBatchSummary = {
@@ -211,12 +221,14 @@ async function sendAttempt(input: {
 		request_sha256: requestSha256(request.body),
 		request: request.body,
 	});
+	options.onRequestStart?.({ questionId: question.id, attemptId, monoMs: performance.now() });
 	const call = await callCompletion({
 		baseUrl: options.baseUrl,
 		apiKey: options.apiKey,
 		body: request.body,
 		timeoutMs: store.protocol.timeout_ms,
 	});
+	options.onRequestFinished?.({ questionId: question.id, attemptId, monoMs: performance.now() });
 	let result: RequestResultEvent;
 	if (call.status === "response") {
 		result = store.appendResult({

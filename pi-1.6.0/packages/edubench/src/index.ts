@@ -24,7 +24,12 @@ export {
 	parseBlindDataset,
 	parseGoldDataset,
 } from "./text-eval/blind.ts";
-export type { CommonMetrics, PredictionComparison, RunComparisonSide } from "./text-eval/compare.ts";
+export type {
+	CommonMetrics,
+	PredictionComparison,
+	RunComparisonSide,
+	ScoringAuditBinding,
+} from "./text-eval/compare.ts";
 export {
 	ComparisonError,
 	comparePredictionDocuments,
@@ -62,14 +67,28 @@ export {
 	validatePredictionsSemantics,
 	validatePredictionsStructure,
 } from "./text-eval/score.ts";
+export type {
+	BuildProtocolInput,
+	QuestionAttemptMeta,
+	RunTimingRecord,
+	SealRecord,
+	SealVerification,
+} from "./text-eval/storage.ts";
 export {
 	buildProtocol,
+	codeCommit,
 	createTextRun,
 	generateRunId,
+	isGitWorktreeClean,
 	loadRunFiles,
 	RunStore,
 	StorageError,
+	sealTextRun,
+	sha256File,
+	verifySealWithStore,
+	verifyTextRunSeal,
 	withTextRunLock,
+	writeRunTiming,
 } from "./text-eval/storage.ts";
 export type {
 	AnomalyReason,

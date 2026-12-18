@@ -703,6 +703,7 @@ describe("Phase 2 code-review regressions (C3/C4 validation and sealed scoring)"
 			const runDir = await createTextRun({ outputRoot: join(root, "runs"), protocol, blind });
 			const store = await RunStore.open(runDir, { repairTail: true });
 			await store.writeTerminal(anomaly("s1", "not_attempted", false));
+			await store.flush();
 			const eventsBefore = await readFile(join(runDir, "events.jsonl"), "utf8");
 			const terminalsBefore = await readFile(join(runDir, "terminals.json"), "utf8");
 			const outDir = join(root, "preds");

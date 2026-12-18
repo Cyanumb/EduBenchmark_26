@@ -1,13 +1,14 @@
 /** Offline scoring, independent grading, summary computation, Predictions export and self-verification. */
 
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { loadGoldDataset } from "./blind.ts";
 import { DEFAULT_SCORING_CONFIG, fillAnswersMatch, resolveScoringConfig } from "./fill-blank.ts";
 import { average, canonicalJson, isPlainObject, safeFileToken, sha256Hex } from "./normalization.ts";
 import { classifyChoicePrediction, classifyFillPrediction } from "./recovery.ts";
-import { RunStore, withTextRunLock } from "./storage.ts";
+import { RunStore, StorageError, verifySealWithStore, withTextRunLock } from "./storage.ts";
 import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
@@ -710,24 +711,30 @@ export async function scoreTextRun(input: {
 	return withTextRunLock(runDir, async () => {
 		// Sealed-run scoring is read-only under the run lock: never repair/rewrite logs or terminal index while grading.
 		const store = await RunStore.open(runDir, { repairTail: false, readOnly: true });
+		if (store.protocol.split === "test" && input.allowIncomplete === true) {
+			throw new ScoringError("Formal test runs cannot be scored as incomplete drafts");
+		}
+		let sealSha256: string | null = null;
+		if (store.protocol.split === "test" || existsSync(join(runDir, "seal.json"))) {
+			try {
+				const verified = await verifySealWithStore(runDir, store);
+				sealSha256 = verified.sealSha256;
+			} catch (error) {
+				if (error instanceof StorageError) throw new ScoringError(`Run seal verification failed: ${error.message}`);
+				throw error;
+			}
+			if (store.protocol.split === "test" && store.terminals.size !== store.blind.questions.length) {
+				throw new ScoringError("Formal test run is not complete in its seal");
+			}
+		}
 		// Reject unterminated attempted questions and saved fatal errors before scoring.
 		for (const question of store.blind.questions) {
-			const events = store.eventsFor(question.id);
-			const intents = new Map<string, boolean>();
-			let fatal = false;
-			for (const event of events) {
-				if (event.type === "request_intent") intents.set(event.attempt_id, false);
-				else if (event.type === "request_result") {
-					intents.set(event.attempt_id, true);
-					if (event.status === "fatal_error") fatal = true;
-				}
-			}
-			if (fatal) throw new ScoringError("Run aborted on a fatal request error and cannot be scored");
+			const meta = store.attemptInfo(question.id);
+			if (meta.fatalError) throw new ScoringError("Run aborted on a fatal request error and cannot be scored");
 			if (store.terminals.has(question.id)) continue;
-			const hasOpenIntent = [...intents.values()].some((resolved) => !resolved);
-			if (hasOpenIntent)
+			if (meta.openIntentCount > 0)
 				throw new ScoringError("Run has unresolved request intents; resume and finalize before scoring");
-			if (intents.size > 0)
+			if (meta.intentCount > 0)
 				throw new ScoringError("Run has attempted questions without terminal state; resume before scoring");
 		}
 		const missingTerminals = store.blind.questions.filter((question) => !store.terminals.has(question.id)).length;
@@ -735,6 +742,9 @@ export async function scoreTextRun(input: {
 			throw new ScoringError(
 				`Run is incomplete (${missingTerminals} questions have no terminal state); finish the run or pass --allow-incomplete-draft explicitly`,
 			);
+		}
+		if (store.protocol.split === "test" && missingTerminals > 0) {
+			throw new ScoringError("Formal test run must contain all 10,000 terminal states before scoring");
 		}
 		const gold = await loadGoldDataset(input.goldPath, store.blind);
 		const document = buildPredictionsDocument({
@@ -780,6 +790,7 @@ export async function scoreTextRun(input: {
 		}
 		await atomicWrite(predictionsPath, json);
 		const audit = {
+			audit_version: "scoring-audit-v2",
 			predictions_file: `${base}.json`,
 			predictions_sha256: documentSha256,
 			model_id: validated.model_id,
@@ -791,6 +802,18 @@ export async function scoreTextRun(input: {
 			scoring_version: scoring.config.version,
 			scoring_config: scoring.config,
 			scoring_config_sha256: scoring.configSha256,
+			protocol_version: store.protocol.protocol_version,
+			protocol_hash: store.protocol.protocol_hash,
+			prompt_version: store.protocol.prompt_version,
+			prompt_sha256: store.protocol.prompt_sha256,
+			tool_schema_sha256: store.protocol.tool_schema_sha256,
+			recovery_version: store.protocol.recovery_version,
+			code_commit: store.protocol.code_commit,
+			model_sha256: store.protocol.model_sha256,
+			chat_template_sha256: store.protocol.chat_template_sha256,
+			server_props_sha256: store.protocol.server_props_sha256,
+			backend_build: store.protocol.backend_build,
+			seal_sha256: sealSha256,
 			scored_at: new Date().toISOString(),
 		};
 		await atomicWrite(auditPath, `${JSON.stringify(audit, null, 2)}\n`);

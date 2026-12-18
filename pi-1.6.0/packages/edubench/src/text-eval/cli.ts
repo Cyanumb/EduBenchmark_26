@@ -1,14 +1,30 @@
 /** CLI handlers for the text-only blind evaluation path: text-run, score, compare-predictions. */
 
+import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadBlindDataset } from "./blind.ts";
 import { comparePredictionFiles, formatComparisonMarkdown } from "./compare.ts";
+import { sanitizeServerProps } from "./config.ts";
 import { DEFAULT_SCORING_CONFIG, resolveScoringConfig } from "./fill-blank.ts";
+import { canonicalJson, isPlainObject, sha256Hex } from "./normalization.ts";
 import { runTextBatch, TextRunFatalError } from "./run.ts";
 import { formatSummaryDisplay, scoreTextRun } from "./score.ts";
-import { buildProtocol, createTextRun, generateRunId, loadRunFiles, RunStore, withTextRunLock } from "./storage.ts";
+import {
+	buildProtocol,
+	codeCommit,
+	createTextRun,
+	generateRunId,
+	isGitWorktreeClean,
+	loadRunFiles,
+	RunStore,
+	sealTextRun,
+	sha256File,
+	verifySealWithStore,
+	withTextRunLock,
+	writeRunTiming,
+} from "./storage.ts";
 import type { DecodingConfig, PredictionSplit, ThinkingMode } from "./types.ts";
 
 const stringOption = { type: "string" } as const;
@@ -69,6 +85,133 @@ async function readJsonInput(path: string, label: string): Promise<unknown> {
 	}
 }
 
+const SHA256_HEX = /^[a-f0-9]{64}$/;
+
+function embeddedModelSha(modelVersion: string): string | null {
+	const match = /:([a-f0-9]{64})$/u.exec(modelVersion);
+	return match ? match[1] : null;
+}
+
+async function resolveModelFingerprint(values: Record<string, string | boolean | undefined>): Promise<{
+	readonly provided: boolean;
+	readonly sha256: string | null;
+}> {
+	const modelFile = values["model-file"] as string | undefined;
+	const expected = values["expected-model-sha256"] as string | undefined;
+	if (modelFile === undefined && expected === undefined) return { provided: false, sha256: null };
+	if (!modelFile?.trim()) throw new Error("Missing --model-file");
+	if (!expected?.trim()) throw new Error("Missing --expected-model-sha256");
+	if (!SHA256_HEX.test(expected)) throw new Error("--expected-model-sha256 must be a sha256 hex digest");
+	const actual = await sha256File(resolve(modelFile));
+	if (actual !== expected) throw new Error("Model file SHA-256 does not match --expected-model-sha256");
+	return { provided: true, sha256: actual };
+}
+
+async function resolveServerPropsFingerprint(values: Record<string, string | boolean | undefined>): Promise<{
+	readonly provided: boolean;
+	readonly sanitized: Record<string, unknown> | undefined;
+	readonly serverPropsSha256: string | null;
+	readonly chatTemplateSha256: string | null;
+}> {
+	const serverPropsPath = values["server-props"] as string | undefined;
+	if (serverPropsPath === undefined) {
+		return { provided: false, sanitized: undefined, serverPropsSha256: null, chatTemplateSha256: null };
+	}
+	const raw = await readJsonInput(serverPropsPath, "server-props");
+	const sanitized = sanitizeServerProps(raw);
+	const serverPropsSha256 = sha256Hex(canonicalJson(sanitized));
+	const chatTemplate = sanitized.chat_template_sha256;
+	const chatTemplateSha256 = typeof chatTemplate === "string" && SHA256_HEX.test(chatTemplate) ? chatTemplate : null;
+	return { provided: true, sanitized, serverPropsSha256, chatTemplateSha256 };
+}
+
+function validateFormalServerProps(
+	sanitized: Record<string, unknown>,
+	input: { readonly backendBuild: string | null; readonly concurrency: number; readonly maxTokens: number },
+): void {
+	const buildInfo = sanitized.build_info;
+	if (typeof buildInfo !== "string" || buildInfo.trim() === "") {
+		throw new Error("Formal test server-props must include build_info");
+	}
+	if (input.backendBuild !== buildInfo) {
+		throw new Error("--backend-build must equal server-props build_info for formal test runs");
+	}
+	if (typeof sanitized.chat_template_sha256 !== "string" || !SHA256_HEX.test(sanitized.chat_template_sha256)) {
+		throw new Error("Formal test server-props must include chat_template to bind chat_template_sha256");
+	}
+	const modalities = sanitized.modalities;
+	if (!isPlainObject(modalities) || modalities.vision !== false) {
+		throw new Error("Formal test server-props must declare modalities.vision === false");
+	}
+	const totalSlots = sanitized.total_slots;
+	if (typeof totalSlots !== "number" || !Number.isSafeInteger(totalSlots) || totalSlots < input.concurrency) {
+		throw new Error("Formal test server-props total_slots must be >= --concurrency");
+	}
+	const generation = sanitized.default_generation_settings;
+	const nCtx = isPlainObject(generation) ? generation.n_ctx : undefined;
+	if (typeof nCtx !== "number" || !Number.isSafeInteger(nCtx) || nCtx < input.maxTokens) {
+		throw new Error("Formal test server-props default_generation_settings.n_ctx must be >= --max-tokens");
+	}
+}
+
+async function runBatchWithTiming(
+	store: RunStore,
+	input: {
+		readonly invocation: "new" | "resume";
+		readonly baseUrl: string;
+		readonly apiKey: string | null;
+		readonly concurrency: number;
+	},
+) {
+	const startedMonoMs = performance.now();
+	const startedAt = new Date().toISOString();
+	let firstRequestStartedMonoMs: number | null = null;
+	let lastRequestFinishedMonoMs: number | null = null;
+	let physicalRequests = 0;
+	const summary = await runTextBatch(store, {
+		baseUrl: input.baseUrl,
+		apiKey: input.apiKey,
+		concurrency: input.concurrency,
+		onProgress: ({ completed }) => {
+			if (completed % 100 === 0) console.log(`Progress ${completed}/${store.blind.questions.length}`);
+		},
+		onRequestStart: ({ monoMs }) => {
+			physicalRequests++;
+			if (firstRequestStartedMonoMs === null) firstRequestStartedMonoMs = monoMs;
+		},
+		onRequestFinished: ({ monoMs }) => {
+			lastRequestFinishedMonoMs = monoMs;
+		},
+	});
+	await store.flush();
+	const endedMonoMs = performance.now();
+	const endedAt = new Date().toISOString();
+	await writeRunTiming(store.runDir, {
+		schema: "text-run-timing-v1",
+		run_id: store.protocol.run_id,
+		invocation: input.invocation,
+		started_at: startedAt,
+		ended_at: endedAt,
+		started_mono_ms: startedMonoMs,
+		ended_mono_ms: endedMonoMs,
+		wall_ms: endedMonoMs - startedMonoMs,
+		first_request_started_mono_ms: firstRequestStartedMonoMs,
+		last_request_finished_mono_ms: lastRequestFinishedMonoMs,
+		first_request_offset_ms: firstRequestStartedMonoMs === null ? null : firstRequestStartedMonoMs - startedMonoMs,
+		last_request_finished_offset_ms:
+			lastRequestFinishedMonoMs === null ? null : lastRequestFinishedMonoMs - startedMonoMs,
+		last_request_to_flush_ms: lastRequestFinishedMonoMs === null ? null : endedMonoMs - lastRequestFinishedMonoMs,
+		physical_requests: physicalRequests,
+		flushed: true,
+		planned: summary.planned,
+		completed: summary.completed,
+		pending: summary.pending,
+		valid: summary.valid,
+		anomalies: summary.anomalies,
+	});
+	return summary;
+}
+
 function buildDecoding(values: Record<string, string | boolean | undefined>): DecodingConfig {
 	const maxTokens = parseIntegerOption(
 		required(values["max-tokens"] as string | undefined, "max-tokens"),
@@ -107,6 +250,8 @@ async function textRun(args: string[]): Promise<number> {
 			"api-key-env": stringOption,
 			"server-props": stringOption,
 			"expected-dataset-sha256": stringOption,
+			"model-file": stringOption,
+			"expected-model-sha256": stringOption,
 			"no-shuffle": booleanOption,
 			resume: stringOption,
 			"output-root": stringOption,
@@ -177,6 +322,9 @@ async function textRun(args: string[]): Promise<number> {
 		if (values["backend-build"] !== undefined && values["backend-build"] !== saved.protocol.backend_build) {
 			throw new Error("--backend-build does not match the saved run protocol");
 		}
+		if (saved.protocol.backend_build !== null && values["backend-build"] === undefined) {
+			throw new Error("Saved run has a backend build binding; pass the same --backend-build to resume");
+		}
 		const baseUrl = sanitizeBaseUrl((values["base-url"] as string | undefined) ?? saved.protocol.base_url);
 		if (baseUrl !== saved.protocol.base_url) {
 			throw new Error("--base-url does not match the saved run protocol");
@@ -188,18 +336,85 @@ async function textRun(args: string[]): Promise<number> {
 		if (concurrency !== saved.protocol.concurrency) {
 			throw new Error("--concurrency does not match the saved run protocol");
 		}
+		const currentCommit = codeCommit();
+		if (
+			saved.protocol.code_commit !== null &&
+			currentCommit !== null &&
+			currentCommit !== saved.protocol.code_commit
+		) {
+			throw new Error("Code commit has changed since this run was created; resume with the original commit");
+		}
+		const modelFp = await resolveModelFingerprint(values);
+		if (saved.protocol.model_sha256 !== null) {
+			if (modelFp.provided) {
+				if (modelFp.sha256 !== saved.protocol.model_sha256) {
+					throw new Error("Model file hash does not match the saved run protocol");
+				}
+			} else if (saved.protocol.split === "test") {
+				throw new Error(
+					"Saved run has a model hash binding; pass --model-file and --expected-model-sha256 to resume",
+				);
+			} else if (embeddedModelSha(saved.protocol.model_version) !== saved.protocol.model_sha256) {
+				throw new Error(
+					"Saved run has a model hash binding; pass --model-file and --expected-model-sha256 to resume",
+				);
+			}
+		} else if (modelFp.provided) {
+			throw new Error("Saved run has no model hash binding; start a new run to record model identity");
+		}
+		const propsFp = await resolveServerPropsFingerprint(values);
+		if (saved.protocol.server_props_sha256 !== null || saved.protocol.chat_template_sha256 !== null) {
+			if (!propsFp.provided || !propsFp.sanitized) {
+				throw new Error("Saved run has server props bindings; pass --server-props to resume");
+			}
+			if (
+				saved.protocol.server_props_sha256 !== null &&
+				propsFp.serverPropsSha256 !== saved.protocol.server_props_sha256
+			) {
+				throw new Error("Server props hash does not match the saved run protocol");
+			}
+			if (
+				saved.protocol.chat_template_sha256 !== null &&
+				propsFp.chatTemplateSha256 !== saved.protocol.chat_template_sha256
+			) {
+				throw new Error("Server chat template hash does not match the saved run protocol");
+			}
+		} else if (propsFp.provided) {
+			throw new Error("Saved run has no server props binding; start a new run to record server identity");
+		}
+		if (saved.protocol.split === "test") {
+			if (!isGitWorktreeClean()) {
+				throw new Error("Formal test resume requires a clean git worktree");
+			}
+			if (!currentCommit) throw new Error("Formal test resume requires a git code commit");
+			if (values["expected-dataset-sha256"] === undefined) {
+				throw new Error("Formal test resume requires --expected-dataset-sha256");
+			}
+			if (saved.protocol.backend_build === null || !propsFp.sanitized) {
+				throw new Error("Formal test resume requires server props and backend build bindings");
+			}
+			validateFormalServerProps(propsFp.sanitized, {
+				backendBuild: saved.protocol.backend_build,
+				concurrency: saved.protocol.concurrency,
+				maxTokens: saved.protocol.decoding.max_tokens,
+			});
+		}
 		return withTextRunLock(saved.runDir, async () => {
+			if (existsSync(join(saved.runDir, "seal.json"))) {
+				const sealedStore = await RunStore.open(saved.runDir, { repairTail: false, readOnly: true });
+				const verified = await verifySealWithStore(saved.runDir, sealedStore);
+				console.log(
+					`Run ${saved.protocol.run_id} is already sealed at ${saved.runDir}; seal sha256 ${verified.sealSha256}`,
+				);
+				return 0;
+			}
 			const store = await RunStore.open(saved.runDir, { repairTail: true });
 			console.log(`Resuming run ${saved.protocol.run_id} at ${saved.runDir}`);
-			const summary = await runTextBatch(store, {
+			const summary = await runBatchWithTiming(store, {
+				invocation: "resume",
 				baseUrl,
 				apiKey,
 				concurrency,
-				onProgress: ({ completed }) => {
-					if (completed % 100 === 0) {
-						console.log(`Progress ${completed}/${store.blind.questions.length}`);
-					}
-				},
 			});
 			console.log(
 				`Planned ${summary.planned}, terminal ${summary.completed}, pending ${summary.pending}, valid submissions ${summary.valid}, anomalies ${summary.anomalies}`,
@@ -228,13 +443,41 @@ async function textRun(args: string[]): Promise<number> {
 	const blind = await loadBlindDataset(blindPath, { split });
 	const expectedSha = values["expected-dataset-sha256"] as string | undefined;
 	if (expectedSha !== undefined) {
-		if (!/^[a-f0-9]{64}$/.test(expectedSha)) throw new Error("--expected-dataset-sha256 must be a sha256 hex digest");
+		if (!SHA256_HEX.test(expectedSha)) throw new Error("--expected-dataset-sha256 must be a sha256 hex digest");
 		if (expectedSha !== blind.sha256)
 			throw new Error("Blind input fingerprint does not match --expected-dataset-sha256");
+	}
+	if (split === "test" && expectedSha === undefined) {
+		throw new Error("Formal test text-run requires --expected-dataset-sha256");
+	}
+	const currentCommit = codeCommit();
+	const modelFp = await resolveModelFingerprint(values);
+	const propsFp = await resolveServerPropsFingerprint(values);
+	if (split === "test") {
+		if (!currentCommit) throw new Error("Formal test text-run requires a git code commit");
+		if (!isGitWorktreeClean()) throw new Error("Formal test text-run requires a clean git worktree");
+		if (!modelFp.provided) {
+			throw new Error("Formal test text-run requires --model-file and --expected-model-sha256");
+		}
+		if (!propsFp.provided || !propsFp.sanitized) {
+			throw new Error("Formal test text-run requires --server-props");
+		}
+		if (!backendBuild) throw new Error("Formal test text-run requires --backend-build");
+		if (propsFp.chatTemplateSha256 === null) {
+			throw new Error("Formal test server-props must include chat_template");
+		}
+		validateFormalServerProps(propsFp.sanitized, {
+			backendBuild,
+			concurrency,
+			maxTokens: decoding.max_tokens,
+		});
 	}
 	const datasetVersion =
 		(values["dataset-version"] as string | undefined)?.trim() || `blind-${blind.sha256.slice(0, 12)}`;
 	const runId = (values["run-id"] as string | undefined) ?? generateRunId();
+	// Dev benchmark configs may embed the already host-verified weights SHA-256 in --model-version.
+	// Formal test runs never take this shortcut: they must pass and verify --model-file.
+	const modelSha256 = modelFp.sha256 ?? (split === "test" ? null : embeddedModelSha(modelVersion));
 	const protocol = buildProtocol({
 		runId,
 		split,
@@ -250,28 +493,26 @@ async function textRun(args: string[]): Promise<number> {
 		baseUrl,
 		retryBackoffMs,
 		timeoutMs,
+		codeCommit: currentCommit,
+		modelSha256,
+		chatTemplateSha256: propsFp.chatTemplateSha256,
+		serverPropsSha256: propsFp.serverPropsSha256,
 	});
-	const serverProps =
-		values["server-props"] !== undefined
-			? await readJsonInput(values["server-props"] as string, "server-props")
-			: undefined;
 	const outputRoot = resolve(
 		(values["output-dir"] as string | undefined) ?? (values["output-root"] as string | undefined) ?? "text-runs",
 	);
-	const runDir = await createTextRun({ outputRoot, protocol, blind, serverProps });
+	const runDir = await createTextRun({ outputRoot, protocol, blind, sanitizedServerProps: propsFp.sanitized });
 	return withTextRunLock(runDir, async () => {
 		const store = await RunStore.open(runDir, { repairTail: true });
 		console.log(`Run ${protocol.run_id} directory ${runDir}`);
 		console.log(
 			`Planned ${store.blind.questions.length}, pending ${store.blind.questions.filter((q) => !store.terminals.has(q.id)).length}, thinking ${protocol.thinking}, enable_thinking ${protocol.thinking === "high"}`,
 		);
-		const summary = await runTextBatch(store, {
+		const summary = await runBatchWithTiming(store, {
+			invocation: "new",
 			baseUrl,
 			apiKey,
 			concurrency,
-			onProgress: ({ completed }) => {
-				if (completed % 100 === 0) console.log(`Progress ${completed}/${store.blind.questions.length}`);
-			},
 		});
 		console.log(
 			`Planned ${summary.planned}, terminal ${summary.completed}, pending ${summary.pending}, valid submissions ${summary.valid}, anomalies ${summary.anomalies}`,
@@ -317,6 +558,8 @@ async function comparePredictions(args: string[]): Promise<number> {
 			base: stringOption,
 			target: stringOption,
 			blind: stringOption,
+			"base-audit": stringOption,
+			"target-audit": stringOption,
 			out: stringOption,
 			"scoring-config": stringOption,
 		},
@@ -330,6 +573,8 @@ async function comparePredictions(args: string[]): Promise<number> {
 		basePath: resolve(required(values.base as string | undefined, "base")),
 		targetPath: resolve(required(values.target as string | undefined, "target")),
 		blindPath: resolve(required(values.blind as string | undefined, "blind")),
+		baseAuditPath: values["base-audit"] !== undefined ? resolve(values["base-audit"] as string) : undefined,
+		targetAuditPath: values["target-audit"] !== undefined ? resolve(values["target-audit"] as string) : undefined,
 		scoringConfig,
 	});
 	process.stdout.write(`${formatComparisonMarkdown(comparison)}\n`);
@@ -338,6 +583,18 @@ async function comparePredictions(args: string[]): Promise<number> {
 		await mkdir(dirname(outPath), { recursive: true });
 		await writeFile(outPath, `${JSON.stringify(comparison, null, 2)}\n`, "utf8");
 	}
+	return 0;
+}
+
+async function sealRun(args: string[]): Promise<number> {
+	const { values } = parseArgs({
+		args,
+		options: { "run-dir": stringOption },
+	});
+	const result = await sealTextRun(resolve(required(values["run-dir"] as string | undefined, "run-dir")));
+	console.log(`Sealed run ${result.seal.run_id} (${result.seal.terminal_count}/${result.seal.expected})`);
+	console.log(`Seal ${result.sealPath}`);
+	console.log(`Seal sha256 ${result.sealSha256}`);
 	return 0;
 }
 
@@ -350,6 +607,8 @@ export async function runTextCommand(command: string, args: string[]): Promise<n
 				return await score(args);
 			case "compare-predictions":
 				return await comparePredictions(args);
+			case "seal-run":
+				return await sealRun(args);
 			default:
 				throw new Error(`Unknown text command ${command}`);
 		}

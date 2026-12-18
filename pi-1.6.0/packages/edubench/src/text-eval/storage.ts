@@ -1,9 +1,9 @@
-/** Run directory, protocol hash, lock, append-only event log, tail repair and atomic terminal index. */
+/** Run directory, protocol hash, lock, streaming event log, incremental terminal index and sealing. */
 
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, createReadStream, existsSync } from "node:fs";
+import { mkdir, readFile, rename, rm, truncate, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import lockfile from "proper-lockfile";
@@ -35,6 +35,7 @@ import {
 import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
+	type BasePhase,
 	type BlindDataset,
 	type BlindQuestion,
 	type CompletionRequestBody,
@@ -59,7 +60,10 @@ export class StorageError extends Error {
 }
 
 const SHA_PATTERN = /^[a-f0-9]{64}$/;
+const COMMIT_PATTERN = /^[a-f0-9]{40}$/;
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const MAX_RETAINED_EVENT_CHARS = 8_000_000;
+const TERMINAL_SNAPSHOT_INTERVAL = 500;
 
 export type BuildProtocolInput = {
 	readonly runId: string;
@@ -76,6 +80,10 @@ export type BuildProtocolInput = {
 	readonly baseUrl: string;
 	readonly retryBackoffMs: number;
 	readonly timeoutMs: number;
+	readonly codeCommit?: string | null;
+	readonly modelSha256?: string | null;
+	readonly chatTemplateSha256?: string | null;
+	readonly serverPropsSha256?: string | null;
 };
 
 export function generateRunId(now: Date = new Date()): string {
@@ -107,6 +115,10 @@ export function buildProtocol(input: BuildProtocolInput): TextProtocol {
 		backend_build: input.backendBuild,
 		concurrency: input.concurrency,
 		base_url: sanitizeUrlForLog(input.baseUrl),
+		code_commit: input.codeCommit === undefined ? codeCommit() : input.codeCommit,
+		model_sha256: input.modelSha256 ?? null,
+		chat_template_sha256: input.chatTemplateSha256 ?? null,
+		server_props_sha256: input.serverPropsSha256 ?? null,
 	};
 	const protocolHash = hashProtocolFields(immutable);
 	return {
@@ -138,6 +150,10 @@ function immutableFields(protocol: TextProtocol): ImmutableProtocolFields {
 		backend_build: protocol.backend_build,
 		concurrency: protocol.concurrency,
 		base_url: protocol.base_url,
+		code_commit: protocol.code_commit,
+		model_sha256: protocol.model_sha256,
+		chat_template_sha256: protocol.chat_template_sha256,
+		server_props_sha256: protocol.server_props_sha256,
 	};
 }
 
@@ -147,6 +163,11 @@ function hashProtocolFields(fields: ImmutableProtocolFields): string {
 
 export function protocolHashFor(protocol: TextProtocol): string {
 	return hashProtocolFields(immutableFields(protocol));
+}
+
+function requireShaOrNull(value: unknown, label: string): void {
+	if (value === null) return;
+	if (typeof value !== "string" || !SHA_PATTERN.test(value)) throw new StorageError(`Invalid ${label}`);
 }
 
 export function validateProtocol(value: unknown): TextProtocol {
@@ -173,6 +194,10 @@ export function validateProtocol(value: unknown): TextProtocol {
 		"concurrency",
 		"backend_build",
 		"base_url",
+		"code_commit",
+		"model_sha256",
+		"chat_template_sha256",
+		"server_props_sha256",
 		"protocol_hash",
 	] as const;
 	for (const key of required) {
@@ -228,6 +253,24 @@ export function validateProtocol(value: unknown): TextProtocol {
 		throw new StorageError("Invalid backend_build");
 	}
 	if (typeof value.base_url !== "string") throw new StorageError("Invalid base_url");
+	if (
+		value.code_commit !== null &&
+		(typeof value.code_commit !== "string" || !COMMIT_PATTERN.test(value.code_commit))
+	) {
+		throw new StorageError("Invalid code_commit");
+	}
+	requireShaOrNull(value.model_sha256, "model_sha256");
+	requireShaOrNull(value.chat_template_sha256, "chat_template_sha256");
+	requireShaOrNull(value.server_props_sha256, "server_props_sha256");
+	if (value.split === "test") {
+		// Formal test runs must bind code commit, model weights, server template/build and server props.
+		if (value.code_commit === null || value.model_sha256 === null || value.chat_template_sha256 === null) {
+			throw new StorageError("Formal test protocol requires code_commit, model_sha256 and chat_template_sha256");
+		}
+		if (value.server_props_sha256 === null || value.backend_build === null) {
+			throw new StorageError("Formal test protocol requires server_props_sha256 and backend_build");
+		}
+	}
 	const decoding = value.decoding;
 	if (!isPlainObject(decoding)) throw new StorageError("Invalid decoding");
 	for (const key of ["temperature", "top_p", "top_k", "min_p"]) {
@@ -274,17 +317,91 @@ export async function withTextRunLock<T>(directory: string, action: () => Promis
 	}
 }
 
-function codeCommit(): string | null {
+function runRepoGit(args: readonly string[]): string {
+	const repoRoot = fileURLToPath(new URL("../../../../../", import.meta.url));
+	const candidates = new Set<string>(["git"]);
+	if (process.platform === "win32") {
+		for (const base of [
+			process.env.ProgramFiles,
+			process.env["ProgramFiles(x86)"],
+			process.env.LOCALAPPDATA,
+			"C:\\Program Files",
+			"C:\\Program Files (x86)",
+		]) {
+			if (!base) continue;
+			for (const suffix of ["Git\\cmd\\git.exe", "Git\\bin\\git.exe", "Programs\\Git\\cmd\\git.exe"]) {
+				candidates.add(`${base}\\${suffix}`);
+			}
+		}
+	}
+	let lastError: unknown;
+	for (const executable of candidates) {
+		if (executable !== "git" && !existsSync(executable)) continue;
+		try {
+			return execFileSync(executable, args, {
+				cwd: repoRoot,
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "ignore"],
+			}).trim();
+		} catch (error) {
+			lastError = error;
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
+	throw lastError instanceof Error ? lastError : new Error("git executable not found");
+}
+
+export function codeCommit(): string | null {
 	try {
-		const repoRoot = fileURLToPath(new URL("../../../../../", import.meta.url));
-		return execFileSync("git", ["rev-parse", "HEAD"], {
-			cwd: repoRoot,
-			encoding: "utf8",
-			stdio: ["ignore", "pipe", "ignore"],
-		}).trim();
+		return runRepoGit(["rev-parse", "HEAD"]);
 	} catch {
 		return null;
 	}
+}
+
+export function isGitWorktreeClean(): boolean {
+	try {
+		return runRepoGit(["status", "--porcelain=v1"]).length === 0;
+	} catch {
+		return false;
+	}
+}
+
+export async function sha256File(path: string): Promise<string> {
+	const hash = createHash("sha256");
+	for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+	return hash.digest("hex");
+}
+
+/** Timing record written after the final store.flush() for same-process monotonic timing. */
+export type RunTimingRecord = {
+	readonly schema: "text-run-timing-v1";
+	readonly run_id: string;
+	readonly invocation: "new" | "resume";
+	readonly started_at: string;
+	readonly ended_at: string;
+	readonly started_mono_ms: number;
+	readonly ended_mono_ms: number;
+	readonly wall_ms: number;
+	readonly first_request_started_mono_ms: number | null;
+	readonly last_request_finished_mono_ms: number | null;
+	readonly first_request_offset_ms: number | null;
+	readonly last_request_finished_offset_ms: number | null;
+	readonly last_request_to_flush_ms: number | null;
+	readonly physical_requests: number;
+	readonly flushed: true;
+	readonly planned: number;
+	readonly completed: number;
+	readonly pending: number;
+	readonly valid: number;
+	readonly anomalies: number;
+};
+
+export async function writeRunTiming(runDirInput: string, record: RunTimingRecord): Promise<string> {
+	const runDir = resolve(runDirInput);
+	const path = join(runDir, "timing.json");
+	await atomicWrite(path, `${JSON.stringify(record, null, 2)}\n`);
+	return path;
 }
 
 export function buildSnapshotFields(
@@ -307,7 +424,7 @@ export function buildSnapshotFields(
 			platform: process.platform,
 			arch: process.arch,
 		},
-		code: { commit: codeCommit() },
+		code: { commit: protocol.code_commit ?? codeCommit() },
 		endpoint: { base_url: sanitizeUrlForLog(protocol.base_url) },
 		backend_build: protocol.backend_build,
 		...(extra?.sanitizedServerProps === undefined ? {} : { server_props: extra.sanitizedServerProps }),
@@ -319,9 +436,15 @@ export async function createTextRun(input: {
 	readonly protocol: TextProtocol;
 	readonly blind: BlindDataset;
 	readonly serverProps?: unknown;
+	readonly sanitizedServerProps?: unknown;
 }): Promise<string> {
 	// Validate optional server props before any directory, snapshot or request is created.
-	const sanitizedServerProps = input.serverProps === undefined ? undefined : sanitizeServerProps(input.serverProps);
+	const sanitizedServerProps =
+		input.sanitizedServerProps !== undefined
+			? input.sanitizedServerProps
+			: input.serverProps === undefined
+				? undefined
+				: sanitizeServerProps(input.serverProps);
 	const root = resolve(input.outputRoot);
 	await mkdir(root, { recursive: true });
 	const runDir = join(root, `run-${input.protocol.run_id}`);
@@ -388,20 +511,74 @@ export async function loadRunFiles(runDirInput: string): Promise<{
 	return { runDir, protocol, blind, snapshot };
 }
 
-type EventInput<T extends RunEvent> = Omit<T, "seq" | "run_id" | "ts">;
+export type QuestionAttemptMeta = {
+	readonly intentCount: number;
+	readonly resultCount: number;
+	readonly responseCount: number;
+	readonly openIntentCount: number;
+	readonly fatalError: boolean;
+	readonly terminated: boolean;
+	readonly terminal: TerminalState | null;
+};
+
+const EMPTY_QUESTION_META: QuestionAttemptMeta = {
+	intentCount: 0,
+	resultCount: 0,
+	responseCount: 0,
+	openIntentCount: 0,
+	fatalError: false,
+	terminated: false,
+	terminal: null,
+};
+
+type MutableQuestionMeta = {
+	intentCount: number;
+	resultCount: number;
+	responseCount: number;
+	openIntentCount: number;
+	fatalError: boolean;
+	terminated: boolean;
+	terminal: TerminalState | null;
+	lastAttemptId: string | null;
+	lastBasePhase: BasePhase | null;
+};
+
+type EventStats = {
+	readonly eventCount: number;
+	readonly intentCount: number;
+	readonly resultCount: number;
+	readonly responseCount: number;
+	readonly rawResponsesSha256: string;
+};
+
+function summarizeEvent(event: RunEvent): RunEvent {
+	if (event.type === "request_intent") {
+		const { request: _request, ...rest } = event;
+		return rest as unknown as RunEvent;
+	}
+	if (event.type === "request_result") {
+		const { response: _response, raw_text: _rawText, ...rest } = event;
+		return rest as unknown as RunEvent;
+	}
+	return event;
+}
 
 export class RunStore {
 	readonly runDir: string;
 	readonly protocol: TextProtocol;
 	readonly blind: BlindDataset;
 	readonly snapshot: unknown;
-	readonly events: RunEvent[];
 	readonly terminals: Map<string, TerminalState>;
 	readonly eventsPath: string;
 	readonly terminalsPath: string;
+	readonly eventStats: EventStats;
+	events: RunEvent[];
 	private readonly eventsByQuestion: Map<string, RunEvent[]>;
+	private readonly questionMeta: Map<string, MutableQuestionMeta>;
 	private nextSeq: number;
 	private terminalWriteChain: Promise<void>;
+	private terminalsDirty: boolean;
+	private retainedHeavyChars: number;
 
 	private constructor(input: {
 		runDir: string;
@@ -409,24 +586,26 @@ export class RunStore {
 		blind: BlindDataset;
 		snapshot: unknown;
 		events: RunEvent[];
+		eventsByQuestion: Map<string, RunEvent[]>;
+		questionMeta: Map<string, MutableQuestionMeta>;
 		terminals: Map<string, TerminalState>;
+		eventStats: EventStats;
 	}) {
 		this.runDir = input.runDir;
 		this.protocol = input.protocol;
 		this.blind = input.blind;
 		this.snapshot = input.snapshot;
 		this.events = input.events;
+		this.eventsByQuestion = input.eventsByQuestion;
+		this.questionMeta = input.questionMeta;
 		this.terminals = input.terminals;
+		this.eventStats = input.eventStats;
 		this.eventsPath = join(input.runDir, "events.jsonl");
 		this.terminalsPath = join(input.runDir, "terminals.json");
-		this.eventsByQuestion = new Map();
-		for (const event of input.events) {
-			const list = this.eventsByQuestion.get(event.question_id);
-			if (list) list.push(event);
-			else this.eventsByQuestion.set(event.question_id, [event]);
-		}
-		this.nextSeq = input.events.length === 0 ? 1 : input.events[input.events.length - 1].seq + 1;
+		this.nextSeq = input.eventStats.eventCount === 0 ? 1 : input.eventStats.eventCount + 1;
 		this.terminalWriteChain = Promise.resolve();
+		this.terminalsDirty = false;
+		this.retainedHeavyChars = 0;
 	}
 
 	static async open(
@@ -434,64 +613,112 @@ export class RunStore {
 		options: { readonly repairTail: boolean; readonly readOnly?: boolean },
 	): Promise<RunStore> {
 		const files = await loadRunFiles(runDirInput);
+		if (options.readOnly !== true && existsSync(join(files.runDir, "seal.json"))) {
+			throw new StorageError("Run is sealed and cannot be modified; use read-only scoring or compare");
+		}
 		const eventsPath = join(files.runDir, "events.jsonl");
-		const { events, needsRewrite } = await readEvents(eventsPath, files.protocol, files.blind, options.repairTail);
-		if (needsRewrite) {
+		const streamed = await readEventsStreaming(eventsPath, files.protocol, files.blind, options.repairTail);
+		if (streamed.needsRewrite) {
 			if (options.readOnly === true) {
 				throw new StorageError("events.jsonl requires tail repair; resume or reopen in write mode first");
 			}
-			await atomicWrite(
-				eventsPath,
-				events.map((event) => JSON.stringify(event)).join("\n") + (events.length > 0 ? "\n" : ""),
-			);
+			if (streamed.truncateToBytes !== null) {
+				await truncate(eventsPath, streamed.truncateToBytes);
+			} else {
+				appendFileSync(eventsPath, "\n", { encoding: "utf8", flush: true });
+			}
 		}
-		const terminals = await loadTerminals(
-			files.runDir,
-			files.protocol,
-			files.blind,
-			events,
-			options.readOnly === true,
-		);
+		const terminals = await loadTerminals(files.runDir, files.blind, streamed.terminals, options.readOnly === true);
 		return new RunStore({
 			runDir: files.runDir,
 			protocol: files.protocol,
 			blind: files.blind,
 			snapshot: files.snapshot,
-			events,
+			events: streamed.events,
+			eventsByQuestion: streamed.activeByQuestion,
+			questionMeta: streamed.questionMeta,
 			terminals,
+			eventStats: {
+				eventCount: streamed.eventStats.eventCount,
+				intentCount: streamed.eventStats.intentCount,
+				resultCount: streamed.eventStats.resultCount,
+				responseCount: streamed.eventStats.responseCount,
+				rawResponsesSha256: streamed.eventStats.rawResponsesSha256,
+			},
 		});
 	}
 
-	appendIntent(input: Omit<EventInput<RequestIntentEvent>, "type">): RequestIntentEvent {
-		return this.append({ ...input, type: "request_intent" } as EventInput<RequestIntentEvent>) as RequestIntentEvent;
+	appendIntent(input: Omit<Omit<RequestIntentEvent, "type">, "seq" | "run_id" | "ts">): RequestIntentEvent {
+		return this.append({ ...input, type: "request_intent" } as unknown as RunEvent) as RequestIntentEvent;
 	}
 
-	appendResult(input: Omit<EventInput<RequestResultEvent>, "type">): RequestResultEvent {
-		return this.append({ ...input, type: "request_result" } as EventInput<RequestResultEvent>) as RequestResultEvent;
+	appendResult(input: Omit<Omit<RequestResultEvent, "type">, "seq" | "run_id" | "ts">): RequestResultEvent {
+		return this.append({ ...input, type: "request_result" } as unknown as RunEvent) as RequestResultEvent;
 	}
 
-	appendDecision(input: Omit<EventInput<RecoveryDecisionEvent>, "type">): RecoveryDecisionEvent {
+	appendDecision(input: Omit<Omit<RecoveryDecisionEvent, "type">, "seq" | "run_id" | "ts">): RecoveryDecisionEvent {
 		return this.append({
 			...input,
 			type: "recovery_decision",
-		} as EventInput<RecoveryDecisionEvent>) as RecoveryDecisionEvent;
+		} as unknown as RunEvent) as RecoveryDecisionEvent;
 	}
 
-	private append<T extends { readonly type: string; readonly question_id: string }>(input: T): T & EventBase {
+	private append(input: RunEvent): RunEvent {
+		const { question_id: questionId, ...rest } = input as RunEvent & { readonly type: string };
 		const base: EventBase = {
 			seq: this.nextSeq++,
 			run_id: this.protocol.run_id,
 			ts: new Date().toISOString(),
-			question_id: input.question_id,
+			question_id: questionId,
 		};
-		const event = { ...base, ...input } as T & EventBase;
-		appendFileSync(this.eventsPath, `${JSON.stringify(event)}\n`, { encoding: "utf8", flush: true });
-		const stored = event as unknown as RunEvent;
-		this.events.push(stored);
-		const list = this.eventsByQuestion.get(event.question_id);
-		if (list) list.push(stored);
-		else this.eventsByQuestion.set(event.question_id, [stored]);
+		const event = { ...base, ...rest } as RunEvent;
+		const line = JSON.stringify(event);
+		appendFileSync(this.eventsPath, `${line}\n`, { encoding: "utf8", flush: true });
+		this.events.push(event);
+		this.retainedHeavyChars += line.length;
+		if (event.type !== "terminal") {
+			const list = this.eventsByQuestion.get(event.question_id);
+			if (list) list.push(event);
+			else this.eventsByQuestion.set(event.question_id, [event]);
+		}
+		if (this.retainedHeavyChars > MAX_RETAINED_EVENT_CHARS) this.compactRetainedEvents();
 		return event;
+	}
+
+	private compactRetainedEvents(): void {
+		const activeIds = new Set(this.eventsByQuestion.keys());
+		let retainedHeavy = 0;
+		for (let index = 0; index < this.events.length; index++) {
+			const event = this.events[index];
+			if (activeIds.has(event.question_id) && event.type !== "terminal") {
+				retainedHeavy += JSON.stringify(event).length;
+				continue;
+			}
+			this.events[index] = summarizeEvent(event);
+		}
+		this.retainedHeavyChars = retainedHeavy;
+	}
+
+	attemptInfo(questionId: string): QuestionAttemptMeta {
+		const meta = this.questionMeta.get(questionId);
+		if (!meta) return EMPTY_QUESTION_META;
+		return {
+			intentCount: meta.intentCount,
+			resultCount: meta.resultCount,
+			responseCount: meta.responseCount,
+			openIntentCount: meta.openIntentCount,
+			fatalError: meta.fatalError,
+			terminated: meta.terminated,
+			terminal: meta.terminal,
+		};
+	}
+
+	private persistTerminals(): Promise<void> {
+		if (!this.terminalsDirty) return this.terminalWriteChain;
+		const content = `${JSON.stringify(Object.fromEntries(this.terminals), null, 2)}\n`;
+		this.terminalsDirty = false;
+		this.terminalWriteChain = this.terminalWriteChain.then(() => atomicWrite(this.terminalsPath, content));
+		return this.terminalWriteChain;
 	}
 
 	async writeTerminal(terminal: TerminalState): Promise<void> {
@@ -501,16 +728,21 @@ export class RunStore {
 			if (canonicalJson(existing) === canonicalJson(terminal)) return;
 			throw new StorageError(`Conflicting terminal state for question ${terminal.question_id}`);
 		}
-		this.append({ type: "terminal", question_id: terminal.question_id, terminal });
+		this.append({ type: "terminal", question_id: terminal.question_id, terminal } as unknown as RunEvent);
 		this.terminals.set(terminal.question_id, terminal);
-		this.terminalWriteChain = this.terminalWriteChain.then(() =>
-			atomicWrite(this.terminalsPath, `${JSON.stringify(Object.fromEntries(this.terminals), null, 2)}\n`),
-		);
-		await this.terminalWriteChain;
+		this.terminalsDirty = true;
+		this.eventsByQuestion.delete(terminal.question_id);
+		if (this.terminals.size % TERMINAL_SNAPSHOT_INTERVAL === 0) {
+			await this.persistTerminals();
+		}
 	}
 
 	async flush(): Promise<void> {
-		await this.terminalWriteChain;
+		if (this.terminalsDirty) {
+			await this.persistTerminals();
+		} else {
+			await this.terminalWriteChain;
+		}
 	}
 
 	eventsFor(questionId: string): readonly RunEvent[] {
@@ -560,8 +792,8 @@ const RESULT_STATUSES = new Set([
 ]);
 const DECISION_STAGES = new Set(["R0", "R1", "R2", "R3", "FINAL"]);
 
-function parseEvent(raw: unknown, index: number, protocol: TextProtocol, blindIds: Set<string>): RunEvent {
-	const location = `events.jsonl line ${index + 1}`;
+function parseEvent(raw: unknown, lineNumber: number, protocol: TextProtocol, blindIds: Set<string>): RunEvent {
+	const location = `events.jsonl line ${lineNumber}`;
 	if (!isPlainObject(raw)) throw new StorageError(`${location}: event must be an object`);
 	if (raw.run_id !== protocol.run_id) throw new StorageError(`${location}: event belongs to a different run_id`);
 	if (typeof raw.seq !== "number" || !Number.isInteger(raw.seq) || raw.seq <= 0) {
@@ -575,48 +807,6 @@ function parseEvent(raw: unknown, index: number, protocol: TextProtocol, blindId
 	}
 	if (typeof raw.ts !== "string") throw new StorageError(`${location}: missing timestamp`);
 	return raw as unknown as RunEvent;
-}
-
-async function readEvents(
-	path: string,
-	protocol: TextProtocol,
-	blind: BlindDataset,
-	repairTail: boolean,
-): Promise<{ events: RunEvent[]; needsRewrite: boolean }> {
-	let text: string;
-	try {
-		text = await readFile(path, "utf8");
-	} catch {
-		throw new StorageError("Cannot read events.jsonl");
-	}
-	const hasTrailingNewline = text.endsWith("\n");
-	const lines = text.split("\n");
-	const blindIds = new Set(blind.questions.map((q) => q.id));
-	const events: RunEvent[] = [];
-	let truncatedTail = false;
-	for (let index = 0; index < lines.length; index++) {
-		const line = lines[index];
-		if (line.trim() === "") continue;
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(line);
-		} catch {
-			const isLastSegment = index === lines.length - 1;
-			const restEmpty = lines.slice(index + 1).every((remaining) => remaining.trim() === "");
-			// Only an unterminated final line (no LF) is an incomplete tail; a newline-terminated bad record is corruption.
-			if (repairTail && !hasTrailingNewline && isLastSegment && restEmpty) {
-				truncatedTail = true;
-				break;
-			}
-			throw new StorageError(`Corrupt events.jsonl at line ${index + 1}`);
-		}
-		const event = parseEvent(parsed, events.length, protocol, blindIds);
-		if (event.seq !== events.length + 1) throw new StorageError("Non-contiguous event sequence in events.jsonl");
-		events.push(event);
-	}
-	validateEventRelations(events, protocol, blind);
-	const needsRewrite = truncatedTail || (text.length > 0 && !hasTrailingNewline);
-	return { events, needsRewrite };
 }
 
 function validateIntentRequest(event: RequestIntentEvent, protocol: TextProtocol, question: BlindQuestion): void {
@@ -684,122 +874,305 @@ function validateIntentRequest(event: RequestIntentEvent, protocol: TextProtocol
 	}
 }
 
-function validateEventRelations(events: readonly RunEvent[], protocol: TextProtocol, blind: BlindDataset): void {
-	const intents = new Map<string, RequestIntentEvent>();
-	const results = new Map<string, RequestResultEvent>();
-	const terminals = new Map<string, TerminalState>();
-	const questionById = new Map(blind.questions.map((question) => [question.id, question]));
-	const attemptsByQuestion = new Map<
-		string,
-		{ count: number; lastAttemptId: string | null; lastBasePhase: string | null }
-	>();
-	const terminatedQuestions = new Set<string>();
-	for (const event of events) {
-		const question = questionById.get(event.question_id);
-		if (!question) throw new StorageError("Event references unknown question");
-		if (terminatedQuestions.has(event.question_id) && event.type !== "terminal") {
-			throw new StorageError("Event appears after the question already reached a terminal state");
+type StreamingValidator = {
+	readonly intents: Map<string, { readonly question_id: string; readonly phase: string; readonly base_phase: string }>;
+	readonly results: Set<string>;
+	readonly terminals: Map<string, TerminalState>;
+	readonly questionMeta: Map<string, MutableQuestionMeta>;
+	readonly terminatedQuestions: Set<string>;
+	readonly questionById: Map<string, BlindQuestion>;
+	readonly blind: BlindDataset;
+	readonly activeByQuestion: Map<string, RunEvent[]>;
+	readonly events: RunEvent[];
+	readonly rawResponsesHash: ReturnType<typeof createHash>;
+	intentCount: number;
+	resultCount: number;
+	responseCount: number;
+	eventCount: number;
+};
+
+function mutableMeta(validator: StreamingValidator, questionId: string): MutableQuestionMeta {
+	let meta = validator.questionMeta.get(questionId);
+	if (!meta) {
+		meta = {
+			intentCount: 0,
+			resultCount: 0,
+			responseCount: 0,
+			openIntentCount: 0,
+			fatalError: false,
+			terminated: false,
+			terminal: null,
+			lastAttemptId: null,
+			lastBasePhase: null,
+		};
+		validator.questionMeta.set(questionId, meta);
+	}
+	return meta;
+}
+
+function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: TextProtocol): void {
+	const question = validator.questionById.get(event.question_id);
+	if (!question) throw new StorageError("Event references unknown question");
+	if (validator.terminatedQuestions.has(event.question_id) && event.type !== "terminal") {
+		throw new StorageError("Event appears after the question already reached a terminal state");
+	}
+	const meta = mutableMeta(validator, event.question_id);
+	if (event.type === "request_intent") {
+		if (validator.intents.has(event.attempt_id)) throw new StorageError("Duplicate request intent attempt_id");
+		if (typeof event.attempt_id !== "string" || typeof event.request_sha256 !== "string") {
+			throw new StorageError("Invalid request intent event");
 		}
-		if (event.type === "request_intent") {
-			if (intents.has(event.attempt_id)) throw new StorageError("Duplicate request intent attempt_id");
-			if (typeof event.attempt_id !== "string" || typeof event.request_sha256 !== "string") {
-				throw new StorageError("Invalid request intent event");
+		if (!BASE_PHASES.has(event.base_phase) || !ATTEMPT_PHASES.has(event.phase)) {
+			throw new StorageError("Invalid phase in request intent");
+		}
+		if (typeof event.attempt_no !== "number" || !Number.isInteger(event.attempt_no)) {
+			throw new StorageError("Invalid attempt_no in request intent");
+		}
+		if (meta.intentCount >= protocol.max_requests_per_question) {
+			throw new StorageError("Request budget exceeded in event log");
+		}
+		if (event.attempt_no !== meta.intentCount + 1) {
+			throw new StorageError("Request attempt_no is not sequential for this question");
+		}
+		if (event.phase === "t_retry") {
+			if (event.retry_of !== meta.lastAttemptId || event.base_phase !== meta.lastBasePhase) {
+				throw new StorageError("Transport retry must repeat the immediately previous attempt of the same phase");
 			}
-			if (!BASE_PHASES.has(event.base_phase) || !ATTEMPT_PHASES.has(event.phase)) {
-				throw new StorageError("Invalid phase in request intent");
+		} else if (event.phase !== event.base_phase || event.retry_of !== null) {
+			throw new StorageError("Non-retry request phase must equal base_phase and have retry_of null");
+		}
+		validateIntentRequest(event, protocol, question);
+		meta.intentCount++;
+		meta.openIntentCount++;
+		meta.lastAttemptId = event.attempt_id;
+		meta.lastBasePhase = event.base_phase;
+		validator.intentCount++;
+		validator.intents.set(event.attempt_id, {
+			question_id: event.question_id,
+			phase: event.phase,
+			base_phase: event.base_phase,
+		});
+	} else if (event.type === "request_result") {
+		if (validator.results.has(event.attempt_id)) throw new StorageError("Duplicate request result attempt_id");
+		const intent = validator.intents.get(event.attempt_id);
+		if (!intent) throw new StorageError("Request result without prior intent");
+		if (intent.question_id !== event.question_id) throw new StorageError("Request result question mismatch");
+		if (intent.phase !== event.phase || intent.base_phase !== event.base_phase) {
+			throw new StorageError("Request result phase mismatch");
+		}
+		if (!RESULT_STATUSES.has(event.status)) throw new StorageError("Invalid request result status");
+		if (typeof event.duration_ms !== "number" || !Number.isFinite(event.duration_ms) || event.duration_ms < 0) {
+			throw new StorageError("Invalid request result duration");
+		}
+		if (event.status === "response") {
+			const response = event.response;
+			if (
+				!isPlainObject(response) ||
+				typeof response.finishReason !== "string" ||
+				typeof response.content !== "string" ||
+				!Array.isArray(response.toolCalls)
+			) {
+				throw new StorageError("Response result is missing saved completion fields");
 			}
-			if (typeof event.attempt_no !== "number" || !Number.isInteger(event.attempt_no)) {
-				throw new StorageError("Invalid attempt_no in request intent");
+			validator.responseCount++;
+			meta.responseCount++;
+			const rawResponse = response.raw ?? null;
+			validator.rawResponsesHash.update(`${canonicalJson(rawResponse)}\n`);
+		} else if (event.status === "fatal_error") {
+			meta.fatalError = true;
+		}
+		meta.resultCount++;
+		meta.openIntentCount--;
+		validator.resultCount++;
+		validator.results.add(event.attempt_id);
+	} else if (event.type === "terminal") {
+		validateTerminal(event.terminal, validator.blind);
+		if (event.terminal.question_id !== event.question_id) {
+			throw new StorageError("Terminal event question_id does not match its payload");
+		}
+		const existing = validator.terminals.get(event.question_id);
+		if (existing) {
+			if (canonicalJson(existing) !== canonicalJson(event.terminal)) {
+				throw new StorageError(`Conflicting terminal events for question ${event.question_id}`);
 			}
-			const attempts = attemptsByQuestion.get(event.question_id) ?? {
-				count: 0,
-				lastAttemptId: null,
-				lastBasePhase: null,
-			};
-			if (attempts.count >= protocol.max_requests_per_question) {
-				throw new StorageError("Request budget exceeded in event log");
-			}
-			if (event.attempt_no !== attempts.count + 1) {
-				throw new StorageError("Request attempt_no is not sequential for this question");
-			}
-			if (event.phase === "t_retry") {
-				if (event.retry_of !== attempts.lastAttemptId || event.base_phase !== attempts.lastBasePhase) {
-					throw new StorageError("Transport retry must repeat the immediately previous attempt of the same phase");
-				}
-			} else if (event.phase !== event.base_phase || event.retry_of !== null) {
-				throw new StorageError("Non-retry request phase must equal base_phase and have retry_of null");
-			}
-			validateIntentRequest(event, protocol, question);
-			attempts.count++;
-			attempts.lastAttemptId = event.attempt_id;
-			attempts.lastBasePhase = event.base_phase;
-			attemptsByQuestion.set(event.question_id, attempts);
-			intents.set(event.attempt_id, event);
-		} else if (event.type === "request_result") {
-			if (results.has(event.attempt_id)) throw new StorageError("Duplicate request result attempt_id");
-			const intent = intents.get(event.attempt_id);
-			if (!intent) throw new StorageError("Request result without prior intent");
-			if (intent.question_id !== event.question_id) throw new StorageError("Request result question mismatch");
-			if (intent.phase !== event.phase || intent.base_phase !== event.base_phase) {
-				throw new StorageError("Request result phase mismatch");
-			}
-			if (!RESULT_STATUSES.has(event.status)) throw new StorageError("Invalid request result status");
-			if (typeof event.duration_ms !== "number" || !Number.isFinite(event.duration_ms) || event.duration_ms < 0) {
-				throw new StorageError("Invalid request result duration");
-			}
-			if (event.status === "response") {
-				const response = event.response;
-				if (
-					!isPlainObject(response) ||
-					typeof response.finishReason !== "string" ||
-					typeof response.content !== "string" ||
-					!Array.isArray(response.toolCalls)
-				) {
-					throw new StorageError("Response result is missing saved completion fields");
-				}
-			}
-			results.set(event.attempt_id, event);
-		} else if (event.type === "terminal") {
-			validateTerminal(event.terminal, blind);
-			if (event.terminal.question_id !== event.question_id) {
-				throw new StorageError("Terminal event question_id does not match its payload");
-			}
-			const existing = terminals.get(event.question_id);
-			if (existing) {
-				if (canonicalJson(existing) !== canonicalJson(event.terminal)) {
-					throw new StorageError(`Conflicting terminal events for question ${event.question_id}`);
-				}
-			} else {
-				terminals.set(event.question_id, event.terminal);
-			}
-			const count = attemptsByQuestion.get(event.question_id)?.count ?? 0;
-			if (event.terminal.attempts_used !== count) {
-				throw new StorageError("Terminal attempts_used does not match the request intent count");
-			}
-			if (event.terminal.attempted !== count > 0) {
-				throw new StorageError("Terminal attempted flag does not match the request intent count");
-			}
-			terminatedQuestions.add(event.question_id);
 		} else {
-			if (!DECISION_STAGES.has(event.stage)) throw new StorageError("Invalid recovery decision stage");
-			if (typeof event.action !== "string") throw new StorageError("Invalid recovery decision action");
-			if (event.attempt_id !== null) {
-				if (typeof event.attempt_id !== "string" || !intents.has(event.attempt_id)) {
-					throw new StorageError("Recovery decision references an unknown attempt");
-				}
-				if (intents.get(event.attempt_id)?.question_id !== event.question_id) {
-					throw new StorageError("Recovery decision question mismatch");
-				}
+			validator.terminals.set(event.question_id, event.terminal);
+		}
+		if (event.terminal.attempts_used !== meta.intentCount) {
+			throw new StorageError("Terminal attempts_used does not match the request intent count");
+		}
+		if (event.terminal.attempted !== meta.intentCount > 0) {
+			throw new StorageError("Terminal attempted flag does not match the request intent count");
+		}
+		if (meta.resultCount !== meta.intentCount || meta.openIntentCount !== 0) {
+			throw new StorageError("Terminal reached while saved request intents lack results");
+		}
+		if (event.terminal.outcome === "valid") {
+			if (meta.responseCount === 0) throw new StorageError("Valid terminal has no response result");
+		} else if (event.terminal.anomaly_reason === "request_failed") {
+			if (meta.responseCount !== 0) throw new StorageError("request_failed terminal has a consumable response");
+		} else if (event.terminal.anomaly_reason === "not_attempted") {
+			if (meta.intentCount !== 0) throw new StorageError("not_attempted terminal has saved request intents");
+		} else if (meta.responseCount === 0) {
+			throw new StorageError("Response-based anomaly terminal has no response result");
+		}
+		meta.terminated = true;
+		meta.terminal = event.terminal;
+		validator.terminatedQuestions.add(event.question_id);
+		validator.activeByQuestion.delete(event.question_id);
+	} else {
+		if (!DECISION_STAGES.has(event.stage)) throw new StorageError("Invalid recovery decision stage");
+		if (typeof event.action !== "string") throw new StorageError("Invalid recovery decision action");
+		if (event.outcome !== null && typeof event.outcome !== "string") {
+			throw new StorageError("Invalid recovery decision outcome");
+		}
+		if (event.source !== null && typeof event.source !== "string") {
+			throw new StorageError("Invalid recovery decision source");
+		}
+		if (event.attempt_id !== null) {
+			if (typeof event.attempt_id !== "string" || !validator.intents.has(event.attempt_id)) {
+				throw new StorageError("Recovery decision references an unknown attempt");
+			}
+			if (validator.intents.get(event.attempt_id)?.question_id !== event.question_id) {
+				throw new StorageError("Recovery decision question mismatch");
 			}
 		}
 	}
+	validator.eventCount++;
+	if (event.type !== "terminal") {
+		const list = validator.activeByQuestion.get(event.question_id);
+		if (list) list.push(event);
+		else validator.activeByQuestion.set(event.question_id, [event]);
+	}
+	validator.events.push(summarizeEvent(event));
+}
+
+type StreamedEvents = {
+	readonly events: RunEvent[];
+	readonly activeByQuestion: Map<string, RunEvent[]>;
+	readonly questionMeta: Map<string, MutableQuestionMeta>;
+	readonly terminals: Map<string, TerminalState>;
+	readonly eventStats: EventStats;
+	readonly needsRewrite: boolean;
+	readonly truncateToBytes: number | null;
+};
+
+async function readEventsStreaming(
+	path: string,
+	protocol: TextProtocol,
+	blind: BlindDataset,
+	repairTail: boolean,
+): Promise<StreamedEvents> {
+	const blindIds = new Set(blind.questions.map((q) => q.id));
+	const rawResponsesHash = createHash("sha256");
+	const validator: StreamingValidator = {
+		intents: new Map(),
+		results: new Set(),
+		terminals: new Map(),
+		questionMeta: new Map(),
+		terminatedQuestions: new Set(),
+		questionById: new Map(blind.questions.map((question) => [question.id, question])),
+		blind,
+		activeByQuestion: new Map(),
+		events: [],
+		rawResponsesHash,
+		intentCount: 0,
+		resultCount: 0,
+		responseCount: 0,
+		eventCount: 0,
+	};
+	let pending: Buffer = Buffer.alloc(0);
+	let consumedBytes = 0;
+	let lineNumber = 0;
+	let truncatedTail = false;
+	let truncateToBytes: number | null = null;
+	let needsNewline = false;
+
+	const processParsedEvent = (parsed: unknown, atLine: number): void => {
+		const event = parseEvent(parsed, atLine, protocol, blindIds);
+		if (event.seq !== validator.eventCount + 1) {
+			throw new StorageError("Non-contiguous event sequence in events.jsonl");
+		}
+		consumeEvent(validator, event, protocol);
+	};
+	const processLineBuffer = (lineBuf: Buffer, atLine: number): void => {
+		const line = lineBuf.toString("utf8");
+		if (line.trim() === "") return;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(line);
+		} catch {
+			throw new StorageError(`Corrupt events.jsonl at line ${atLine}`);
+		}
+		processParsedEvent(parsed, atLine);
+	};
+
+	try {
+		const stream = createReadStream(path, { highWaterMark: 1024 * 1024 });
+		for await (const chunk of stream) {
+			const piece = chunk as Buffer;
+			pending = pending.length === 0 ? piece : Buffer.concat([pending, piece]);
+			let newlineIndex = pending.indexOf(0x0a);
+			while (newlineIndex !== -1) {
+				const lineBuf = pending.subarray(0, newlineIndex);
+				const rest = pending.subarray(newlineIndex + 1);
+				lineNumber++;
+				processLineBuffer(lineBuf, lineNumber);
+				consumedBytes += newlineIndex + 1;
+				pending = rest;
+				newlineIndex = pending.indexOf(0x0a);
+			}
+		}
+	} catch (error) {
+		if (error instanceof StorageError) throw error;
+		throw new StorageError("Cannot read events.jsonl");
+	}
+	if (pending.length > 0) {
+		const raw = pending.toString("utf8");
+		if (raw.trim() === "") {
+			if (repairTail) {
+				truncateToBytes = consumedBytes;
+			}
+		} else {
+			let parsed: unknown;
+			let parsedOk = true;
+			try {
+				parsed = JSON.parse(raw);
+			} catch {
+				parsedOk = false;
+			}
+			if (!parsedOk) {
+				if (!repairTail) throw new StorageError(`Corrupt events.jsonl at line ${lineNumber + 1}`);
+				truncatedTail = true;
+				truncateToBytes = consumedBytes;
+			} else {
+				lineNumber++;
+				processParsedEvent(parsed, lineNumber);
+				needsNewline = true;
+			}
+		}
+	}
+	return {
+		events: validator.events,
+		activeByQuestion: validator.activeByQuestion,
+		questionMeta: validator.questionMeta,
+		terminals: validator.terminals,
+		eventStats: {
+			eventCount: validator.eventCount,
+			intentCount: validator.intentCount,
+			resultCount: validator.resultCount,
+			responseCount: validator.responseCount,
+			rawResponsesSha256: validator.rawResponsesHash.digest("hex"),
+		},
+		needsRewrite: truncatedTail || needsNewline || truncateToBytes !== null,
+		truncateToBytes: truncatedTail || truncateToBytes !== null ? truncateToBytes : null,
+	};
 }
 
 async function loadTerminals(
 	runDir: string,
-	_protocol: TextProtocol,
 	blind: BlindDataset,
-	events: readonly RunEvent[],
+	eventTerminals: ReadonlyMap<string, TerminalState>,
 	readOnly: boolean,
 ): Promise<Map<string, TerminalState>> {
 	const path = join(runDir, "terminals.json");
@@ -824,16 +1197,6 @@ async function loadTerminals(
 		validateTerminal(terminal, blind);
 		index.set(id, terminal);
 	}
-	const eventTerminals = new Map<string, TerminalState>();
-	for (const event of events) {
-		if (event.type !== "terminal") continue;
-		validateTerminal(event.terminal, blind);
-		const existing = eventTerminals.get(event.question_id);
-		if (existing && canonicalJson(existing) !== canonicalJson(event.terminal)) {
-			throw new StorageError(`Conflicting terminal events for question ${event.question_id}`);
-		}
-		eventTerminals.set(event.question_id, event.terminal);
-	}
 	for (const [id, terminal] of index) {
 		const fromEvents = eventTerminals.get(id);
 		if (!fromEvents) throw new StorageError("terminals.json has a terminal with no event log record");
@@ -854,6 +1217,174 @@ async function loadTerminals(
 		await atomicWrite(path, `${JSON.stringify(Object.fromEntries(index), null, 2)}\n`);
 	}
 	return index;
+}
+
+export type SealRecord = {
+	readonly seal_version: "text-seal-v1";
+	readonly run_id: string;
+	readonly split: PredictionSplit;
+	readonly protocol_hash: string;
+	readonly dataset_sha256: string;
+	readonly id_order_sha256: string;
+	readonly blind_source_sha256: string;
+	readonly protocol_json_sha256: string;
+	readonly snapshot_sha256: string;
+	readonly events_sha256: string;
+	readonly terminals_sha256: string;
+	readonly raw_responses_sha256: string;
+	readonly expected: number;
+	readonly terminal_count: number;
+	readonly intent_count: number;
+	readonly result_count: number;
+	readonly response_count: number;
+	readonly valid_count: number;
+	readonly anomaly_count: number;
+	readonly code_commit: string | null;
+	readonly model_sha256: string | null;
+	readonly chat_template_sha256: string | null;
+	readonly server_props_sha256: string | null;
+	readonly backend_build: string | null;
+	readonly sealed_at: string;
+};
+
+export type SealVerification = {
+	readonly seal: SealRecord;
+	readonly sealSha256: string;
+};
+
+async function computeSealRecord(runDir: string, store: RunStore, sealedAt: string): Promise<SealRecord> {
+	const protocol = store.protocol;
+	const blindSourceSha = await sha256File(join(runDir, "blind-source.json"));
+	if (blindSourceSha !== protocol.dataset_sha256) {
+		throw new StorageError("Cannot seal: blind-source hash does not match protocol");
+	}
+	let validCount = 0;
+	let anomalyCount = 0;
+	for (const terminal of store.terminals.values()) {
+		if (terminal.outcome === "valid") validCount++;
+		else anomalyCount++;
+	}
+	const idOrderSha = sha256Hex(store.blind.questions.map((question) => question.id).join("\n"));
+	return {
+		seal_version: "text-seal-v1",
+		run_id: protocol.run_id,
+		split: protocol.split,
+		protocol_hash: protocol.protocol_hash,
+		dataset_sha256: protocol.dataset_sha256,
+		id_order_sha256: idOrderSha,
+		blind_source_sha256: blindSourceSha,
+		protocol_json_sha256: await sha256File(join(runDir, "protocol.json")),
+		snapshot_sha256: await sha256File(join(runDir, "snapshot.json")),
+		events_sha256: await sha256File(join(runDir, "events.jsonl")),
+		terminals_sha256: await sha256File(join(runDir, "terminals.json")),
+		raw_responses_sha256: store.eventStats.rawResponsesSha256,
+		expected: store.blind.questions.length,
+		terminal_count: store.terminals.size,
+		intent_count: store.eventStats.intentCount,
+		result_count: store.eventStats.resultCount,
+		response_count: store.eventStats.responseCount,
+		valid_count: validCount,
+		anomaly_count: anomalyCount,
+		code_commit: protocol.code_commit,
+		model_sha256: protocol.model_sha256,
+		chat_template_sha256: protocol.chat_template_sha256,
+		server_props_sha256: protocol.server_props_sha256,
+		backend_build: protocol.backend_build,
+		sealed_at: sealedAt,
+	};
+}
+
+async function validateSealForStore(
+	runDir: string,
+	store: RunStore,
+): Promise<{ readonly seal: SealRecord; readonly sealSha256: string }> {
+	const sealPath = join(runDir, "seal.json");
+	let rawText: string;
+	try {
+		rawText = await readFile(sealPath, "utf8");
+	} catch {
+		throw new StorageError("seal.json is missing");
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawText);
+	} catch {
+		throw new StorageError("seal.json is not valid JSON");
+	}
+	if (!isPlainObject(parsed) || parsed.seal_version !== "text-seal-v1") {
+		throw new StorageError("seal.json has unsupported format");
+	}
+	const expected = await computeSealRecord(runDir, store, String(parsed.sealed_at ?? ""));
+	const seal = parsed as unknown as SealRecord;
+	const comparableKeys = Object.keys(expected).filter((key) => key !== "sealed_at") as (keyof SealRecord)[];
+	for (const key of comparableKeys) {
+		if (canonicalJson(seal[key] ?? null) !== canonicalJson(expected[key] ?? null)) {
+			throw new StorageError(`seal.json ${key} does not match current sealed run files`);
+		}
+	}
+	if (typeof seal.sealed_at !== "string" || seal.sealed_at.trim() === "") {
+		throw new StorageError("seal.json missing sealed_at");
+	}
+	return { seal, sealSha256: sha256Hex(rawText) };
+}
+
+export async function verifyTextRunSeal(runDirInput: string): Promise<SealVerification> {
+	const runDir = resolve(runDirInput);
+	return withTextRunLock(runDir, async () => {
+		const store = await RunStore.open(runDir, { repairTail: false, readOnly: true });
+		return validateSealForStore(runDir, store);
+	});
+}
+
+export async function sealTextRun(runDirInput: string): Promise<{
+	readonly sealPath: string;
+	readonly seal: SealRecord;
+	readonly sealSha256: string;
+}> {
+	const runDir = resolve(runDirInput);
+	return withTextRunLock(runDir, async () => {
+		const store = await RunStore.open(runDir, { repairTail: false, readOnly: true });
+		const protocol = store.protocol;
+		if (store.terminals.size !== store.blind.questions.length) {
+			throw new StorageError(
+				`Cannot seal incomplete run: ${store.blind.questions.length - store.terminals.size} question(s) have no terminal state`,
+			);
+		}
+		for (const question of store.blind.questions) {
+			const meta = store.attemptInfo(question.id);
+			if (!meta.terminated) throw new StorageError(`Cannot seal: question ${question.id} has no terminal event`);
+			if (meta.openIntentCount !== 0 || meta.fatalError) {
+				throw new StorageError(`Cannot seal: question ${question.id} has unresolved or fatal attempts`);
+			}
+		}
+		if (protocol.split === "test") {
+			if (
+				protocol.code_commit === null ||
+				protocol.model_sha256 === null ||
+				protocol.chat_template_sha256 === null ||
+				protocol.server_props_sha256 === null ||
+				protocol.backend_build === null
+			) {
+				throw new StorageError("Formal test run lacks required identity bindings and cannot be sealed");
+			}
+		}
+		const sealPath = join(runDir, "seal.json");
+		const sealShaPath = join(runDir, "seal.sha256");
+		if (existsSync(sealPath)) {
+			const existing = await validateSealForStore(runDir, store);
+			return { sealPath, seal: existing.seal, sealSha256: existing.sealSha256 };
+		}
+		const record = await computeSealRecord(runDir, store, new Date().toISOString());
+		const json = `${JSON.stringify(record, null, 2)}\n`;
+		const sealSha256 = sha256Hex(json);
+		await atomicWrite(sealPath, json);
+		await atomicWrite(sealShaPath, `${sealSha256}\n`);
+		return { sealPath, seal: record, sealSha256 };
+	});
+}
+
+export async function verifySealWithStore(runDirInput: string, store: RunStore): Promise<SealVerification> {
+	return validateSealForStore(resolve(runDirInput), store);
 }
 
 export function eventsPath(runDir: string): string {

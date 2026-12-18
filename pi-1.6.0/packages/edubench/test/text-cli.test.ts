@@ -131,7 +131,16 @@ describe("text-run CLI contract", () => {
 	test("help lists the new text-only commands alongside legacy commands", async () => {
 		const result = await cli(["--help"]);
 		expect(result.code, result.stderr).toBe(0);
-		for (const name of ["validate", "run", "report", "compare", "text-run", "score", "compare-predictions"]) {
+		for (const name of [
+			"validate",
+			"run",
+			"report",
+			"compare",
+			"text-run",
+			"seal-run",
+			"score",
+			"compare-predictions",
+		]) {
 			expect(result.stdout).toContain(`edubench ${name}`);
 		}
 	});
@@ -200,7 +209,7 @@ describe("text-run CLI contract", () => {
 			"--model",
 			"qwen3.5-2b",
 			"--model-version",
-			"Q4_K_M-sha256-test",
+			`Q4_K_M:${"a".repeat(64)}`,
 			"--base-url",
 			mock.baseUrl,
 			"--max-tokens",
@@ -222,9 +231,13 @@ describe("text-run CLI contract", () => {
 		const offProtocol = JSON.parse(await readFile(join(offRunDir, "protocol.json"), "utf8")) as {
 			thinking: string;
 			decoding: { max_tokens: number };
+			model_sha256: string | null;
+			code_commit: string | null;
 		};
 		expect(offProtocol.thinking).toBe("off");
 		expect(offProtocol.decoding.max_tokens).toBe(321);
+		expect(offProtocol.model_sha256).toBe("a".repeat(64));
+		expect(offProtocol.code_commit).toMatch(/^[a-f0-9]{40}$/);
 		const offRequests = [...mock.requests];
 		expect(
 			offRequests.every(
@@ -234,6 +247,42 @@ describe("text-run CLI contract", () => {
 		expect(offRequests.every((req) => req.body.max_tokens === 321)).toBe(true);
 		// The gold answer text must never appear in any request.
 		expect(offRequests.every((req) => !req.rawBody.includes("answer_text"))).toBe(true);
+		const offTiming = JSON.parse(await readFile(join(offRunDir, "timing.json"), "utf8")) as {
+			schema: string;
+			invocation: string;
+			started_mono_ms: number;
+			ended_mono_ms: number;
+			wall_ms: number;
+			first_request_started_mono_ms: number | null;
+			first_request_offset_ms: number | null;
+			last_request_finished_mono_ms: number | null;
+			last_request_finished_offset_ms: number | null;
+			last_request_to_flush_ms: number | null;
+			physical_requests: number;
+			flushed: boolean;
+			planned: number;
+			completed: number;
+			pending: number;
+			valid: number;
+			anomalies: number;
+		};
+		expect(offTiming).toMatchObject({
+			schema: "text-run-timing-v1",
+			invocation: "new",
+			physical_requests: offRequests.length,
+			flushed: true,
+			planned: 4,
+			completed: 4,
+			pending: 0,
+			valid: 3,
+			anomalies: 1,
+		});
+		expect(offTiming.wall_ms).toBeCloseTo(offTiming.ended_mono_ms - offTiming.started_mono_ms, 9);
+		expect(offTiming.first_request_started_mono_ms).not.toBeNull();
+		expect(offTiming.last_request_finished_mono_ms).not.toBeNull();
+		expect(offTiming.first_request_offset_ms).toBeGreaterThanOrEqual(0);
+		expect(offTiming.last_request_finished_offset_ms).toBeGreaterThanOrEqual(offTiming.first_request_offset_ms ?? 0);
+		expect(offTiming.last_request_to_flush_ms).toBeGreaterThanOrEqual(0);
 
 		const high = await cli([...commonArgs, "--thinking", "high", "--run-id", "cli-high-001"]);
 		expect(high.code, high.stderr).toBe(0);
@@ -315,6 +364,16 @@ describe("text-run CLI contract", () => {
 		expect(mock.requests.length).toBe(offRequests.length + highRequests.length);
 		const offTerminalsBefore = await readFile(join(offRunDir, "terminals.json"), "utf8");
 
+		const sealedHigh = await cli(["seal-run", "--run-dir", highRunDir]);
+		expect(sealedHigh.code, sealedHigh.stderr).toBe(0);
+		expect(sealedHigh.stdout).toContain("Sealed run cli-high-001");
+		const highSealSha = (await readFile(join(highRunDir, "seal.sha256"), "utf8")).trim();
+		expect(highSealSha).toMatch(/^[a-f0-9]{64}$/);
+		const highEventsSealed = await readFile(join(highRunDir, "events.jsonl"), "utf8");
+		const sealedHighResume = await cli(["text-run", "--no-shuffle", "--resume", highRunDir]);
+		expect(sealedHighResume.code, sealedHighResume.stderr).toBe(0);
+		expect(sealedHighResume.stdout).toContain("already sealed");
+		expect(await readFile(join(highRunDir, "events.jsonl"), "utf8")).toBe(highEventsSealed);
 		const scoreHigh = await cli(["score", "--run-dir", highRunDir, "--gold", goldPath, "--out-dir", predsDir]);
 		expect(scoreHigh.code, scoreHigh.stderr).toBe(0);
 		const highPredPath = join(predsDir, "Predictions_qwen3.5-2b_cli-high-001.json");
@@ -323,6 +382,10 @@ describe("text-run CLI contract", () => {
 		expect(highDoc.summary).toMatchObject({ expected: 4, valid: 4, correct: 3, incorrect: 1, anomalies: 0 });
 		expect(highDoc.summary.accuracy).toBeCloseTo(0.75, 12);
 		expect(highDoc.summary.macro_by_type).toBeCloseTo((0.5 + 1 + 1) / 3, 12);
+		const highAudit = JSON.parse(
+			await readFile(join(predsDir, "ScoringAudit_qwen3.5-2b_cli-high-001.json"), "utf8"),
+		) as { seal_sha256: string };
+		expect(highAudit.seal_sha256).toBe(highSealSha);
 
 		const compareOut = join(root, "comparison.json");
 		const compared = await cli([
@@ -353,7 +416,20 @@ describe("text-run CLI contract", () => {
 				common: { correct: number; accuracy: number; macro_by_type: number };
 			};
 			delta: { label: string; accuracy_pp: number; macro_by_type_pp: number };
+			audit_binding: {
+				gold_sha256: string;
+				dataset_sha256: string;
+				base_audit_sha256: string;
+				target_audit_sha256: string;
+				base_predictions_sha256: string;
+				target_predictions_sha256: string;
+			};
 		};
+		expect(comparison.audit_binding.gold_sha256).toBe(gold.sha256);
+		expect(comparison.audit_binding.dataset_sha256).toBe(blind.sha256);
+		expect(comparison.audit_binding.base_audit_sha256).toMatch(/^[a-f0-9]{64}$/);
+		expect(comparison.audit_binding.target_audit_sha256).toMatch(/^[a-f0-9]{64}$/);
+		expect(compared.stdout).toContain("Audit binding:");
 		expect(comparison.common_size).toBe(3);
 		expect(comparison.base).toMatchObject({ valid: 3, missing: 1, valid_not_in_common: 0 });
 		expect(comparison.target).toMatchObject({ valid: 4, missing: 0, valid_not_in_common: 1 });
@@ -374,6 +450,22 @@ describe("text-run CLI contract", () => {
 		expect(resumed.stdout).toContain("Resuming run cli-off-001");
 		expect(mock.requests.length).toBe(requestCount);
 		expect(await readFile(join(offRunDir, "terminals.json"), "utf8")).toBe(offTerminalsBefore);
+		const resumedTiming = JSON.parse(await readFile(join(offRunDir, "timing.json"), "utf8")) as {
+			invocation: string;
+			physical_requests: number;
+			first_request_started_mono_ms: number | null;
+			last_request_finished_mono_ms: number | null;
+			flushed: boolean;
+			pending: number;
+		};
+		expect(resumedTiming).toMatchObject({
+			invocation: "resume",
+			physical_requests: 0,
+			first_request_started_mono_ms: null,
+			last_request_finished_mono_ms: null,
+			flushed: true,
+			pending: 0,
+		});
 		const mismatch = await cli(["text-run", "--no-shuffle", "--resume", offRunDir, "--thinking", "high"]);
 		expect(mismatch.code).toBe(1);
 		expect(mismatch.stderr).toMatch(/does not match the saved run protocol/);

@@ -1,9 +1,10 @@
 /** Offline comparison of two Predictions documents on their common valid sample. */
 
 import { readFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { loadBlindDataset } from "./blind.ts";
 import { DEFAULT_SCORING_CONFIG, resolveScoringConfig } from "./fill-blank.ts";
-import { average, canonicalJson, isPlainObject } from "./normalization.ts";
+import { average, canonicalJson, isPlainObject, sha256Hex } from "./normalization.ts";
 import { validatePredictionsStructure } from "./score.ts";
 import {
 	type BlindDataset,
@@ -52,6 +53,17 @@ export type RunComparisonSide = {
 	readonly common: CommonMetrics;
 };
 
+export type ScoringAuditBinding = {
+	readonly base_audit_sha256: string;
+	readonly target_audit_sha256: string;
+	readonly base_predictions_sha256: string;
+	readonly target_predictions_sha256: string;
+	readonly gold_sha256: string;
+	readonly dataset_sha256: string;
+	readonly scoring_version: string;
+	readonly scoring_config_sha256: string;
+};
+
 export type PredictionComparison = {
 	readonly protocol_version: string;
 	readonly dataset_version: string;
@@ -70,6 +82,7 @@ export type PredictionComparison = {
 		readonly macro_by_type_pp: number | null;
 		readonly by_type_pp: Readonly<Record<TextQuestionType, number | null>>;
 	};
+	readonly audit_binding: ScoringAuditBinding | null;
 };
 
 function commonMetrics(
@@ -219,6 +232,96 @@ export function comparePredictionDocuments(
 			macro_by_type_pp: deltaPp(baseCommon.macro_by_type, targetCommon.macro_by_type),
 			by_type_pp: byTypePp,
 		},
+		audit_binding: null,
+	};
+}
+
+function deriveAuditPath(predictionsPath: string): string {
+	const name = basename(predictionsPath);
+	if (!name.startsWith("Predictions_") || !name.endsWith(".json")) {
+		throw new ComparisonError("Cannot derive ScoringAudit path from predictions filename; pass explicit audit paths");
+	}
+	return join(dirname(predictionsPath), `ScoringAudit_${name.slice("Predictions_".length)}`);
+}
+
+function requireAuditString(value: unknown, label: string): string {
+	if (typeof value !== "string" || value.trim().length === 0) {
+		throw new ComparisonError(`${label} must be a non-empty string`);
+	}
+	return value;
+}
+
+async function verifyAuditBinding(input: {
+	readonly side: "base" | "target";
+	readonly predictionsPath: string;
+	readonly predictionsBytes: Buffer;
+	readonly predictionsRaw: unknown;
+	readonly auditPath?: string;
+	readonly blind: BlindDataset;
+	readonly scoring: ResolvedScoringConfig;
+}): Promise<{
+	readonly auditSha256: string;
+	readonly predictionsSha256: string;
+	readonly goldSha256: string;
+	readonly audit: Record<string, unknown>;
+}> {
+	const side = input.side;
+	const auditPath = input.auditPath ?? deriveAuditPath(input.predictionsPath);
+	let auditBytes: Buffer;
+	try {
+		auditBytes = await readFile(auditPath);
+	} catch {
+		throw new ComparisonError(`${side} ScoringAudit file is missing: ${auditPath}`);
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(auditBytes.toString("utf8")) as unknown;
+	} catch {
+		throw new ComparisonError(`${side} ScoringAudit file is not valid JSON`);
+	}
+	if (!isPlainObject(parsed)) throw new ComparisonError(`${side} ScoringAudit must be a JSON object`);
+	const audit = parsed;
+	const predictionsSha256 = sha256Hex(input.predictionsBytes);
+	const auditPredictionsSha = requireAuditString(audit.predictions_sha256, `${side} audit predictions_sha256`);
+	if (auditPredictionsSha !== predictionsSha256) {
+		throw new ComparisonError(`${side} Predictions file hash does not match its ScoringAudit`);
+	}
+	const predictionsFile = requireAuditString(audit.predictions_file, `${side} audit predictions_file`);
+	if (predictionsFile !== basename(input.predictionsPath)) {
+		throw new ComparisonError(`${side} ScoringAudit predictions_file does not match the compared file`);
+	}
+	if (!isPlainObject(input.predictionsRaw)) {
+		throw new ComparisonError(`${side} Predictions document must be an object`);
+	}
+	const doc = input.predictionsRaw;
+	for (const key of ["model_id", "model_version", "run_id", "split"] as const) {
+		if (audit[key] !== doc[key]) {
+			throw new ComparisonError(`${side} ScoringAudit ${key} does not match Predictions document`);
+		}
+	}
+	const datasetSha = requireAuditString(audit.dataset_sha256, `${side} audit dataset_sha256`);
+	if (datasetSha !== input.blind.sha256) {
+		throw new ComparisonError(`${side} ScoringAudit blind dataset fingerprint does not match blind manifest`);
+	}
+	const goldSha = requireAuditString(audit.gold_sha256, `${side} audit gold_sha256`);
+	if (!/^[a-f0-9]{64}$/.test(goldSha)) throw new ComparisonError(`${side} ScoringAudit gold_sha256 is not sha256`);
+	const auditScoringVersion = requireAuditString(audit.scoring_version, `${side} audit scoring_version`);
+	if (auditScoringVersion !== input.scoring.config.version) {
+		throw new ComparisonError(`${side} ScoringAudit scoring_version does not match scoring config`);
+	}
+	const auditScoringConfigSha = requireAuditString(audit.scoring_config_sha256, `${side} audit scoring_config_sha256`);
+	if (auditScoringConfigSha !== input.scoring.configSha256) {
+		throw new ComparisonError(`${side} ScoringAudit scoring config hash does not match scoring config`);
+	}
+	const docConfig = doc.config;
+	if (!isPlainObject(docConfig) || docConfig.scoring_version !== auditScoringVersion) {
+		throw new ComparisonError(`${side} ScoringAudit scoring_version does not match Predictions config`);
+	}
+	return {
+		auditSha256: sha256Hex(auditBytes),
+		predictionsSha256,
+		goldSha256: goldSha,
+		audit,
 	};
 }
 
@@ -226,11 +329,21 @@ export async function comparePredictionFiles(input: {
 	readonly basePath: string;
 	readonly targetPath: string;
 	readonly blindPath: string;
+	readonly baseAuditPath?: string;
+	readonly targetAuditPath?: string;
 	readonly scoringConfig?: unknown;
 }): Promise<PredictionComparison> {
 	const scoring = resolveScoringConfig(input.scoringConfig ?? DEFAULT_SCORING_CONFIG);
-	const baseRaw = await readFile(input.basePath, "utf8").then((text) => JSON.parse(text) as unknown);
-	const targetRaw = await readFile(input.targetPath, "utf8").then((text) => JSON.parse(text) as unknown);
+	const baseBytes = await readFile(input.basePath);
+	const targetBytes = await readFile(input.targetPath);
+	let baseRaw: unknown;
+	let targetRaw: unknown;
+	try {
+		baseRaw = JSON.parse(baseBytes.toString("utf8")) as unknown;
+		targetRaw = JSON.parse(targetBytes.toString("utf8")) as unknown;
+	} catch {
+		throw new ComparisonError("Predictions file is not valid JSON");
+	}
 	const baseSplit = isPlainObject(baseRaw) ? baseRaw.split : undefined;
 	const targetSplit = isPlainObject(targetRaw) ? targetRaw.split : undefined;
 	if (baseSplit !== targetSplit) throw new ComparisonError("Cannot compare predictions from different splits");
@@ -238,7 +351,50 @@ export async function comparePredictionFiles(input: {
 		throw new ComparisonError("Predictions have invalid split");
 	}
 	const blind = await loadBlindDataset(input.blindPath, { split: baseSplit });
-	return comparePredictionDocuments(baseRaw, targetRaw, blind, scoring);
+	const baseAudit = await verifyAuditBinding({
+		side: "base",
+		predictionsPath: input.basePath,
+		predictionsBytes: baseBytes,
+		predictionsRaw: baseRaw,
+		auditPath: input.baseAuditPath,
+		blind,
+		scoring,
+	});
+	const targetAudit = await verifyAuditBinding({
+		side: "target",
+		predictionsPath: input.targetPath,
+		predictionsBytes: targetBytes,
+		predictionsRaw: targetRaw,
+		auditPath: input.targetAuditPath,
+		blind,
+		scoring,
+	});
+	if (baseAudit.goldSha256 !== targetAudit.goldSha256) {
+		throw new ComparisonError("Cannot compare Predictions from runs scored against different gold fingerprints");
+	}
+	if (baseAudit.audit.scoring_version !== targetAudit.audit.scoring_version) {
+		throw new ComparisonError("Cannot compare Predictions with different audit scoring versions");
+	}
+	if (baseAudit.audit.scoring_config_sha256 !== targetAudit.audit.scoring_config_sha256) {
+		throw new ComparisonError("Cannot compare Predictions with different audit scoring config hashes");
+	}
+	if (baseAudit.audit.protocol_version !== targetAudit.audit.protocol_version) {
+		throw new ComparisonError("Cannot compare Predictions with different audit protocol versions");
+	}
+	const comparison = comparePredictionDocuments(baseRaw, targetRaw, blind, scoring);
+	return {
+		...comparison,
+		audit_binding: {
+			base_audit_sha256: baseAudit.auditSha256,
+			target_audit_sha256: targetAudit.auditSha256,
+			base_predictions_sha256: baseAudit.predictionsSha256,
+			target_predictions_sha256: targetAudit.predictionsSha256,
+			gold_sha256: baseAudit.goldSha256,
+			dataset_sha256: blind.sha256,
+			scoring_version: scoring.config.version,
+			scoring_config_sha256: scoring.configSha256,
+		},
+	};
 }
 
 function formatRate(value: number | null): string {
@@ -284,7 +440,12 @@ export function formatComparisonMarkdown(result: PredictionComparison): string {
 	lines.push(
 		"",
 		`Delta (${result.delta.label}, target minus base): overall ${formatPp(result.delta.accuracy_pp)}, macro ${formatPp(result.delta.macro_by_type_pp)}.`,
-		"",
 	);
+	if (result.audit_binding) {
+		lines.push(
+			`Audit binding: gold=${result.audit_binding.gold_sha256.slice(0, 12)}..., base_audit=${result.audit_binding.base_audit_sha256.slice(0, 12)}..., target_audit=${result.audit_binding.target_audit_sha256.slice(0, 12)}..., base_predictions=${result.audit_binding.base_predictions_sha256.slice(0, 12)}..., target_predictions=${result.audit_binding.target_predictions_sha256.slice(0, 12)}...`,
+		);
+	}
+	lines.push("");
 	return lines.join("\n");
 }
