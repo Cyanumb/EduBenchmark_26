@@ -4,6 +4,16 @@ EduBench runs Gaokao single-choice and multiple-choice questions through at most
 
 [中文用户手册](docs/user-guide.md) · [Agent 执行与验证指南](docs/agent-guide.md)
 
+## Text-only blind evaluation (formal path)
+
+The legacy Pi commands above are kept unchanged for regression. The formal text-question bank workflow lives in a separate, blind-only entry point that reads only the 7-field blind manifest, never accepts gold answers or shuffling, records real `chat_template_kwargs.enable_thinking` on every request, applies the layered `text-recover-v1` recovery protocol and persists full request/response evidence. Scoring and Predictions export are offline and gold-independent from the runner:
+
+- `edubench text-run` — blind execution with `--no-shuffle`, deterministic per-ID seeds, hard 3-request budget, atomic terminal index and idempotent resume.
+- `edubench score` — offline `fill-width-trim-v1` grading, five-reason anomaly taxonomy, `Predictions_<model_id>_<run_id>.json` export and self-verification.
+- `edubench compare-predictions` — common-valid-sample comparison with per-type metrics and percentage-point deltas.
+
+See [文字题库盲评链路](docs/text-blind-evaluation.md) for the contract, command examples, file layout and tests.
+
 ## Prepare a dataset and model
 
 From the Pi checkout root, use Node 22.19 or newer. Install dependencies and hydrate provider data if the checkout is new.
