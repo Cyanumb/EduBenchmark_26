@@ -145,7 +145,7 @@ describe("Phase 2E C1: protocol identity, sealing, formal-test gates", () => {
 			datasetCount: 10000,
 			...IDENTITY,
 		});
-		expect(testProtocol.recovery_version).toBe("text-recover-v5");
+		expect(testProtocol.recovery_version).toBe("text-recover-v6");
 		expect(() => validateProtocol(testProtocol)).not.toThrow();
 		expect(() => validateProtocol({ ...testProtocol, model_sha256: null })).toThrow(/Formal test protocol requires/);
 		expect(() => validateProtocol({ ...testProtocol, chat_template_sha256: null })).toThrow(
@@ -247,7 +247,7 @@ describe("Phase 2E C1: protocol identity, sealing, formal-test gates", () => {
 			chat_template_sha256: IDENTITY.chatTemplateSha256,
 			server_props_sha256: protocol.server_props_sha256,
 			backend_build: IDENTITY.backendBuild,
-			recovery_version: "text-recover-v5",
+			recovery_version: "text-recover-v6",
 		});
 		expect(await readFile(eventsPath, "utf8")).toBe(eventsBefore);
 		expect(await readFile(terminalsPath, "utf8")).toBe(terminalsBefore);

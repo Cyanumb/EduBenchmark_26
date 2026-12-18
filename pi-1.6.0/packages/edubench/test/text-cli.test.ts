@@ -30,12 +30,25 @@ beforeEach(async () => {
 	root = await mkdtemp(join(tmpdir(), "edubench-text-cli-"));
 });
 
+async function removeRootWithRetry(): Promise<void> {
+	for (let attempt = 0; attempt < 5; attempt++) {
+		try {
+			await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+			return;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (attempt === 4 || (code !== "EBUSY" && code !== "EPERM" && code !== "ENOTEMPTY")) throw error;
+			await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)));
+		}
+	}
+}
+
 afterEach(async () => {
 	try {
 		await server?.close();
 	} finally {
 		server = undefined;
-		await rm(root, { recursive: true, force: true });
+		await removeRootWithRetry();
 	}
 });
 
@@ -52,7 +65,7 @@ function cli(args: readonly string[]): Promise<{ code: number; stdout: string; s
 					PI_CODING_AGENT_DIR: join(root, "agent"),
 					TMPDIR: root,
 				},
-				timeout: 30_000,
+				timeout: 90_000,
 			},
 			(error, stdout, stderr) => {
 				if (error && typeof error.code !== "number") {
@@ -193,7 +206,7 @@ describe("text-run CLI contract", () => {
 		const wrongSha = await cli([...baseArgs, "--no-shuffle", "--expected-dataset-sha256", "0".repeat(64)]);
 		expect(wrongSha.code).toBe(1);
 		expect(wrongSha.stderr).toMatch(/does not match --expected-dataset-sha256/);
-	});
+	}, 120_000);
 
 	test("end-to-end Off/High runs, offline scoring, export, comparison and idempotent resume", async () => {
 		const { blindPath, goldPath, blindText } = await writeInputs();
@@ -482,7 +495,7 @@ describe("text-run CLI contract", () => {
 		const concurrencyMismatch = await cli(["text-run", "--no-shuffle", "--resume", offRunDir, "--concurrency", "3"]);
 		expect(concurrencyMismatch.code).toBe(1);
 		expect(concurrencyMismatch.stderr).toMatch(/--concurrency does not match the saved run protocol/);
-	});
+	}, 180_000);
 
 	test("score refuses bad gold keys and writes no Predictions file", async () => {
 		const { blindPath, goldPath } = await writeInputs();

@@ -32,9 +32,9 @@ afterEach(async () => {
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-describe("Phase 2G text-recover-v5 visible aliases and formatting", () => {
+describe("Phase 2G text-recover-v6 visible aliases and formatting", () => {
 	test("uses the new recovery version and rejects runs bound to the old v4 version", () => {
-		expect(RECOVERY_VERSION).toBe("text-recover-v5");
+		expect(RECOVERY_VERSION).toBe("text-recover-v6");
 		const blind = parseBlindDataset(JSON.stringify([single]), { split: "dev" });
 		const decoding: DecodingConfig = {
 			temperature: 1.0,
@@ -61,8 +61,8 @@ describe("Phase 2G text-recover-v5 visible aliases and formatting", () => {
 			retryBackoffMs: 0,
 			timeoutMs: 5000,
 		});
-		expect(protocol.recovery_version).toBe("text-recover-v5");
-		expect(validateProtocol(protocol).recovery_version).toBe("text-recover-v5");
+		expect(protocol.recovery_version).toBe("text-recover-v6");
+		expect(validateProtocol(protocol).recovery_version).toBe("text-recover-v6");
 		expect(() => validateProtocol({ ...protocol, recovery_version: "text-recover-v4" })).toThrow(
 			/Unsupported recovery_version/,
 		);
@@ -124,13 +124,26 @@ describe("Phase 2G text-recover-v5 visible aliases and formatting", () => {
 			"**最终答案： 1/2",
 			"***最终答案：*** 1/2",
 			"**1/2",
-			"**最终答案：**\n1/2",
 			"> **最终答案：** 1/2",
 			'" Final Answer: 1/2"',
 		]) {
 			expect(analyze(fill, { content })).not.toMatchObject({ status: "valid" });
 		}
-		expect(analyze(single, { content: "**最终答案：**\nD" })).not.toMatchObject({ status: "valid" });
+		// Phase 3A H1: a complete cross-line terminal heading is accepted; ambiguous/conflicting pairs stay rejected.
+		expect(analyze(fill, { content: "**最终答案：**\n1/2" })).toMatchObject({
+			status: "valid",
+			prediction: ["1/2"],
+			source: "r1_content_marker+r1_header_payload+r1_bold_whole",
+		});
+		expect(analyze(single, { content: "**最终答案：**\nD" })).toMatchObject({
+			status: "valid",
+			prediction: ["D"],
+			source: "r1_content_marker+r1_header_payload+r1_bold_whole",
+		});
+		expect(analyze(single, { content: "**最终答案：**\nD 或 B" })).toMatchObject({ status: "parse_error" });
+		expect(analyze(single, { content: '**最终答案：**\nD\nFINAL_ANSWER: ["B"]' })).toMatchObject({
+			status: "conflict",
+		});
 		expect(analyze(single, { content: "**最终答案： D" })).not.toMatchObject({ status: "valid" });
 		expect(analyze(single, { content: "> Final Answer: D" })).not.toMatchObject({ status: "valid" });
 		expect(analyze(single, { content: "他说“Final Answer: D”" })).not.toMatchObject({ status: "valid" });

@@ -79,7 +79,7 @@ export type TextProtocol = {
 	readonly prompt_version: string;
 	readonly prompt_sha256: string;
 	readonly tool_schema_sha256: string;
-	readonly recovery_version: "text-recover-v5";
+	readonly recovery_version: "text-recover-v6";
 	readonly max_requests_per_question: 3;
 	readonly retry_backoff_ms: number;
 	readonly timeout_ms: number;

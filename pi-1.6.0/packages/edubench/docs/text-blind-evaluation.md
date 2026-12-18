@@ -7,7 +7,7 @@
 - `edubench score`：无模型、无网络的独立离线评分与 Predictions 导出
 - `edubench compare-predictions`：两份 Predictions 的共同有效样本比较（先核对两份 ScoringAudit）
 
-合同冻结依据见工作区 `docs/phase1_spec_review.md` 与 `docs/phase1_predictions.schema.json`（`text-predictions-v1`、`fill-width-trim-v1`）。当前实现版本为 `text-run-v2`、`text-prompt-v3` 与 `text-recover-v5`：Phase 2F 将 `presence_penalty` 加入冻结解码协议，按题型生成 R0/R3 系统提示与 `submit_answer` 工具 schema（填空提示不含选项/字母指令），并从稳定服务身份哈希剔除动态 `media_marker`；Phase 2G 的 `text-recover-v4` 扩展可见 R1 格式恢复（成对粗体标记、`Final Answer:` 别名、清晰选择键句末标点、独立选择句、填空数字原词素数组、完整终答围栏）；Phase 2G-2 的 `text-recover-v5` 只收紧可见声明的可信性、冲突完整性与通道隔离（示例/撤回/弃答/跟尾空终答不再采信，裸 JSON 对象字段先合并再判冲突，连续终答区共同扫描标记/裸 JSON/围栏且与顺序无关，思考兜底保持旧冻结载荷语法并仅用别名否决冲突，R2 拒绝额外融合围栏冲突），不修改请求、提示、工具、预算、seed 与评分。旧的 `text-run-v1`、`text-prompt-v1/v2`、`text-recover-v1/v2/v3/v4` 运行记录会被 `validateProtocol` 明确拒绝，不能以新逻辑续跑。
+合同冻结依据见工作区 `docs/phase1_spec_review.md` 与 `docs/phase1_predictions.schema.json`（`text-predictions-v1`、`fill-width-trim-v1`）。当前实现版本为 `text-run-v2`、`text-prompt-v3` 与 `text-recover-v6`：Phase 2F 将 `presence_penalty` 加入冻结解码协议，按题型生成 R0/R3 系统提示与 `submit_answer` 工具 schema（填空提示不含选项/字母指令），并从稳定服务身份哈希剔除动态 `media_marker`；Phase 2G 的 `text-recover-v4` 扩展可见 R1 格式恢复（成对粗体标记、`Final Answer:` 别名、清晰选择键句末标点、独立选择句、填空数字原词素数组、完整终答围栏）；Phase 2G-2 的 `text-recover-v5` 只收紧可见声明的可信性、冲突完整性与通道隔离（示例/撤回/弃答/跟尾空终答不再采信，裸 JSON 对象字段先合并再判冲突，连续终答区共同扫描标记/裸 JSON/围栏且与顺序无关，思考兜底保持旧冻结载荷语法并仅用别名否决冲突，R2 拒绝额外融合围栏冲突）；Phase 3A 的 `text-recover-v6` 在保持请求、提示、工具、预算、seed 与评分冻结不变的前提下，只扩展确定性 R1：支持末尾跨行标题、`最后一行输出` 复述前缀、`text`/单行围栏、粗体键与句末标点归一化、多选并列连接词、TeX 词素填空数组、标量方括号、散文选择/数组后缀、复述 JSON 句号，并拒绝非末尾标题、半成品 `$$`、内嵌句号散文行、非标准围栏、模糊连接词与示例/撤回/空标题；`extract-pointer-v1` 仅作为默认关闭的离线影子模块（不进入正式运行协议）。旧的 `text-run-v1`、`text-prompt-v1/v2`、`text-recover-v1/v2/v3/v4/v5` 运行记录会被 `validateProtocol` 明确拒绝，不能以新逻辑续跑。
 
 ## 1. 盲测输入与 Gold 隔离
 
@@ -82,7 +82,7 @@ packages/edubench/bin/edubench compare-predictions \
 - `seed` 按 `sha256("sha256-id-v1:" + id)` 取前 4 字节无符号整数，同一题在 Off/High、修复、重推、传输重试中保持一致；
 - 请求体（不含鉴权头）与完整响应对象（`content`、`reasoning_content`、`tool_calls`、`finish_reason`、`usage`、原始字段）逐次写入 `events.jsonl`。
 
-### 3.2 分层恢复与兜底（`text-recover-v5`）
+### 3.2 分层恢复与兜底（`text-recover-v6`）
 
 | 阶段 | 行为 |
 |---|---|
@@ -90,6 +90,15 @@ packages/edubench/bin/edubench compare-predictions \
 | R2 | 可选、最多 1 次格式修复。R1 已可直接确定的完整值（如 `答案：A、C`、`答案：1/2`、`FINAL_ANSWER: ["A","C"]`、单选 `FINAL_ANSWER: [B]`）直接按 R1 接受，不再为“补格式”额外消耗请求；仅剩明确但缺合法包装的片段（如多选题伪数组 `FINAL_ANSWER: [A, C]`）进入 R2。先做基数/合法键检查：单选多键、未知键直接 `invalid_format`，不会进入 R2。只发送片段与目标格式，不带题目、选项或评分反馈；响应必须是工具调用或标记声明，并扫描所有标记/工具、额外裸 JSON 及额外融合围栏声明：全部必须等价且与原值、原顺序机械一致，多处互相矛盾、裸 JSON/围栏与标记冲突、无标记/工具的裸 JSON 或改值/增删/改序一律拒绝。 |
 | R3 | 最多 1 次重推理。仅在先收全候选并排除实质作答、明确弃答、歧义、冲突和格式错误后，确认输出技术截断（未闭合声明/无完整终答的 `length`）或 `finish_reason=tool_calls` 且缺失调用、无任何可提交内容时触发；发送原盲题与冻结兜底提示，保持同模式、同预算、同采样与同 seed；R3 后只再走 R1，不递归。答错、明确弃答、冲突、单选多键、越界键、截断前已有完整终答绝不触发 R3。填空裸值先排除弃答、工具确认语、推导提示和截断散文，不把任意短单行当答案。 |
 | T | 仅传输/限流/5xx/408/(200 坏响应包) 触发同参数同 seed 退避重试；3xx 不跟随重定向，按配置故障处理；4xx 即使读取错误体失败也保持致命错误并中止整批，不记为模型异常。全题硬上限 3 次物理请求（R0、R2、R3、T 共用）；续跑不重置预算。 |
+
+`text-recover-v6` 的增量全部位于可见 R1 的确定性解析，且不改变上述 R2/R3/T 触发条件或任何请求体：
+
+- 末尾跨行标题（`**最终答案：**`、`**答案：**`、`### 最终答案`、`## 答案` 等）仅在跳空后的唯一载荷行是最后非空行时合并；非末尾标题只接受紧邻的明确选择键行（用于冲突检测），后文仍有真实提交时标题按包装忽略。尾随空标题仍判 `parse_error`。
+- 可见标记支持 `#` 1–6 标题前缀、整行成对粗体、`\textbf{FINAL_ANSWER}` 壳、一层嵌套标记、`最后一行输出/最后一行答案` 等复述前缀（后接 `FINAL_ANSWER`/`最终答案` 等完整声明）、完整 `text` 围栏或“三反引号+完整数组”单行围栏；同一围栏内多条同值声明等价合并。非标准语言围栏（如 `python`）仍拒绝。
+- 选择载荷先最多剥一层成对粗体与一个句末 `.`/`。`/`．`，再按严格键/唯一公开选项全文匹配；多选允许 `和/与/及/and` 连接全部真实键，`或/或者/or` 保持歧义拒绝。`正确选项为/是` 等独立结论句参与冲突检查；`最终答案为 X。...` 这种带内嵌句号的散文行不当作提交，`最终答案为` 后若只有一个完整值仍按旧规则处理。
+- 填空可见 JSON 数组由 TeX 感知的词素解析器处理：合法 JSON 语义与数字原词素保留，TeX 白名单命令（`\neq`、`\infty`、`\cup`、`\frac`、`\text` 等）保留原始反斜线，未知转义/控制字符/布尔/null/嵌套/混空仍拒绝；明确标记的单一表达式方括号（如 `[a>9]`、`[1/4]`）与 JSON 闭括号外一个句号按对应规则接受；正文散文仅在末行包含“空位顺序/按空位”且句尾是完整 `答案为：[...]` 时按确定词素恢复；`Final Decision`/`Correct Answer` 仅在加粗标签且载荷为清晰选择键/公开选项全文时接受。
+- 冲突优先：所有可见声明、工具调用、终答围栏与裸 JSON 仍全部收集并做等价合并；双截断多选里先后出现不同集合时保持 `conflict`/`parse_error`，不按次数或位置裁决。示例、引用、撤回、弃答、`?` 反问、未闭合/破损围栏、`$$` 半成品、代码围栏内标记等仍拒收；非标准 `Final Answer:`/`**最终答案：**` 包裹的散文不会污染有效声明。
+- `extract-pointer-v1`（`src/text-eval/extract-pointer.ts`）是 Phase 3A 的影子验证模块，默认 `disabled`，不接入 `text-run`/协议/CLI/计时。若未来启用，仅输入当前可见回答的机械编号行（不含题目、选项、隐藏思考、ID 或 gold），同模型、`temperature=0`、固定采样、`max_tokens=64`、非流式、无工具、`enable_thinking=false`、严格 JSON Schema `{"line": integer>=0}`；解析器拒绝额外字段、非整数、越界、`length`、工具或推理内容。验证器对完整原文重跑 R1，再对所选行做 R1 复核或严格等式右侧数值+`\text{单位}` 去字体壳后与公开选项全文唯一精确匹配；冲突、`invalid_format`、示例/撤回/否定/问句/围栏/空白/多义映射一律拒收，模型永远不生成新值。M064 在 R1 下仍是 `parse_error`，不因影子定位器计入有效。
 
 ### 3.3 五类互斥终态
 

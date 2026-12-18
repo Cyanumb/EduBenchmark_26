@@ -1,4 +1,4 @@
-/** Deterministic R1 recovery, R2 fragment extraction/verification and response analysis (text-recover-v5). */
+/** Deterministic R1 recovery, R2 fragment extraction/verification and response analysis (text-recover-v6). */
 
 import { isPlainObject, normalizeChoiceLabel, normalizeWidthTrim } from "./normalization.ts";
 import { SUBMIT_ANSWER_TOOL_NAME } from "./prompts.ts";
@@ -211,6 +211,14 @@ function parseChoiceSyntax(question: BlindQuestion, payload: string): ChoiceSynt
 		else unknown.push(normalizeWidthTrim(part));
 	}
 	if (unknown.length === 0 && keys.length > 0) return { kind: "keys", keys };
+	if (
+		question.question_type === "multiple_choice" &&
+		keys.length > 0 &&
+		!/(?:或者|或|\bor\b)/iu.test(trimmed) &&
+		unknown.every((token) => /^(?:和|与|及|and)$/iu.test(token))
+	) {
+		return { kind: "keys", keys };
+	}
 	if (/(?:或者|或|\bor\b|和|与|及|\band\b)/iu.test(trimmed)) {
 		return { kind: "ambiguous", detail: "ambiguous connector between choices" };
 	}
@@ -304,6 +312,377 @@ function parseFillArrayWithNumberLexemes(source: string): FillLexemeArrayResult 
 		return { ok: false };
 	}
 	return { ok: false };
+}
+
+type VisibleFillLexemeResult =
+	| {
+			readonly ok: true;
+			readonly values: readonly string[];
+			readonly numericUsed: boolean;
+			readonly texUsed: boolean;
+	  }
+	| { readonly ok: false };
+
+// Visible model responses sometimes contain TeX commands inside a JSON-looking string array. A single
+// backslash before a known TeX command is preserved lexically; valid JSON double-backslash escapes keep
+// their JSON meaning. Unknown escapes are rejected rather than guessed.
+const TEX_CONTROL_WORDS = new Set([
+	"alpha",
+	"aligned",
+	"angle",
+	"approx",
+	"arccos",
+	"arcsin",
+	"arctan",
+	"array",
+	"ast",
+	"asymp",
+	"bar",
+	"because",
+	"begin",
+	"beta",
+	"bf",
+	"bmatrix",
+	"bmod",
+	"bot",
+	"boxed",
+	"bullet",
+	"cap",
+	"cases",
+	"cdot",
+	"cdots",
+	"circ",
+	"cos",
+	"cot",
+	"csc",
+	"cup",
+	"dashv",
+	"ddots",
+	"dfrac",
+	"delta",
+	"Delta",
+	"diamond",
+	"div",
+	"dots",
+	"dotsb",
+	"dotsc",
+	"dotsi",
+	"dotsm",
+	"dotso",
+	"downarrow",
+	"ell",
+	"emptyset",
+	"em",
+	"end",
+	"equiv",
+	"exists",
+	"fbox",
+	"flat",
+	"forall",
+	"frac",
+	"gamma",
+	"Gamma",
+	"ge",
+	"geq",
+	"gg",
+	"gt",
+	"hat",
+	"hbar",
+	"hspace",
+	"in",
+	"infty",
+	"int",
+	"it",
+	"lambda",
+	"Lambda",
+	"langle",
+	"lceil",
+	"le",
+	"left",
+	"leftarrow",
+	"Leftarrow",
+	"leftrightarrow",
+	"Leftrightarrow",
+	"leq",
+	"lg",
+	"lim",
+	"limits",
+	"lfloor",
+	"ln",
+	"log",
+	"longleftarrow",
+	"Longleftarrow",
+	"longleftrightarrow",
+	"Longleftrightarrow",
+	"longrightarrow",
+	"Longrightarrow",
+	"lt",
+	"mapsto",
+	"mathbb",
+	"mathbf",
+	"mathcal",
+	"mathrm",
+	"mathsf",
+	"mathtt",
+	"max",
+	"mid",
+	"min",
+	"mod",
+	"mp",
+	"mu",
+	"nabla",
+	"natural",
+	"ne",
+	"neg",
+	"neq",
+	"ni",
+	"nolimits",
+	"not",
+	"notin",
+	"nu",
+	"odot",
+	"oint",
+	"omega",
+	"Omega",
+	"ominus",
+	"oplus",
+	"otimes",
+	"overline",
+	"partial",
+	"perp",
+	"phi",
+	"Phi",
+	"pi",
+	"Pi",
+	"pm",
+	"pmod",
+	"prime",
+	"prod",
+	"propto",
+	"psi",
+	"Psi",
+	"qquad",
+	"quad",
+	"rangle",
+	"rceil",
+	"rfloor",
+	"rho",
+	"right",
+	"rightarrow",
+	"Rightarrow",
+	"rm",
+	"root",
+	"sec",
+	"setminus",
+	"sharp",
+	"sigma",
+	"Sigma",
+	"sim",
+	"simeq",
+	"sin",
+	"sqcap",
+	"sqcup",
+	"sqrt",
+	"sqsubset",
+	"sqsubseteq",
+	"sqsupset",
+	"sqsupseteq",
+	"square",
+	"stackrel",
+	"star",
+	"subset",
+	"subseteq",
+	"subsetneq",
+	"succ",
+	"sum",
+	"sup",
+	"supset",
+	"supseteq",
+	"supsetneq",
+	"tan",
+	"tau",
+	"text",
+	"textbf",
+	"textit",
+	"textrm",
+	"textsf",
+	"texttt",
+	"tfrac",
+	"theta",
+	"Theta",
+	"tilde",
+	"times",
+	"to",
+	"top",
+	"triangle",
+	"triangleleft",
+	"triangleright",
+	"underbrace",
+	"underline",
+	"uparrow",
+	"uplus",
+	"varepsilon",
+	"varphi",
+	"vdots",
+	"vec",
+	"vee",
+	"varnothing",
+	"wedge",
+	"widehat",
+	"widetilde",
+	"wp",
+	"xi",
+	"Xi",
+	"zeta",
+	"Zeta",
+]);
+
+const TEX_SYMBOL_ESCAPES = new Set([",", ";", ":", "!", "{", "}", "%", "$", "_", "&", "#", " "]);
+
+/** Parses a visible fill-blank JSON array while keeping TeX commands and number lexemes verbatim. */
+function parseVisibleFillLexemes(source: string): VisibleFillLexemeResult {
+	let index = 0;
+	const length = source.length;
+	const skipWhitespace = (): void => {
+		while (index < length) {
+			const char = source[index];
+			if (char === " " || char === "\t" || char === "\n" || char === "\r") index++;
+			else break;
+		}
+	};
+	const parseStringToken = (): { readonly value: string; readonly texUsed: boolean } | null => {
+		if (source[index] !== '"') return null;
+		index++;
+		let value = "";
+		let texUsed = false;
+		while (index < length) {
+			const char = source[index];
+			if (char === '"') {
+				index++;
+				return { value, texUsed };
+			}
+			if (char === "\\") {
+				if (index + 1 >= length) return null;
+				const next = source[index + 1];
+				if (next === '"' || next === "\\" || next === "/") {
+					value += next;
+					index += 2;
+					continue;
+				}
+				let wordEnd = index + 1;
+				while (wordEnd < length && /[A-Za-z]/u.test(source[wordEnd])) wordEnd++;
+				const word = source.slice(index + 1, wordEnd);
+				if (TEX_CONTROL_WORDS.has(word)) {
+					value += `\\${word}`;
+					texUsed = true;
+					index = wordEnd;
+					continue;
+				}
+				if (next === "b") {
+					value += "\b";
+					index += 2;
+					continue;
+				}
+				if (next === "f") {
+					value += "\f";
+					index += 2;
+					continue;
+				}
+				if (next === "n") {
+					value += "\n";
+					index += 2;
+					continue;
+				}
+				if (next === "r") {
+					value += "\r";
+					index += 2;
+					continue;
+				}
+				if (next === "t") {
+					value += "\t";
+					index += 2;
+					continue;
+				}
+				if (next === "u") {
+					const hex = source.slice(index + 2, index + 6);
+					if (!/^[0-9a-fA-F]{4}$/u.test(hex)) return null;
+					value += String.fromCharCode(Number.parseInt(hex, 16));
+					index += 6;
+					continue;
+				}
+				if (TEX_SYMBOL_ESCAPES.has(next)) {
+					value += `\\${next}`;
+					texUsed = true;
+					index += 2;
+					continue;
+				}
+				return null;
+			}
+			if (source.charCodeAt(index) < 0x20) return null;
+			value += char;
+			index++;
+		}
+		return null;
+	};
+	const parseArrayBody = (): VisibleFillLexemeResult => {
+		skipWhitespace();
+		if (source[index] !== "[") return { ok: false };
+		index++;
+		skipWhitespace();
+		if (source[index] === "]") {
+			index++;
+			return { ok: true, values: [], numericUsed: false, texUsed: false };
+		}
+		const values: string[] = [];
+		let numericUsed = false;
+		let texUsed = false;
+		while (index < length) {
+			skipWhitespace();
+			if (source[index] === '"') {
+				const parsedString = parseStringToken();
+				if (parsedString === null) return { ok: false };
+				values.push(parsedString.value);
+				if (parsedString.texUsed) texUsed = true;
+			} else {
+				const match = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u.exec(source.slice(index));
+				if (!match) return { ok: false };
+				const token = match[0];
+				const next = source[index + token.length];
+				if (next !== undefined && !/[ \t\r\n,\]]/u.test(next)) return { ok: false };
+				if (!Number.isFinite(Number(token))) return { ok: false };
+				values.push(token);
+				numericUsed = true;
+				index += token.length;
+			}
+			skipWhitespace();
+			if (source[index] === ",") {
+				index++;
+				skipWhitespace();
+				if (source[index] === "]") return { ok: false };
+				continue;
+			}
+			if (source[index] === "]") {
+				index++;
+				skipWhitespace();
+				const rest = source.slice(index);
+				if (rest.length === 0 || rest === "." || rest === "。") {
+					return { ok: true, values, numericUsed, texUsed };
+				}
+				return { ok: false };
+			}
+			return { ok: false };
+		}
+		return { ok: false };
+	};
+	return parseArrayBody();
+}
+
+function stripPairedBold(text: string): string | null {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith("**") || !trimmed.endsWith("**") || trimmed.length <= 4) return null;
+	const inner = trimmed.slice(2, -2).trim();
+	if (inner.length === 0 || inner.includes("**")) return null;
+	return inner;
 }
 
 /** Parses a plain payload that consists only of real option keys or direct key lists. */
@@ -459,7 +838,7 @@ function combineCandidateResults(results: readonly CandidateResult[]): Candidate
 	return { kind: "parse_error", detail: "object declaration is not uniquely usable" };
 }
 
-const STANDARD_FENCE_LANGUAGE = /^[ \t]*```(?:json)?[ \t]*$/iu;
+const STANDARD_FENCE_LANGUAGE = /^[ \t]*```(?:json|text)?[ \t]*$/iu;
 const CLOSING_FENCE_LINE = /^[ \t]*```[ \t]*$/u;
 const FUSED_FENCE_OPEN = /^[ \t]*```(\[[^\r\n]*\])[ \t]*$/u;
 
@@ -510,50 +889,201 @@ function markerPayload(line: string): string | null {
 }
 
 const BOLD_MARKER_COLON =
-	/^[ \t]*\*\*((?:FINAL_ANSWER|最终答案|答案|Answer|Final[ \t]+Answer)[ \t]*[:：])[ \t]*\*\*[ \t]*(.*)$/iu;
+	/^[ \t]*\*\*((?:FINAL_ANSWER|Final[ \t]+Answer|最终答案|正确答案|正确选项|题目答案|答案选择|答案|Answer)[ \t]*[:：])[ \t]*\*\*[ \t]*(.*)$/iu;
 const BOLD_MARKER_LABEL =
-	/^[ \t]*\*\*((?:FINAL_ANSWER|最终答案|答案|Answer|Final[ \t]+Answer))[ \t]*\*\*[ \t]*[:：][ \t]*(.*)$/iu;
+	/^[ \t]*\*\*((?:FINAL_ANSWER|Final[ \t]+Answer|最终答案|正确答案|正确选项|题目答案|答案选择|答案|Answer))[ \t]*\*\*[ \t]*[:：][ \t]*(.*)$/iu;
+const FINAL_DECISION_STRICT =
+	/^[ \t]*\*\*(?:Final[ \t]+Decision|Correct[ \t]+Answer)\*\*[ \t]*[:：][ \t]*([A-Z](?:[.、．:：][ \t]*\S.*)?)$/u;
 const FROZEN_MARKER_LINE = /^[ \t]*(?:FINAL_ANSWER|最终答案)[ \t]*[:：][ \t]*(.*)$/iu;
 const FROZEN_MARKER_WEI = /^[ \t]*最终答案为[ \t]*(.*)$/iu;
 const FINAL_ANSWER_ALIAS_LINE = /^[ \t]*Final[ \t]+Answer[ \t]*[:：][ \t]*(.*)$/iu;
-const GENERIC_MARKER_LINE = /^[ \t]*(?:FINAL_ANSWER|最终答案|答案|Answer)[ \t]*(?:[:：]|为|是)[ \t]*(.*)$/iu;
+const GENERIC_MARKER_LINE =
+	/^[ \t]*(?:FINAL_ANSWER|最终答案|最终结论|正确答案|正确选项|题目答案|答案选择|答案|Answer)[ \t]*(?:[:：]|为[ \t]*[:：]?|是[ \t]*[:：]?)[ \t]*(.*)$/iu;
+const HEADER_ONLY_LINE =
+	/^[ \t]*(?:FINAL_ANSWER|Final[ \t]+(?:Answer|Decision)|Correct[ \t]+Answer|最终答案|最终结论|正确答案|正确选项|题目答案|答案选择|答案|Answer)[ \t]*[:：]?[ \t]*$/iu;
+const MARKER_START =
+	/^(?:\*\*)?(?:\\textbf\{FINAL_ANSWER\}|FINAL_ANSWER|Final[ \t]+(?:Answer|Decision)|Correct[ \t]+Answer|最终答案|最终结论|正确答案|正确选项|题目答案|答案选择|答案|Answer)/iu;
 
 type VisibleMarkerLine = {
-	readonly kind: "frozen" | "generic" | "alias";
+	readonly kind: "frozen" | "generic" | "alias" | "header";
 	readonly payload: string;
 	readonly wrapper: string | null;
 	readonly rule: string;
+	readonly extraRules: readonly string[];
 };
 
-function parseVisibleMarkerLine(line: string): VisibleMarkerLine | null {
-	const boldColon = BOLD_MARKER_COLON.exec(line);
-	if (boldColon) {
-		const payload = boldColon[2] ?? "";
-		if (/^[ \t]*\*/u.test(payload)) return null;
-		return { kind: "alias", payload: payload.trim(), wrapper: "bold_marker_colon", rule: "r1_visible_alias" };
-	}
-	const boldLabel = BOLD_MARKER_LABEL.exec(line);
-	if (boldLabel) {
-		const payload = boldLabel[2] ?? "";
-		if (/^[ \t]*\*/u.test(payload)) return null;
-		return { kind: "alias", payload: payload.trim(), wrapper: "bold_marker", rule: "r1_visible_alias" };
-	}
-	const frozen = FROZEN_MARKER_LINE.exec(line);
-	if (frozen) return { kind: "frozen", payload: (frozen[1] ?? "").trim(), wrapper: null, rule: "r1_content_marker" };
-	const frozenWei = FROZEN_MARKER_WEI.exec(line);
-	if (frozenWei)
-		return { kind: "frozen", payload: (frozenWei[1] ?? "").trim(), wrapper: null, rule: "r1_content_marker" };
-	const alias = FINAL_ANSWER_ALIAS_LINE.exec(line);
-	if (alias) return { kind: "alias", payload: (alias[1] ?? "").trim(), wrapper: null, rule: "r1_visible_alias" };
-	const generic = GENERIC_MARKER_LINE.exec(line);
-	if (generic) {
-		return { kind: "generic", payload: (generic[1] ?? "").trim(), wrapper: null, rule: "r1_generic_marker" };
-	}
-	return null;
+function peelNestedMarkerPayload(payload: string): string | null {
+	const trimmed = payload.trim();
+	if (trimmed.length === 0) return null;
+	const withoutBold = stripPairedBold(trimmed) ?? trimmed;
+	const match =
+		/^(?:FINAL_ANSWER|Final[ \t]+(?:Answer|Decision)|Correct[ \t]+Answer|最终答案|最终结论|正确答案|正确选项|题目答案|答案选择|答案|Answer)[ \t]*(?:[:：]|为[ \t]*[:：]?|是[ \t]*[:：]?)[ \t]*([\s\S]*)$/iu.exec(
+			withoutBold,
+		);
+	if (!match) return null;
+	const inner = (match[1] ?? "").trim();
+	return inner.length > 0 ? inner : null;
 }
 
-const CHOICE_SENTENCE_BEN_TI = /^[ \t]*本题选[ \t]*(.*)$/u;
-const CHOICE_SENTENCE_CORRECT = /^[ \t]*(?:因此[ \t]*(?:[，,][ \t]*)?)?正确答案(?:是|为)[ \t]*(.*)$/u;
+function parseVisibleMarkerLine(rawLine: string): VisibleMarkerLine | null {
+	let text = rawLine;
+	const decorations: string[] = [];
+	const heading = /^[ \t]*#{1,6}[ \t]+(.*)$/u.exec(text);
+	if (heading) {
+		text = heading[1];
+		decorations.push("markdown_heading");
+	}
+	const wholeBold = stripPairedBold(text);
+	if (wholeBold !== null) {
+		text = wholeBold;
+		decorations.push("bold_whole");
+	}
+	if (!MARKER_START.test(text.trim())) {
+		const echo = /^[ \t]*(?:最后一行输出|最后一行答案|提交答案)[ \t]*[:：]?[ \t]*(.*)$/u.exec(text);
+		if (!echo) return null;
+		const remainder = (echo[1] ?? "").trim();
+		if (remainder.length === 0 || !MARKER_START.test(remainder)) return null;
+		text = remainder;
+		decorations.push("echo_prefix");
+		const innerBold = stripPairedBold(text);
+		if (innerBold !== null) {
+			text = innerBold;
+			decorations.push("bold_whole");
+		}
+	}
+	const line = text.trim();
+	let marker: VisibleMarkerLine | null = null;
+	const texShell = /^\\textbf\{FINAL_ANSWER\}[ \t]*(?:[:：][ \t]*)?(.*)$/u.exec(line);
+	if (texShell) {
+		marker = {
+			kind: "frozen",
+			payload: (texShell[1] ?? "").trim(),
+			wrapper: "texlabel",
+			rule: "r1_content_marker",
+			extraRules: ["r1_texlabel"],
+		};
+	}
+	if (!marker) {
+		const boldColon = BOLD_MARKER_COLON.exec(line);
+		if (boldColon) {
+			const payload = boldColon[2] ?? "";
+			if (/^[ \t]*\*/u.test(payload)) return null;
+			marker = {
+				kind: "alias",
+				payload: payload.trim(),
+				wrapper: "bold_marker_colon",
+				rule: "r1_visible_alias",
+				extraRules: [],
+			};
+		}
+	}
+	if (!marker) {
+		const boldLabel = BOLD_MARKER_LABEL.exec(line);
+		if (boldLabel) {
+			const payload = boldLabel[2] ?? "";
+			if (/^[ \t]*\*/u.test(payload)) return null;
+			marker = {
+				kind: "alias",
+				payload: payload.trim(),
+				wrapper: "bold_marker",
+				rule: "r1_visible_alias",
+				extraRules: [],
+			};
+		}
+	}
+	if (!marker) {
+		const strictDecision = FINAL_DECISION_STRICT.exec(line);
+		if (strictDecision) {
+			marker = {
+				kind: "alias",
+				payload: (strictDecision[1] ?? "").trim(),
+				wrapper: "bold_marker_decision",
+				rule: "r1_visible_alias",
+				extraRules: [],
+			};
+		}
+	}
+	if (!marker) {
+		const frozen = FROZEN_MARKER_LINE.exec(line);
+		if (frozen) {
+			marker = {
+				kind: "frozen",
+				payload: (frozen[1] ?? "").trim(),
+				wrapper: null,
+				rule: "r1_content_marker",
+				extraRules: [],
+			};
+		}
+	}
+	if (!marker) {
+		const frozenWei = FROZEN_MARKER_WEI.exec(line);
+		if (frozenWei) {
+			marker = {
+				kind: "frozen",
+				payload: (frozenWei[1] ?? "").trim(),
+				wrapper: null,
+				rule: "r1_content_marker",
+				extraRules: [],
+			};
+		}
+	}
+	if (!marker) {
+		const alias = FINAL_ANSWER_ALIAS_LINE.exec(line);
+		if (alias) {
+			marker = {
+				kind: "alias",
+				payload: (alias[1] ?? "").trim(),
+				wrapper: null,
+				rule: "r1_visible_alias",
+				extraRules: [],
+			};
+		}
+	}
+	if (!marker) {
+		const generic = GENERIC_MARKER_LINE.exec(line);
+		if (generic) {
+			marker = {
+				kind: "generic",
+				payload: (generic[1] ?? "").trim(),
+				wrapper: null,
+				rule: "r1_generic_marker",
+				extraRules: [],
+			};
+		}
+	}
+	if (!marker && HEADER_ONLY_LINE.test(line)) {
+		marker = {
+			kind: "header",
+			payload: "",
+			wrapper: decorations.length > 0 ? decorations.join("+") : null,
+			rule: "r1_header",
+			extraRules: [],
+		};
+	}
+	if (!marker) return null;
+	if (marker.payload.length === 0 && /^[ \t]*#{1,6}[ \t]+\*\*/u.test(rawLine)) return null;
+	const nested = peelNestedMarkerPayload(marker.payload);
+	let payload = marker.payload;
+	const extraRules = [...marker.extraRules];
+	if (nested !== null) {
+		payload = nested;
+		extraRules.push("r1_nested_marker");
+	}
+	for (const decoration of decorations) extraRules.push(`r1_${decoration}`);
+	let wrapper = marker.wrapper;
+	if (wrapper === null && decorations.length > 0) wrapper = decorations.join("+");
+	if (nested !== null && wrapper === null) wrapper = "nested_marker";
+	return {
+		...marker,
+		payload,
+		wrapper,
+		extraRules: [...new Set(extraRules)],
+	};
+}
+
+const CHOICE_SENTENCE_BEN_TI = /^[ \t]*本题选(?:择)?[ \t]*[:：]?[ \t]*(.*)$/u;
+const CHOICE_SENTENCE_CORRECT =
+	/^[ \t]*(?:(?:因此|故)[ \t]*(?:[，,][ \t]*)?)?(?:本题的?|这道题的?|题目(?:的)?)?(?:正确(?:的)?(?:选项|答案)|正确答案|正确选项)(?:[ \t]*(?:是|为)[ \t]*[:：]?|[ \t]*[:：])[ \t]*(.*)$/u;
 
 function choiceSentencePayload(line: string): string | null {
 	const benTi = CHOICE_SENTENCE_BEN_TI.exec(line);
@@ -715,6 +1245,11 @@ const TRAILING_FUNCTION_WORDS = new Set([
 function looksLikeCompleteFillValue(text: string): boolean {
 	if (text.length === 0 || text.length > 160) return false;
 	if (/[\r\n]/u.test(text)) return false;
+	if (/^\$+\s*$/u.test(text)) return false;
+	if (text.startsWith("$$") && !text.endsWith("$$")) return false;
+	if (/[?？]/u.test(text)) return false;
+	if (/。[ \t]*[^ \t\r\n]/u.test(text)) return false;
+	if (/[；;]/u.test(text)) return false;
 	if (ACKNOWLEDGEMENT.test(text)) return false;
 	if (isAbstentionExpression(text)) return false;
 	if (FILL_DERIVATION_CUE.test(text)) return false;
@@ -760,6 +1295,29 @@ type DetailedEvaluation = {
 	readonly extraRules: readonly string[];
 };
 
+type ChoiceLexeme = { readonly candidate: string; readonly extraRules: readonly string[] };
+
+function normalizeChoiceLexeme(payload: string): ChoiceLexeme {
+	const extraRules: string[] = [];
+	let candidate = payload.trim();
+	for (let pass = 0; pass < 4; pass++) {
+		const normalized = normalizeWidthTrim(candidate);
+		if (!/[\r\n]/u.test(candidate) && /[.。．]$/u.test(normalized)) {
+			candidate = normalized.slice(0, -1).trim();
+			if (!extraRules.includes("r1_choice_punctuation")) extraRules.push("r1_choice_punctuation");
+			continue;
+		}
+		const bold = stripPairedBold(candidate);
+		if (bold !== null) {
+			candidate = bold;
+			if (!extraRules.includes("r1_bold_key")) extraRules.push("r1_bold_key");
+			continue;
+		}
+		break;
+	}
+	return { candidate: normalizeWidthTrim(candidate), extraRules };
+}
+
 function evaluateChoicePayloadDetailed(question: BlindQuestion, stripped: string): DetailedEvaluation {
 	const bracketPseudo = /^\[.*\]$/su.test(stripped);
 	if (bracketPseudo) return { result: parseChoiceFragment(question, stripped), extraRules: [] };
@@ -769,45 +1327,32 @@ function evaluateChoicePayloadDetailed(question: BlindQuestion, stripped: string
 			extraRules: [],
 		};
 	}
-	const normalized = normalizeWidthTrim(stripped);
-	if (!/[\r\n]/u.test(stripped) && /[.。]$/u.test(normalized)) {
-		const keys = parseDirectChoiceKeys(question, normalized.slice(0, -1));
-		if (keys && keys.length > 0) {
-			return {
-				result: evalKeysAsChoice(question, keys, stripped),
-				extraRules: ["r1_choice_punctuation"],
-			};
-		}
-	}
-	const syntax = parseChoiceSyntax(question, stripped);
+	const normalized = normalizeChoiceLexeme(stripped);
+	const syntax = parseChoiceSyntax(question, normalized.candidate);
 	if (syntax.kind === "keys") {
-		return { result: evalKeysAsChoice(question, syntax.keys, stripped), extraRules: [] };
+		return { result: evalKeysAsChoice(question, syntax.keys, stripped), extraRules: normalized.extraRules };
 	}
 	if (syntax.kind === "blank") {
-		return { result: { kind: "missing_prediction", detail: "blank choice marker" }, extraRules: [] };
+		return {
+			result: { kind: "missing_prediction", detail: "blank choice marker" },
+			extraRules: normalized.extraRules,
+		};
 	}
 	if (syntax.kind === "invalid") {
-		return { result: { kind: "invalid_format", detail: syntax.detail, raw: stripped }, extraRules: [] };
+		return {
+			result: { kind: "invalid_format", detail: syntax.detail, raw: stripped },
+			extraRules: normalized.extraRules,
+		};
 	}
 	if (syntax.kind === "ambiguous") {
-		return { result: { kind: "parse_error", detail: syntax.detail }, extraRules: [] };
-	}
-	if (!/[\r\n]/u.test(stripped) && /[.。]$/u.test(normalized)) {
-		const candidate = normalized.slice(0, -1);
-		const strippedSyntax = parseChoiceSyntax(question, candidate);
-		if (strippedSyntax.kind === "invalid") {
-			return {
-				result: { kind: "invalid_format", detail: strippedSyntax.detail, raw: stripped },
-				extraRules: ["r1_choice_punctuation"],
-			};
-		}
-		if (strippedSyntax.kind === "ambiguous") {
-			return { result: { kind: "parse_error", detail: strippedSyntax.detail }, extraRules: [] };
-		}
+		return {
+			result: { kind: "parse_error", detail: syntax.detail },
+			extraRules: normalized.extraRules,
+		};
 	}
 	return {
 		result: { kind: "parse_error", detail: "choice marker payload is not a clear label answer" },
-		extraRules: [],
+		extraRules: normalized.extraRules,
 	};
 }
 
@@ -819,20 +1364,38 @@ function evaluateDeclaredPayloadDetailed(question: BlindQuestion, payload: strin
 	if (isAbstentionExpression(stripped)) {
 		return { result: { kind: "missing_prediction", detail: "explicit abstention" }, extraRules: [] };
 	}
-	const parsed = tryParseJson(stripped);
-	if (parsed.ok) {
-		if (question.question_type === "fill_blank" && Array.isArray(parsed.value) && stripped.trim().startsWith("[")) {
-			const lexemes = parseFillArrayWithNumberLexemes(stripped);
-			if (lexemes.ok && lexemes.numericUsed) {
-				return {
-					result: evalFillValue(lexemes.values),
-					extraRules: ["r1_numeric_lexeme"],
-				};
-			}
+	if (question.question_type === "fill_blank" && stripped.trim().startsWith("[")) {
+		const lexemes = parseVisibleFillLexemes(stripped.trim());
+		if (lexemes.ok) {
+			const extraRules: string[] = [];
+			if (lexemes.numericUsed) extraRules.push("r1_numeric_lexeme");
+			if (lexemes.texUsed) extraRules.push("r1_tex_lexeme");
+			return { result: evalFillValue(lexemes.values), extraRules };
 		}
-		return { result: evalJsonValue(question, parsed.value, stripped), extraRules: [] };
+	}
+	const trimmed = stripped.trim();
+	const withoutPeriod =
+		/[.。]$/u.test(trimmed) && /[\]}]$/u.test(trimmed.slice(0, -1).trimEnd())
+			? trimmed.slice(0, -1).trimEnd()
+			: trimmed;
+	const parsed = tryParseJson(withoutPeriod);
+	if (parsed.ok) {
+		const extraRules = withoutPeriod !== trimmed ? ["r1_json_sentence_period"] : [];
+		return { result: evalJsonValue(question, parsed.value, withoutPeriod), extraRules };
 	}
 	if (question.question_type === "fill_blank") {
+		const scalar = /^\[([^[\]{}",，;；\r\n]+)\]$/u.exec(trimmed);
+		if (scalar) {
+			const inner = scalar[1].trim();
+			if (
+				inner.length > 0 &&
+				/[+\-*/=<>^_]/u.test(inner) &&
+				looksLikeCompleteFillValue(inner) &&
+				!isAbstentionExpression(inner)
+			) {
+				return { result: evalFillValue(inner), extraRules: ["r1_scalar_bracket"] };
+			}
+		}
 		if (/^[[\]{}"]/u.test(stripped) || /[\r\n]/u.test(payload)) {
 			return {
 				result: { kind: "parse_error", detail: "broken fill_blank declaration", truncated: true },
@@ -1173,44 +1736,91 @@ function scanTerminalRegion(lines: readonly SourceLine[], includeBareJson: boole
 	return { blocks: terminal, bareJson };
 }
 
+function evaluateFenceInnerLine(question: BlindQuestion, line: string): DetailedEvaluation {
+	const marker = parseVisibleMarkerLine(line);
+	if (marker) {
+		if (marker.payload.length === 0) {
+			return { result: { kind: "missing_prediction", detail: "empty answer marker" }, extraRules: [] };
+		}
+		const evaluated = evaluateDeclaredPayloadDetailed(question, marker.payload);
+		return {
+			result: evaluated.result,
+			extraRules: [marker.rule, ...marker.extraRules, ...evaluated.extraRules],
+		};
+	}
+	const bare = parseBareJsonLine(line);
+	if (bare) {
+		const raw = bare.value;
+		if (typeof raw === "string" && !isTrustedJsonStringDeclaration(raw)) {
+			return {
+				result: { kind: "parse_error", detail: "terminal fence content is not an answer value" },
+				extraRules: [],
+			};
+		}
+		const result = isPlainObject(raw)
+			? combineCandidateResults(evaluateObjectDeclaration(question, raw))
+			: evalJsonValue(question, raw, bare.rawText);
+		return { result, extraRules: ["r1_content_json"] };
+	}
+	const evaluated = evaluateDeclaredPayloadDetailed(question, line);
+	return { result: evaluated.result, extraRules: ["r1_terminal_fence", ...evaluated.extraRules] };
+}
+
+function combineFenceLineEvaluations(results: readonly DetailedEvaluation[]): DetailedEvaluation {
+	const rules = [...new Set(results.flatMap((result) => result.extraRules))];
+	if (results.length === 0) {
+		return { result: { kind: "parse_error", detail: "empty terminal fence" }, extraRules: rules };
+	}
+	const valid = results.filter(
+		(result): result is DetailedEvaluation & { result: Extract<CandidateResult, { kind: "valid" }> } =>
+			result.result.kind === "valid",
+	);
+	if (valid.length === results.length) {
+		const canonical = new Set(valid.map((result) => canonicalKeyOf(result.result)));
+		if (canonical.size === 1) return { result: valid[0].result, extraRules: rules };
+		return { result: { kind: "conflict", detail: "terminal fence declarations disagree" }, extraRules: rules };
+	}
+	if (valid.length > 0) {
+		return {
+			result: { kind: "parse_error", detail: "terminal fence mixes valid and malformed declarations" },
+			extraRules: rules,
+		};
+	}
+	const invalid = results.find((result) => result.result.kind === "invalid_format");
+	if (invalid) return { result: invalid.result, extraRules: rules };
+	const conflict = results.find((result) => result.result.kind === "conflict");
+	if (conflict) return { result: conflict.result, extraRules: rules };
+	const parseError = results.find((result) => result.result.kind === "parse_error");
+	if (parseError) return { result: parseError.result, extraRules: rules };
+	return { result: results[0].result, extraRules: rules };
+}
+
 function evaluateChoiceSentencePayload(question: BlindQuestion, payload: string): DetailedEvaluation | null {
 	if (payload.length === 0) {
 		return { result: { kind: "missing_prediction", detail: "empty choice sentence" }, extraRules: [] };
 	}
-	const normalized = normalizeWidthTrim(payload);
-	if (/[.。]$/u.test(normalized)) {
-		const direct = parseDirectChoiceKeys(question, normalized.slice(0, -1));
-		if (direct && direct.length > 0) {
-			return {
-				result: evalKeysAsChoice(question, direct, payload),
-				extraRules: ["r1_choice_punctuation"],
-			};
-		}
-	}
-	const syntax = parseChoiceSyntax(question, payload);
+	const normalized = normalizeChoiceLexeme(payload);
+	const syntax = parseChoiceSyntax(question, normalized.candidate);
 	if (syntax.kind === "keys") {
-		return { result: evalKeysAsChoice(question, syntax.keys, payload), extraRules: [] };
+		return { result: evalKeysAsChoice(question, syntax.keys, payload), extraRules: normalized.extraRules };
 	}
 	if (syntax.kind === "invalid") {
-		return { result: { kind: "invalid_format", detail: syntax.detail, raw: payload }, extraRules: [] };
-	}
-	if (syntax.kind === "ambiguous") {
-		return { result: { kind: "parse_error", detail: syntax.detail }, extraRules: [] };
-	}
-	if (syntax.kind === "blank") {
-		return { result: { kind: "missing_prediction", detail: "blank choice sentence" }, extraRules: [] };
-	}
-	if (!/[.。]$/u.test(normalized)) return null;
-	const candidate = normalized.slice(0, -1);
-	const strippedSyntax = parseChoiceSyntax(question, candidate);
-	if (strippedSyntax.kind === "invalid") {
 		return {
-			result: { kind: "invalid_format", detail: strippedSyntax.detail, raw: payload },
-			extraRules: ["r1_choice_punctuation"],
+			result: { kind: "invalid_format", detail: syntax.detail, raw: payload },
+			extraRules: normalized.extraRules,
 		};
 	}
-	if (strippedSyntax.kind === "ambiguous") {
-		return { result: { kind: "parse_error", detail: strippedSyntax.detail }, extraRules: [] };
+	if (syntax.kind === "ambiguous") {
+		return {
+			result: { kind: "parse_error", detail: syntax.detail },
+			extraRules: normalized.extraRules,
+		};
+	}
+	if (syntax.kind === "blank") {
+		return {
+			result: { kind: "missing_prediction", detail: "blank choice sentence" },
+			extraRules: normalized.extraRules,
+		};
 	}
 	return null;
 }
@@ -1245,6 +1855,40 @@ function hasMalformedFallbackSyntax(content: string): boolean {
 	return false;
 }
 
+function choiceProseSuffix(line: string): string | null {
+	const trimmed = line.trim();
+	if (/[?？]/u.test(trimmed)) return null;
+	if (/(?:不是|并非|不能|无法|不一定|不确定|如果|若|假设|可能|也许|大概|似乎|或者|还是|而非|而不是)/u.test(trimmed)) {
+		return null;
+	}
+	const match =
+		/(?:^|[，,。；;：:])\s*对应选项\s*(?:为|是)?\s*(\*{0,2})([A-Z](?:\s*[、,，]\s*[A-Z])*)\1\s*[。.!！]?$/u.exec(
+			trimmed,
+		);
+	return match ? (match[2] ?? null) : null;
+}
+
+function choiceTailPayload(line: string): string | null {
+	const match = /^(?:算了[，,]?[ \t]*)?就选[ \t]*([A-Z](?:[、,，]?[ \t]*[A-Z])*)[.。]?$/u.exec(line.trim());
+	return match ? (match[1] ?? null) : null;
+}
+
+function evaluateFillProseArraySuffix(line: string): DetailedEvaluation | null {
+	const trimmed = line.trim();
+	if (!/(?:空位顺序|按空位)/u.test(trimmed)) return null;
+	if (/[?？]|(?:不是|并非|不能|无法|不一定|不确定|如果|若|假设|可能|也许|或者|而非|而不是)/u.test(trimmed)) {
+		return null;
+	}
+	const match = /答案为[ \t]*[:：][ \t]*`?(\[[^\]\r\n]*\])`?[。.]?$/u.exec(trimmed);
+	if (!match) return null;
+	const lexemes = parseVisibleFillLexemes(match[1] ?? "");
+	if (!lexemes.ok) return null;
+	const extraRules = ["r1_prose_array_suffix"];
+	if (lexemes.numericUsed) extraRules.push("r1_numeric_lexeme");
+	if (lexemes.texUsed) extraRules.push("r1_tex_lexeme");
+	return { result: evalFillValue(lexemes.values), extraRules };
+}
+
 function analyzeContent(question: BlindQuestion, content: string): ContentAnalysis {
 	const declarations: Declaration[] = [];
 	const seenSpans = new Set<string>();
@@ -1267,9 +1911,25 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 			emptyMarkerIndexes.push(index);
 			continue;
 		}
+		if (
+			marker.rule === "r1_content_marker" &&
+			/^[ \t]*最终答案为/u.test(lines[index].text) &&
+			/。[ \t]*\S/u.test(marker.payload)
+		) {
+			// Inline prose "最终答案为 X。..." is a sentence, not a formal submission marker.
+			continue;
+		}
 		const evaluated = evaluateDeclaredPayloadDetailed(question, marker.payload);
+		if (
+			/[?？]/u.test(marker.payload) &&
+			evaluated.result.kind !== "valid" &&
+			evaluated.result.kind !== "needs_reformat"
+		) {
+			// Interrogative/uncertain marker lines are reasoning commentary, not a submission declaration.
+			continue;
+		}
 		pushDeclaration(declarations, seenSpans, {
-			rules: [marker.rule, ...evaluated.extraRules],
+			rules: [marker.rule, ...marker.extraRules, ...evaluated.extraRules],
 			result: evaluated.result,
 			channel: marker.kind === "alias" ? "visible_alias" : "content_marker",
 			wrapper: marker.wrapper,
@@ -1326,31 +1986,12 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 			.split(/\r?\n/u)
 			.map((line) => line.trim())
 			.filter((line) => line.length > 0);
-		if (block.kind === "standard" && innerNonEmpty.length === 1) {
-			const marker = parseVisibleMarkerLine(innerNonEmpty[0]);
-			if (marker) {
-				const evaluated =
-					marker.payload.length === 0
-						? {
-								result: { kind: "missing_prediction", detail: "empty answer marker" } as CandidateResult,
-								extraRules: [],
-							}
-						: evaluateDeclaredPayloadDetailed(question, marker.payload);
-				pushDeclaration(declarations, seenSpans, {
-					rules: [marker.rule, ...evaluated.extraRules],
-					result: evaluated.result,
-					channel: "terminal_fence",
-					wrapper: "standard_fence",
-					line: block.open + 2,
-					span: { start: block.start, end: block.end },
-				});
-				continue;
-			}
-		}
 		let result: CandidateResult;
 		let extraRules: readonly string[] = [];
+		let blockRules: readonly string[] = [];
 		if (block.kind === "fused") {
 			const parsed = tryParseJson(block.inner.trim());
+			blockRules = ["r1_terminal_fence"];
 			if (!parsed.ok || !Array.isArray(parsed.value)) {
 				result = { kind: "parse_error", detail: "terminal fence is not a valid JSON array" };
 			} else {
@@ -1358,24 +1999,52 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 				result = evaluated.result;
 				extraRules = evaluated.extraRules;
 			}
-		} else {
-			const parsed = tryParseJson(block.inner.trim());
-			if (!parsed.ok) {
-				result = { kind: "parse_error", detail: "terminal fence content is not valid JSON" };
-			} else if (isJsonDeclarationValue(parsed.value)) {
-				const evaluated = evaluateDeclaredPayloadDetailed(question, block.inner.trim());
-				result = evaluated.result;
-				extraRules = evaluated.extraRules;
+		} else if (innerNonEmpty.length === 0) {
+			blockRules = ["r1_terminal_fence"];
+			result = { kind: "parse_error", detail: "empty terminal fence" };
+		} else if (innerNonEmpty.length === 1) {
+			const marker = parseVisibleMarkerLine(innerNonEmpty[0]);
+			if (marker) {
+				if (marker.payload.length === 0) {
+					result = { kind: "missing_prediction", detail: "empty answer marker" };
+					extraRules = marker.extraRules;
+				} else {
+					const evaluated = evaluateDeclaredPayloadDetailed(question, marker.payload);
+					result = evaluated.result;
+					extraRules = [...marker.extraRules, ...evaluated.extraRules];
+				}
+				blockRules = [marker.rule];
 			} else {
-				result = { kind: "parse_error", detail: "terminal fence content is not an answer value" };
+				const parsed = tryParseJson(block.inner.trim());
+				if (parsed.ok) {
+					blockRules = ["r1_content_json"];
+					if (isJsonDeclarationValue(parsed.value)) {
+						const evaluated = evaluateDeclaredPayloadDetailed(question, block.inner.trim());
+						result = evaluated.result;
+						extraRules = evaluated.extraRules;
+					} else {
+						result = { kind: "parse_error", detail: "terminal fence content is not an answer value" };
+					}
+				} else {
+					blockRules = ["r1_terminal_fence"];
+					const evaluated = evaluateDeclaredPayloadDetailed(question, innerNonEmpty[0]);
+					result = evaluated.result;
+					extraRules = evaluated.extraRules;
+				}
 			}
+		} else {
+			const evaluations = innerNonEmpty.map((line) => evaluateFenceInnerLine(question, line));
+			const combined = combineFenceLineEvaluations(evaluations);
+			result = combined.result;
+			extraRules = combined.extraRules;
+			blockRules = ["r1_terminal_fence"];
 		}
 		pushDeclaration(declarations, seenSpans, {
-			rules: [block.kind === "fused" ? "r1_terminal_fence" : "r1_content_json", ...extraRules],
+			rules: [...blockRules, ...extraRules],
 			result,
 			channel: "terminal_fence",
 			wrapper: block.kind === "fused" ? "fused_fence" : "standard_fence",
-			line: block.open + 1,
+			line: block.kind === "fused" ? block.open + 1 : block.open + 2,
 			span: { start: block.start, end: block.end },
 		});
 	}
@@ -1407,6 +2076,123 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 			}
 		}
 	}
+	// Single-line triple-backtick wrapping of a complete JSON array at the end of the response.
+	const singleLineFence = /^[ \t]*```(?:json|text)?[ \t]*(\[[^\r\n]*\])[ \t]*```[ \t]*$/iu.exec(lines[lastIndex].text);
+	if (singleLineFence) {
+		const evaluated = evaluateDeclaredPayloadDetailed(question, singleLineFence[1] ?? "");
+		pushDeclaration(declarations, seenSpans, {
+			rules: ["r1_terminal_fence", ...evaluated.extraRules],
+			result: evaluated.result,
+			channel: "terminal_fence",
+			wrapper: "single_line_fence",
+			line: lastIndex + 1,
+			span: { start: lines[lastIndex].start, end: lines[lastIndex].end },
+		});
+	}
+
+	// Deterministic prose suffixes and standalone final-line keys.
+	const lastText = lines[lastIndex].text.trim();
+	if (question.question_type !== "fill_blank") {
+		const proseKeys = choiceProseSuffix(lastText);
+		if (proseKeys !== null) {
+			const keys = parseDirectChoiceKeys(question, proseKeys);
+			if (keys && keys.length > 0) {
+				pushDeclaration(declarations, seenSpans, {
+					rules: ["r1_visible_alias", "r1_prose_choice_suffix"],
+					result: evalKeysAsChoice(question, keys, lastText),
+					channel: "choice_sentence",
+					wrapper: "prose_suffix",
+					line: lastIndex + 1,
+					span: { start: lines[lastIndex].start, end: lines[lastIndex].end },
+				});
+			}
+		}
+		const tailKeys = choiceTailPayload(lastText);
+		if (tailKeys !== null) {
+			const keys = parseDirectChoiceKeys(question, tailKeys);
+			if (keys && keys.length > 0) {
+				pushDeclaration(declarations, seenSpans, {
+					rules: ["r1_visible_alias", "r1_choice_sentence_tail"],
+					result: evalKeysAsChoice(question, keys, lastText),
+					channel: "choice_sentence",
+					wrapper: "choice_tail",
+					line: lastIndex + 1,
+					span: { start: lines[lastIndex].start, end: lines[lastIndex].end },
+				});
+			}
+		}
+		const standaloneParagraph = lastIndex === 0 || lines[lastIndex - 1].text.trim().length === 0;
+		if (standaloneParagraph && !parsedMarkers.has(lastIndex)) {
+			const lastSyntax = parseChoiceSyntax(question, lastText);
+			if (lastSyntax.kind === "keys") {
+				pushDeclaration(declarations, seenSpans, {
+					rules: [lastIndex === 0 ? "r1_standalone" : "r1_standalone_last_key"],
+					result: evalKeysAsChoice(question, lastSyntax.keys, lastText),
+					channel: lastIndex === 0 ? "standalone" : "last_line",
+					wrapper: null,
+					line: lastIndex + 1,
+					span: { start: lines[lastIndex].start, end: lines[lastIndex].end },
+				});
+			}
+		}
+	} else {
+		const proseArray = evaluateFillProseArraySuffix(lastText);
+		if (proseArray) {
+			pushDeclaration(declarations, seenSpans, {
+				rules: proseArray.extraRules,
+				result: proseArray.result,
+				channel: "prose_suffix",
+				wrapper: "prose_array_suffix",
+				line: lastIndex + 1,
+				span: { start: lines[lastIndex].start, end: lines[lastIndex].end },
+			});
+		}
+	}
+
+	// Cross-line headings consume only the immediately following complete answer block.
+	for (const emptyIndex of emptyMarkerIndexes) {
+		const marker = parsedMarkers.get(emptyIndex);
+		if (!marker) continue;
+		let next = emptyIndex + 1;
+		while (next < lines.length) {
+			if (lines[next].text.trim().length === 0) {
+				next++;
+				continue;
+			}
+			if (parsedMarkers.get(next)?.payload.length === 0) {
+				next++;
+				continue;
+			}
+			break;
+		}
+		if (next >= lines.length) continue;
+		const nextMarker = parsedMarkers.get(next);
+		if (nextMarker && nextMarker.payload.length > 0) continue;
+		if (/^[ \t]*```/u.test(lines[next].text)) continue;
+		if (declarations.some((declaration) => declaration.line === next + 1)) continue;
+		const payloadText = lines[next].text.trim();
+		if (next !== lastIndex) {
+			// A non-terminal heading is only a declaration when its adjacent line is itself an
+			// unambiguous choice-key answer; prose, display math and prose conclusions stay wrappers.
+			if (question.question_type === "fill_blank") continue;
+			if (!/^(?:\*{0,2})[A-Za-z](?:[.、．:：][ \t]*[^\r\n]+)?(?:\*{0,2})$/u.test(payloadText)) continue;
+		}
+		const evaluated = evaluateDeclaredPayloadDetailed(question, payloadText);
+		if (evaluated.result.kind !== "valid" && evaluated.result.kind !== "needs_reformat") {
+			continue;
+		}
+		const reason = localUntrustedVisibleReason(lines, emptyIndex);
+		const rules = [...new Set([marker.rule, "r1_header_payload", ...marker.extraRules, ...evaluated.extraRules])];
+		pushDeclaration(declarations, seenSpans, {
+			rules: reason ? [...rules, "r1_untrusted_context"] : rules,
+			result: reason ? { kind: "parse_error", detail: reason } : evaluated.result,
+			channel: marker.kind === "alias" || marker.kind === "header" ? "visible_alias" : "content_marker",
+			wrapper: "header_payload",
+			line: next + 1,
+			span: { start: lines[next].start, end: lines[next].end },
+		});
+	}
+
 	if (declarations.length === 0 && emptyMarkerIndexes.length > 0) {
 		const firstEmpty = emptyMarkerIndexes[0];
 		const onlyEmptyMarkers = lines.every(
@@ -1415,7 +2201,7 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 		const marker = parsedMarkers.get(firstEmpty);
 		if (marker) {
 			pushDeclaration(declarations, seenSpans, {
-				rules: [marker.rule],
+				rules: [marker.rule, ...marker.extraRules],
 				result: onlyEmptyMarkers
 					? { kind: "missing_prediction", detail: "empty answer marker" }
 					: { kind: "parse_error", detail: "malformed empty visible answer submission" },
@@ -1435,7 +2221,7 @@ function analyzeContent(question: BlindQuestion, content: string): ContentAnalys
 			const marker = parsedMarkers.get(emptyIndex);
 			if (!marker) continue;
 			pushDeclaration(declarations, seenSpans, {
-				rules: [marker.rule],
+				rules: [marker.rule, ...marker.extraRules],
 				result: { kind: "parse_error", detail: "empty answer marker is not a heading before a submission" },
 				channel: marker.kind === "alias" ? "visible_alias" : "content_marker",
 				wrapper: marker.wrapper,
@@ -1625,13 +2411,13 @@ function analyzeReasoning(question: BlindQuestion, reasoning: string): RecoveryO
 		if (visible && visible.kind === "alias" && visible.payload.length > 0) {
 			const evaluated = evaluateDeclaredPayloadDetailed(question, visible.payload);
 			aliasDeclarations.push({
-				source: visible.rule,
+				source: [visible.rule, ...visible.extraRules].join("+"),
 				result: evaluated.result,
 				channel: "reasoning_alias",
 				wrapper: visible.wrapper,
 				line: index + 1,
 				span: null,
-				rules: [visible.rule, ...evaluated.extraRules],
+				rules: [visible.rule, ...visible.extraRules, ...evaluated.extraRules],
 			});
 		}
 	}

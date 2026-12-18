@@ -15,7 +15,7 @@ import type {
 export const PREDICTIONS_PROTOCOL_VERSION = "text-predictions-v1";
 export const RUN_PROTOCOL_VERSION = "text-run-v2";
 export const PROMPT_VERSION = "text-prompt-v3";
-export const RECOVERY_VERSION = "text-recover-v5";
+export const RECOVERY_VERSION = "text-recover-v6";
 export const MAX_REQUESTS_PER_QUESTION = 3;
 export const SEED_MODE = "sha256-id-v1" as const;
 export const SUBMIT_ANSWER_TOOL_NAME = "submit_answer";
