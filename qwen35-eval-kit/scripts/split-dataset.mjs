@@ -91,8 +91,15 @@ function assertSourceRow(record, index) {
 			throw new Error(`${location}: single_choice answers must contain exactly one option key`);
 		}
 	}
-	if ("answer_text" in record && record.answer_text !== null && typeof record.answer_text !== "string") {
-		throw new Error(`${location}: field "answer_text" must be a string or null when present`);
+	if ("answer_text" in record) {
+		const answerText = record.answer_text;
+		const answerTextValid =
+			answerText === null ||
+			typeof answerText === "string" ||
+			(Array.isArray(answerText) && answerText.every((item) => typeof item === "string"));
+		if (!answerTextValid) {
+			throw new Error(`${location}: field "answer_text" must be a string, an array of strings, or null when present`);
+		}
 	}
 }
 
@@ -124,7 +131,9 @@ export function buildGoldRow(record) {
 		subject: record.subject,
 		answers: [...record.answers],
 	};
-	if ("answer_text" in record) row.answer_text = record.answer_text;
+	if ("answer_text" in record) {
+		row.answer_text = Array.isArray(record.answer_text) ? [...record.answer_text] : record.answer_text;
+	}
 	return row;
 }
 

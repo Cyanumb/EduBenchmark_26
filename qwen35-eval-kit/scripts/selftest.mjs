@@ -181,7 +181,8 @@ async function main() {
 			question_type: ["single_choice", "multiple_choice", "fill_blank"][index],
 			choices: index === 2 ? {} : { A: "甲", B: "乙", C: "丙" },
 			answers: index === 0 ? ["B"] : index === 1 ? ["A", "C"] : ["SYNTHETIC_FILL_SECRET_A", "SYNTHETIC_FILL_SECRET_B"],
-			answer_text: `SYNTHETIC_ANSWER_TEXT_${index}`,
+			answer_text:
+				index === 1 ? [`SYNTHETIC_ANSWER_TEXT_${index}_A`, `SYNTHETIC_ANSWER_TEXT_${index}_B`] : `SYNTHETIC_ANSWER_TEXT_${index}`,
 			extra_note: "ignored extra field",
 		}));
 		const tinySource = join(tmp, "tiny_source.json");
@@ -214,6 +215,22 @@ async function main() {
 			);
 			check("split.blind_no_answer_text", !blindBytes.toString("utf8").includes("SYNTHETIC_"));
 			check("split.gold_has_answers", goldRows[0].answers[0] === "B" && goldRows[1].answers.length === 2 && goldRows[2].answers.length === 2);
+			check(
+				"split.gold_answer_text_string",
+				goldRows[0].answer_text === "SYNTHETIC_ANSWER_TEXT_0" && goldRows[2].answer_text === "SYNTHETIC_ANSWER_TEXT_2",
+			);
+			check(
+				"split.gold_answer_text_array",
+				Array.isArray(goldRows[1].answer_text) &&
+					goldRows[1].answer_text.length === 2 &&
+					goldRows[1].answer_text[0] === "SYNTHETIC_ANSWER_TEXT_1_A" &&
+					goldRows[1].answer_text[1] === "SYNTHETIC_ANSWER_TEXT_1_B",
+			);
+			check("split.blind_omits_answer_text_array", blindRows.every((row) => !Object.hasOwn(row, "answer_text")));
+			check(
+				"split.gold_answer_text_null",
+				splitDataset([{ ...sourceRows[0], answer_text: null }], "dev").gold[0].answer_text === null,
+			);
 			check("split.summary_distribution", summary.blind.distribution.single_choice === 1 && summary.blind.distribution.multiple_choice === 1 && summary.blind.distribution.fill_blank === 1);
 		}
 		const badSplit = node([SPLIT_SCRIPT, "--source", tinySource, "--split", "test", "--blind-out", join(tmp, "bad_blind.json"), "--gold-out", join(tmp, "bad_gold.json")]);
@@ -251,6 +268,21 @@ async function main() {
 			fillChoicesRejected = /fill_blank/u.test(String(error.message));
 		}
 		check("split.rejects_fill_blank_choices", fillChoicesRejected);
+		const badAnswerTextCases = [
+			["scalar", 123],
+			["object", { value: "x" }],
+			["array_mixed", ["ok", 1]],
+			["array_nested", [["A"]]],
+		];
+		for (const [name, badValue] of badAnswerTextCases) {
+			let rejected = false;
+			try {
+				splitDataset([{ ...sourceRows[0], answer_text: badValue }], "dev");
+			} catch (error) {
+				rejected = /answer_text/u.test(String(error.message));
+			}
+			check(`split.rejects_answer_text_${name}`, rejected);
+		}
 
 		// ---- 3. check-props ----
 		const fakeModelName = "Fake-Qwen3.5-4B-Q4_K_M.gguf";
@@ -716,6 +748,95 @@ async function main() {
 			await stopMockServer(mockEmpty.child);
 		}
 
+		// ---- 4a. sealed-run repeat: plan consistency and receipt verification failures ----
+		const sealedRunsDir = join(tmp, "sealed-runs");
+		const sealedRunId = "selftest-sealed-repeat";
+		const sealedBaseArgs = [
+			RUNNER_SCRIPT,
+			"run",
+			"--preset",
+			"qwen3.5-2b",
+			"--gpu",
+			"24",
+			"--thinking",
+			"off",
+			"--split",
+			"dev",
+			"--blind",
+			devBlindPath,
+			"--model-file",
+			fakeModel,
+			"--llama-server",
+			fakeServer,
+			"--runs-dir",
+			sealedRunsDir,
+			"--run-id",
+			sealedRunId,
+		];
+		const sealedDry = node([...sealedBaseArgs, "--dry-run"]);
+		check("runner.sealed_fixture_dry_run_exit", sealedDry.status === 0, sealedDry.stderr);
+		if (sealedDry.status === 0) {
+			const sealedPlan = JSON.parse(sealedDry.stdout);
+			const savedPlanPath = join(sealedRunsDir, sealedRunId, "orchestrator", "plan.json");
+			const sealedClientDir = join(sealedRunsDir, sealedRunId, "client", `run-${sealedRunId}`);
+			const sealedReceiptPath = join(sealedRunsDir, sealedRunId, "receipt", "seal-receipt.json");
+			mkdirSync(dirname(savedPlanPath), { recursive: true });
+			mkdirSync(sealedClientDir, { recursive: true });
+			mkdirSync(dirname(sealedReceiptPath), { recursive: true });
+			writeFileSync(savedPlanPath, `${JSON.stringify(sealedPlan, null, 2)}\n`, "utf8");
+			writeFileSync(join(sealedClientDir, "seal.json"), '{"seal_version":"text-seal-v1","corrupt":true}\n', "utf8");
+			writeFileSync(sealedReceiptPath, '{"receipt_version":"text-seal-receipt-v1","corrupt":true}\n', "utf8");
+			const modeMismatch = node([...sealedBaseArgs, "--thinking", "high"]);
+			check(
+				"runner.sealed_rejects_thinking_mismatch",
+				modeMismatch.status !== 0 &&
+					/different plan/u.test(modeMismatch.stderr) &&
+					/thinking/u.test(modeMismatch.stderr) &&
+					!`${modeMismatch.stdout}${modeMismatch.stderr}`.includes('"ok": true'),
+				modeMismatch.stderr,
+			);
+			const otherModel = join(tmp, "other-model", "Fake-Qwen3.5-2B-Q4_K_M.gguf");
+			mkdirSync(dirname(otherModel), { recursive: true });
+			writeFileSync(otherModel, "OTHER-SYNTHETIC-MODEL-BYTES".repeat(16), "utf8");
+			const modelMismatchArgs = [...sealedBaseArgs];
+			modelMismatchArgs[modelMismatchArgs.indexOf("--model-file") + 1] = otherModel;
+			const modelMismatch = node(modelMismatchArgs);
+			check(
+				"runner.sealed_rejects_model_mismatch",
+				modelMismatch.status !== 0 &&
+					/model\.(?:file|sha256)/u.test(modelMismatch.stderr) &&
+					!`${modelMismatch.stdout}${modelMismatch.stderr}`.includes('"ok": true'),
+				modelMismatch.stderr,
+			);
+			const corruptReceipt = node(sealedBaseArgs);
+			check(
+				"runner.sealed_corrupt_receipt_rejected",
+				corruptReceipt.status !== 0 &&
+					/seal receipt verification failed/u.test(corruptReceipt.stderr) &&
+					!`${corruptReceipt.stdout}${corruptReceipt.stderr}`.includes('"ok": true'),
+				`stdout=${corruptReceipt.stdout}\nstderr=${corruptReceipt.stderr}`,
+			);
+			rmSync(sealedReceiptPath, { force: true });
+			const missingReceipt = node(sealedBaseArgs);
+			check(
+				"runner.sealed_missing_receipt_rejected",
+				missingReceipt.status !== 0 &&
+					/receipt is missing/u.test(missingReceipt.stderr) &&
+					!`${missingReceipt.stdout}${missingReceipt.stderr}`.includes('"ok": true'),
+				missingReceipt.stderr,
+			);
+			rmSync(savedPlanPath, { force: true });
+			writeFileSync(sealedReceiptPath, "{}\n", "utf8");
+			const missingPlan = node(sealedBaseArgs);
+			check(
+				"runner.sealed_missing_plan_rejected",
+				missingPlan.status !== 0 &&
+					/saved plan is missing/u.test(missingPlan.stderr) &&
+					!`${missingPlan.stdout}${missingPlan.stderr}`.includes('"ok": true'),
+				missingPlan.stderr,
+			);
+		}
+
 		// ---- 5. package whitelist predicates ----
 		const allowedPaths = [
 			"pi-1.6.0/packages/edubench/src/text-eval/cli.ts",
@@ -727,6 +848,7 @@ async function main() {
 			"qwen35-eval-kit/AGENT_DELIVERY_README.md",
 		];
 		check("package.allows_whitelist", allowedPaths.every((relPath) => isSelectedPath(relPath)));
+		check("package.rejects_legacy_doc", !isSelectedPath("pi-1.6.0/packages/edubench/docs/text-blind-evaluation.md"));
 		const forbiddenPaths = [
 			"EduBench_Math.zip",
 			"EduBench_Math.zip.sha256",

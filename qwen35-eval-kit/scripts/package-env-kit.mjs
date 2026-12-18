@@ -31,6 +31,10 @@ const KIT_LAYOUT_ROOT = resolve(SCRIPT_DIR, "..", "..");
 const DEFAULT_OUT_DIR = resolve(KIT_LAYOUT_ROOT, "..", "qwen35-eval-kit-dist");
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 
+// Legacy documentation stays in the source repository only: it contains a machine-specific
+// absolute path and stale pre-v7 sampling/CLI instructions that do not apply to this kit.
+const EXCLUDED_PI_PATHS = new Set(["pi-1.6.0/packages/edubench/docs/text-blind-evaluation.md"]);
+
 const ALLOWED_PI_PATTERNS = [
 	/^pi-1\.6\.0\/(?:.+\/)?\.gitignore$/u,
 	/^pi-1\.6\.0\/\.gitattributes$/u,
@@ -64,6 +68,7 @@ const FORBIDDEN_PATTERN_TEXT = [
 ];
 
 export function isAllowedPiPath(relPath) {
+	if (EXCLUDED_PI_PATHS.has(relPath)) return false;
 	return ALLOWED_PI_PATTERNS.some((pattern) => pattern.test(relPath));
 }
 

@@ -893,18 +893,25 @@ function compareSavedPlan(saved, current) {
 	const mismatches = [];
 	const pairs = [
 		["run_id", saved.run_id, current.run_id],
+		["model.file", saved.model?.file, current.model.file],
 		["model.sha256", saved.model?.sha256, current.model.sha256],
 		["model.id", saved.model?.id, current.model.id],
 		["model.version", saved.model?.version, current.model.version],
+		["model.alias", saved.model?.alias, current.model.alias],
+		["preset.key", saved.preset?.key ?? null, current.preset?.key ?? null],
 		["blind.sha256", saved.blind?.sha256, current.blind.sha256],
 		["split", saved.split, current.split],
 		["thinking", saved.thinking, current.thinking],
 		["server.parallel", saved.server?.parallel, current.server.parallel],
 		["server.ctx_per_slot", saved.server?.ctx_per_slot, current.server.ctx_per_slot],
 		["server.max_tokens", saved.server?.max_tokens, current.server.max_tokens],
+		["server.batch_size", saved.server?.batch_size, current.server.batch_size],
+		["server.ubatch_size", saved.server?.ubatch_size, current.server.ubatch_size],
+		["server.n_gpu_layers", saved.server?.n_gpu_layers, current.server.n_gpu_layers],
 		["server.base_url", saved.server?.base_url, current.server.base_url],
 		["server.timeout_ms", saved.server?.timeout_ms, current.server.timeout_ms],
 		["server.retry_backoff_ms", saved.server?.retry_backoff_ms, current.server.retry_backoff_ms],
+		["sampling.id", saved.sampling?.id, current.sampling.id],
 		["sampling.temperature", saved.sampling?.temperature, current.sampling.temperature],
 		["sampling.top_p", saved.sampling?.top_p, current.sampling.top_p],
 		["sampling.top_k", saved.sampling?.top_k, current.sampling.top_k],
@@ -987,6 +994,29 @@ function sealAndVerify(plan) {
 	};
 }
 
+function verifySealedRun(plan) {
+	const result = spawnSync(process.execPath, [VERIFY_RECEIPT_SCRIPT, "--run-dir", plan.run_dir, "--receipt", plan.paths.receipt], {
+		cwd: PI_ROOT,
+		encoding: "utf8",
+	});
+	if (result.error) throw new Error(`seal receipt verification failed to start: ${result.error.message}`);
+	const stdout = (result.stdout ?? "").trim();
+	const stderr = (result.stderr ?? "").trim();
+	if (result.status !== 0) {
+		throw new Error(`seal receipt verification failed (exit ${String(result.status)}): ${stderr || stdout || "no output"}`);
+	}
+	let verification;
+	try {
+		verification = JSON.parse(stdout);
+	} catch {
+		throw new Error(`seal receipt verification returned invalid JSON: ${stdout.slice(0, 200)}`);
+	}
+	if (verification === null || typeof verification !== "object" || verification.ok !== true) {
+		throw new Error(`seal receipt verification did not return ok:true: ${stdout.slice(0, 300)}`);
+	}
+	return verification;
+}
+
 async function commandRun(plan, values, command) {
 	if (values.flags.has("dry-run")) {
 		const output = JSON.parse(JSON.stringify(plan));
@@ -995,14 +1025,65 @@ async function commandRun(plan, values, command) {
 		return;
 	}
 	const planPath = plan.paths.orchestrator_plan;
-	if (existsSync(join(plan.run_dir, "seal.json")) && existsSync(plan.paths.receipt)) {
-		const verification = JSON.parse(
-			spawnSync(process.execPath, [VERIFY_RECEIPT_SCRIPT, "--run-dir", plan.run_dir, "--receipt", plan.paths.receipt], {
-				cwd: PI_ROOT,
-				encoding: "utf8",
-			}).stdout || "{}",
+	const sealPath = join(plan.run_dir, "seal.json");
+	const receiptExists = existsSync(plan.paths.receipt);
+	const sealExists = existsSync(sealPath);
+	if (sealExists || receiptExists) {
+		if (!sealExists) {
+			throw new Error(`cannot repeat sealed run ${plan.run_id}: seal.json is missing while receipt exists: ${plan.paths.receipt}`);
+		}
+		if (!receiptExists) {
+			throw new Error(`cannot repeat sealed run ${plan.run_id}: receipt is missing: ${plan.paths.receipt}`);
+		}
+		if (!existsSync(planPath)) {
+			throw new Error(`cannot repeat sealed run ${plan.run_id}: saved plan is missing: ${planPath}`);
+		}
+		const prior = readJson(planPath);
+		const mismatches = compareSavedPlan(prior, plan);
+		if (mismatches.length > 0) {
+			throw new Error(`cannot repeat sealed run ${plan.run_id} with a different plan:\n${mismatches.join("\n")}`);
+		}
+		const verification = verifySealedRun(plan);
+		let sealed;
+		try {
+			sealed = readJson(sealPath);
+		} catch (error) {
+			throw new Error(`cannot read sealed run ${plan.run_id} seal.json: ${error.message}`);
+		}
+		const sealedMismatches = [];
+		const identityPairs = [
+			["seal.run_id", sealed.run_id, plan.run_id],
+			["seal.split", sealed.split, plan.split],
+			["seal.model_sha256", sealed.model_sha256, plan.model.sha256],
+			["seal.dataset_sha256", sealed.dataset_sha256, plan.blind.sha256],
+			["verification.run_id", verification.run_id, plan.run_id],
+			["verification.split", verification.split, plan.split],
+			["verification.model_sha256", verification.model_sha256, plan.model.sha256],
+			["verification.seal_sha256", verification.seal_sha256, sha256Hex(readFileSync(sealPath))],
+		];
+		for (const [name, left, right] of identityPairs) {
+			if (left !== right) sealedMismatches.push(`${name}: sealed=${String(left)} current=${String(right)}`);
+		}
+		if (sealedMismatches.length > 0) {
+			throw new Error(`sealed run ${plan.run_id} does not match the current plan:\n${sealedMismatches.join("\n")}`);
+		}
+		console.log(
+			JSON.stringify(
+				{
+					ok: true,
+					already_sealed: true,
+					run_id: plan.run_id,
+					run_dir: plan.run_dir,
+					split: plan.split,
+					thinking: plan.thinking,
+					model_sha256: plan.model.sha256,
+					blind_sha256: plan.blind.sha256,
+					verification,
+				},
+				null,
+				2,
+			),
 		);
-		console.log(JSON.stringify({ ok: true, already_sealed: true, run_id: plan.run_id, run_dir: plan.run_dir, verification }, null, 2));
 		return;
 	}
 	mkdirSync(join(plan.run_root, "server"), { recursive: true });

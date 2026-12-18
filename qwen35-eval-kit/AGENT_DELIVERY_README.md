@@ -11,20 +11,21 @@
 
 ## 0. 交付物与目录结构
 
-获取方式二选一：
+**获取方式与适用范围（不要混用）**
 
-- **GitHub 仓库分支（推荐，绑定真实 commit）**：`https://github.com/ELECORE7/EduBenchmark_26`，分支 `feat/qwen35-eval-env`。
-  ```bash
-  git clone -b feat/qwen35-eval-env https://github.com/ELECORE7/EduBenchmark_26.git edubench-qwen35
-  ```
-- **独立离线包**：`edubench-qwen35-eval-kit-<shortsha>.tar.gz` + 同名 `.sha256` sidecar。解包后即为一个可直接运行的 `<KIT>` 目录：
+- **严格盲测环境 / 正式评测机：只使用独立离线包** `edubench-qwen35-eval-kit-<shortsha>.tar.gz` + 同名 `.sha256` sidecar。包内只含严格白名单核心源码、`qwen35-eval-kit/` 与一个**本地单提交 git 快照**（使 `--split test` 的代码提交绑定与 clean-worktree 检查开箱可用），**不含题库、gold、权重或运行日志**。解包后即为可直接运行的 `<KIT>`：
   ```bash
   sha256sum -c edubench-qwen35-eval-kit-<shortsha>.tar.gz.sha256
   tar -xzf edubench-qwen35-eval-kit-<shortsha>.tar.gz
   ```
-  独立包内已包含严格的 `pi-1.6.0/` 核心源码、`qwen35-eval-kit/` 与一个**本地单提交 git 快照**（使 `--split test` 的代码提交绑定与 clean-worktree 检查开箱可用）。这个快照 commit 是“交付包指纹”，不是上游完整历史。
+  这个快照 commit 是“交付包指纹”，不是上游完整历史。
+- **完整 GitHub 仓库克隆：仅限开发 / 维护用途**（改代码、提 PR、维护脚本与重新打包 `package-env-kit.mjs`）。仓库 `https://github.com/ELECORE7/EduBenchmark_26` 的上游历史与其它分支包含旧题库/答案库（如 `EduBench_Math.zip`、旧训练数据等），**严禁把完整克隆作为盲测机交付物或带入严格盲测环境**。开发机克隆：
+  ```bash
+  git clone -b feat/qwen35-eval-env https://github.com/ELECORE7/EduBenchmark_26.git edubench-qwen35
+  ```
+  正式盲测机只接收独立交付包；需要开发排查时在开发机另开副本，不要把开发仓库同步进盲测环境。
 
-下文把解包目录或仓库克隆目录统一记作 `$KIT`（该目录下直接包含 `pi-1.6.0/` 和 `qwen35-eval-kit/`）：
+下文把独立包解压目录或开发机仓库克隆根目录统一记作 `$KIT`（该目录下直接包含 `pi-1.6.0/` 和 `qwen35-eval-kit/`；盲测机应当只有独立包）：
 
 ```text
 <KIT>/
@@ -137,6 +138,8 @@
 
 预设文件：`qwen35-eval-kit/configs/qwen35_family_presets.json`。下表为 **Q4_K_M + 每槽 16,384 上下文 + `max_tokens=12288` + q8_0 KV + Flash Attention on + 非 unified KV** 下的起步建议，不是性能承诺；**任何档位都必须先看 `nvidia-smi`、真实 `/props` 与首轮 preflight/dev 实测**。
 
+> **实测提示（Qwen3.5-2B，llama.cpp b11669，本地 Off 选档）**：同配置 100 题主测块中，`--parallel 2` 的有效率由 `np=1` 的 98/100 降至 89–91/100。Qwen3.5 混合架构在提高并发前，请先用 100 题做有效率核验，不要只按吞吐外推。
+
 | 模型 | Q4_K_M 权重估算 | 8GB | 16GB | 24GB | 48GB | 80GB | 请求超时建议 |
 |---|---:|---|---|---|---|---|---:|
 | Qwen3.5 0.8B | ~0.55 GiB | np=8 推荐 | np=8 推荐 | np=16 推荐 | np=16 推荐 | np=16 推荐 | 180 s |
@@ -189,7 +192,7 @@ node "$KIT/qwen35-eval-kit/scripts/run-qwen35-eval.mjs" run \
 ## 5. 从官方题库安全拆盲 / 金标
 
 `split-dataset.mjs` 输入 JSON 数组（UTF-8），每题至少包含：
-`id, school_stage, grade, subject, question_type, question, choices, answers`，可选 `answer_text`。
+`id, school_stage, grade, subject, question_type, question, choices, answers`，可选 `answer_text`（字符串、字符串数组或 `null`，只原样写入离线 gold，绝不进入 blind）。
 - `question_type` 只允许 `single_choice` / `multiple_choice` / `fill_blank`；
 - 选择题 `choices` 键必须是单个大写 ASCII 字母（至少 2 个选项）；`answers` 必须是选项键（单选恰好 1 个，多选 ≥1 且不重复）；
 - 填空题 `choices` 必须为 `{}`；`answers` 为按空位顺序的非空字符串数组；
@@ -336,7 +339,7 @@ $RUNS/<run-id>/
 
 - 中断（Ctrl+C、SSH 断开、进程被杀、服务异常）后：**重新执行完全相同的命令**（相同 `--run-id`、`--runs-dir`、模型、盲题、`--parallel`、`--ctx-per-slot`、采样、`--max-tokens`、超时等）。运行器检测到已有 `client/run-<run-id>` 会自动附加 `--resume`，只调度未终结题；已终态题（含异常）不重发，每题 3 次请求预算不重置。
 - 续跑时 `llama-server` 可以冷重启：`/props` 的 `media_marker` 变化不影响稳定身份哈希；但模型/别名/槽位/上下文/模板/采样默认或 `backend_build` 改变会被拒绝。种子与协议严格绑定。
-- 已封卷的 run 再次执行 `run` 会直接报告 `already_sealed` 并退出 0，不会重复推理。
+- 已封卷的 run 再次执行相同 `run` 命令时，运行器会核对当前计划（模型、模式、数据集、采样与并发等参数）与保存的计划及 `seal.json` 一致，并执行 `verify-seal-receipt.mjs` 且检查退出码：只有完全一致且验签通过才报告 `already_sealed` 并退出 0；计划不符、收据/封卷损坏或缺失一律非零失败，不会重复推理也不会返回假成功。
 - 查看状态：`run-qwen35-eval.mjs status --runs-dir "$RUNS" --run-id <id>`。
 - 手工停自有服务：`run-qwen35-eval.mjs stop-server --runs-dir "$RUNS" --run-id <id>`（会核对 `owner.json` 的 PID、命令行与端口，拒绝误杀；只有确认原客户端已退出且自有服务仍占端口时才停）。**SSH 断线时不要直接杀服务**：先确认客户端是否仍在运行。
 
@@ -401,9 +404,13 @@ External 模式下运行器不会启动/停止你的服务；它仍会校验 pro
 `score` 只读本地 run 目录、本地 gold 与盲题，不联网、不启动模型、不修改证据。
 
 ```bash
-# Linux：离线评分（gold 只在本地；Off/High 各评一次）
+# Linux：离线评分（gold 只在本地；Off/High 各评一次，再比较）
 node "$KIT/qwen35-eval-kit/scripts/text-cli-entry.mjs" score \
   --run-dir "$RUNS/qwen35-2b-off-test10k/client/run-qwen35-2b-off-test10k" \
+  --gold "$RUNS/data/gold/test_gold.json" \
+  --out-dir "$RUNS/predictions"
+node "$KIT/qwen35-eval-kit/scripts/text-cli-entry.mjs" score \
+  --run-dir "$RUNS/qwen35-2b-high-test10k/client/run-qwen35-2b-high-test10k" \
   --gold "$RUNS/data/gold/test_gold.json" \
   --out-dir "$RUNS/predictions"
 
@@ -418,6 +425,10 @@ PowerShell：
 ```powershell
 node "$Kit\qwen35-eval-kit\scripts\text-cli-entry.mjs" score `
   --run-dir "$Runs\qwen35-2b-off-test10k\client\run-qwen35-2b-off-test10k" `
+  --gold "$Runs\data\gold\test_gold.json" `
+  --out-dir "$Runs\predictions"
+node "$Kit\qwen35-eval-kit\scripts\text-cli-entry.mjs" score `
+  --run-dir "$Runs\qwen35-2b-high-test10k\client\run-qwen35-2b-high-test10k" `
   --gold "$Runs\data\gold\test_gold.json" `
   --out-dir "$Runs\predictions"
 
@@ -445,7 +456,7 @@ node "$Kit\qwen35-eval-kit\scripts\text-cli-entry.mjs" compare-predictions `
 - **越界/格式异常不是“模型不会答”**：基础提示词刻意不强制死板格式；`text-recover-v7` 先做 R1 确定性恢复（跨行标题、`最终答案：`/`FINAL_ANSWER:`、粗体、围栏、复述前缀、TeX 词素填空），必要时 R2 极短修复、R3 截断重推。冲突/示例/撤回/否定等不可信声明会被拒收为 `parse_error`，不要手工“帮模型改答案”。
 - **空输出/截断**：`finish_reason=length` 计入异常/diagnose，不会静默翻倍预算或重发第四次；正式预算 `max_tokens=12288` 保持不变。High 的思考会耗预算，请预留足够上下文与超时。
 - **Windows 环境**：`packages/edubench/bin/edubench` 是 bash 启动器，Windows 请统一用 `node qwen35-eval-kit/scripts/text-cli-entry.mjs` 或 `run-qwen35-eval.mjs`；Windows 可能没有 `sha256sum`，用 `Get-FileHash -Algorithm SHA256`，PowerShell 示例不要使用尖括号占位。
-- **Git 卫生**：正式 `test` 要求代码 commit + clean worktree；`node_modules` 已由 `pi-1.6.0/.gitignore` 忽略；`runs` 必须放在仓库外（默认 `../qwen35-runs`）。独立包内 `.git` 是快照，**不要删除**。不要提交模型、gold、日志或任何运行产物。
+- **Git 卫生**：正式 `test` 要求代码 commit + clean worktree；`node_modules` 已由 `pi-1.6.0/.gitignore` 忽略；`runs` 必须放在仓库外（默认 `../qwen35-runs`）。独立包内 `.git` 是快照，**不要删除**。不要提交模型、gold、日志或任何运行产物。**完整仓库克隆只在开发机使用；盲测机只放独立包**（上游历史含旧题库/答案数据）。
 - **盲测/评分隔离**：`split-dataset.mjs` 只输出 7 字段 blind；`text-run`/`run`/`preflight` 不接受 `--gold`；评分只在最后离线进行。永远不要用 Test gold 调提示词、恢复规则或评分口径。
 - **构建指纹**：`--backend-build` 必须等于 `/props build_info`；不同服务器/平台构建可能不同，由 `check-props`/运行器自动读取当前真实 `build_info`，不要照抄另一台主机的构建串。
 
@@ -478,7 +489,7 @@ node "$Kit\qwen35-eval-kit\scripts\text-cli-entry.mjs" compare-predictions `
   ```
   输出 `edubench-qwen35-eval-kit-<source-commit-12>.tar.gz`、同名 `.sha256` 与一份 `AGENT_DELIVERY_README.md`。
 - 打包脚本只取**严格白名单**：
-  - `pi-1.6.0/packages/edubench/**`、workspace `package.json`/`package-lock.json`、构建/检查配置与必要 `.gitignore`/`.gitattributes`；
+  - `pi-1.6.0/packages/edubench/**`（旧文档 `pi-1.6.0/packages/edubench/docs/text-blind-evaluation.md` 因含本机绝对路径和旧版采样/完整 CLI 示例，已从独立包白名单排除，仅保留在开发仓库）、workspace `package.json`/`package-lock.json`、构建/检查配置与必要 `.gitignore`/`.gitattributes`；
   - `qwen35-eval-kit/**`；
   - 必须排除 `EduBench_Math.zip*`、`smoke-16*`、`data/gold`、`data/blind/test_blind.json`、`*.gguf`、`node_modules/`、`logs/`、`runs/`、`export/`、`dist/`、`evidence/`、`edubench-env/`、`HISTORY-RECONSTRUCTION.md`、`*.tar.gz`/`*.zip`、`.git/`（源仓库的）等；
   - 所有文本统一 LF；超过 5 MiB 或非 UTF-8/二进制直接拒绝；
@@ -490,7 +501,7 @@ node "$Kit\qwen35-eval-kit\scripts\text-cli-entry.mjs" compare-predictions `
   cd edubench-qwen35-eval-kit-<shortsha>
   node qwen35-eval-kit/scripts/selftest.mjs
   cd pi-1.6.0 && npm ci --ignore-scripts
-  node ../../node_modules/vitest/dist/cli.js --run packages/edubench/test/text-blind.test.ts packages/edubench/test/text-recovery.test.ts packages/edubench/test/text-scoring.test.ts packages/edubench/test/text-run.test.ts packages/edubench/test/text-cli.test.ts packages/edubench/test/text-phase2e.test.ts packages/edubench/test/text-phase2f.test.ts packages/edubench/test/text-phase2g.test.ts packages/edubench/test/text-phase2g2.test.ts packages/edubench/test/text-phase3a.test.ts packages/edubench/test/text-phase3b.test.ts
+  node node_modules/vitest/dist/cli.js --run packages/edubench/test/text-blind.test.ts packages/edubench/test/text-recovery.test.ts packages/edubench/test/text-scoring.test.ts packages/edubench/test/text-run.test.ts packages/edubench/test/text-cli.test.ts packages/edubench/test/text-phase2e.test.ts packages/edubench/test/text-phase2f.test.ts packages/edubench/test/text-phase2g.test.ts packages/edubench/test/text-phase2g2.test.ts packages/edubench/test/text-phase3a.test.ts packages/edubench/test/text-phase3b.test.ts
   ```
   （vitest 命令在解包目录的 `pi-1.6.0/` 内运行；如只验证脚本，可先跑 `selftest.mjs`，它不读真实数据、gold 或模型。）
 
@@ -528,14 +539,19 @@ node "$KIT/qwen35-eval-kit/scripts/run-qwen35-eval.mjs" run --preset qwen3.5-2b 
   --blind "$RUNS/data/blind/test_blind.json" --model-file "$MODEL" --llama-server "$LLAMA_SERVER" \
   --runs-dir "$RUNS" --run-id qwen35-2b-high-test10k
 
-# 5) 封卷收据复核
+# 5) 封卷收据复核（Off / High 各一次）
 node "$KIT/qwen35-eval-kit/scripts/verify-seal-receipt.mjs" \
   --run-dir "$RUNS/qwen35-2b-off-test10k/client/run-qwen35-2b-off-test10k" \
   --receipt "$RUNS/qwen35-2b-off-test10k/receipt/seal-receipt.json"
+node "$KIT/qwen35-eval-kit/scripts/verify-seal-receipt.mjs" \
+  --run-dir "$RUNS/qwen35-2b-high-test10k/client/run-qwen35-2b-high-test10k" \
+  --receipt "$RUNS/qwen35-2b-high-test10k/receipt/seal-receipt.json"
 
-# 6) 离线评分 + 共同有效样本比较（gold 只在本地）
+# 6) 离线评分（Off / High 各一次，gold 只在本地）+ 共同有效样本比较
 node "$KIT/qwen35-eval-kit/scripts/text-cli-entry.mjs" score \
   --run-dir "$RUNS/qwen35-2b-off-test10k/client/run-qwen35-2b-off-test10k" --gold "$GOLD" --out-dir "$RUNS/predictions"
+node "$KIT/qwen35-eval-kit/scripts/text-cli-entry.mjs" score \
+  --run-dir "$RUNS/qwen35-2b-high-test10k/client/run-qwen35-2b-high-test10k" --gold "$GOLD" --out-dir "$RUNS/predictions"
 node "$KIT/qwen35-eval-kit/scripts/text-cli-entry.mjs" compare-predictions \
   --base "$RUNS/predictions/Predictions_qwen3.5-2b_qwen35-2b-off-test10k.json" \
   --target "$RUNS/predictions/Predictions_qwen3.5-2b_qwen35-2b-high-test10k.json" \
