@@ -31,7 +31,12 @@ const [command, ...args] = process.argv.slice(2);
 if (command === undefined || command === "--help" || command === "-h" || args.includes("--help")) {
 	process.stdout.write(help);
 	process.exitCode = 0;
-} else if (command === "text-run" || command === "seal-run" || command === "score" || command === "compare-predictions") {
+} else if (
+	command === "text-run" ||
+	command === "seal-run" ||
+	command === "score" ||
+	command === "compare-predictions"
+) {
 	process.exitCode = await runTextCommand(command, args);
 } else {
 	console.error(`Unknown command ${command}. Run with --help for the text-only commands.`);
