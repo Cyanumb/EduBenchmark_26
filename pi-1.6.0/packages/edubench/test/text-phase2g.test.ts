@@ -32,9 +32,9 @@ afterEach(async () => {
 	await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
-describe("Phase 2G text-recover-v6 visible aliases and formatting", () => {
+describe("Phase 2G text-recover-v7 visible aliases and formatting", () => {
 	test("uses the new recovery version and rejects runs bound to the old v4 version", () => {
-		expect(RECOVERY_VERSION).toBe("text-recover-v6");
+		expect(RECOVERY_VERSION).toBe("text-recover-v7");
 		const blind = parseBlindDataset(JSON.stringify([single]), { split: "dev" });
 		const decoding: DecodingConfig = {
 			temperature: 1.0,
@@ -61,8 +61,8 @@ describe("Phase 2G text-recover-v6 visible aliases and formatting", () => {
 			retryBackoffMs: 0,
 			timeoutMs: 5000,
 		});
-		expect(protocol.recovery_version).toBe("text-recover-v6");
-		expect(validateProtocol(protocol).recovery_version).toBe("text-recover-v6");
+		expect(protocol.recovery_version).toBe("text-recover-v7");
+		expect(validateProtocol(protocol).recovery_version).toBe("text-recover-v7");
 		expect(() => validateProtocol({ ...protocol, recovery_version: "text-recover-v4" })).toThrow(
 			/Unsupported recovery_version/,
 		);

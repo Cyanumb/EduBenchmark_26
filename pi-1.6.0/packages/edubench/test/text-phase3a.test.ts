@@ -45,9 +45,9 @@ function completion(content: string, extra: Parameters<typeof parsedCompletion>[
 	return parsedCompletion({ content, ...extra });
 }
 
-describe("Phase 3A text-recover-v6 version and shadow extractor policy", () => {
-	test("freezes text-recover-v6 and defaults extract-pointer-v1 to disabled shadow", () => {
-		expect(RECOVERY_VERSION).toBe("text-recover-v6");
+describe("Phase 3A text-recover-v7 version and shadow extractor policy", () => {
+	test("freezes text-recover-v7 and defaults extract-pointer-v1 to disabled shadow", () => {
+		expect(RECOVERY_VERSION).toBe("text-recover-v7");
 		expect(EXTRACT_POINTER_VERSION).toBe("extract-pointer-v1");
 		expect(EXTRACT_POINTER_MAX_TOKENS).toBe(64);
 		expect(DEFAULT_EXTRACT_POINTER_MODE).toBe("disabled");

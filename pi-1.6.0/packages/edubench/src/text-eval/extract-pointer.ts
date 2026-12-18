@@ -134,6 +134,9 @@ export function parseExtractPointerCompletion(completion: ParsedCompletion, line
 	if (trimmed.length === 0 || !trimmed.startsWith("{") || !trimmed.endsWith("}")) {
 		return { status: "rejected", detail: "extractor output is not a JSON object" };
 	}
+	if ((trimmed.match(/"line"\s*:/gu) ?? []).length !== 1) {
+		return { status: "rejected", detail: "extractor output has duplicate or missing line keys" };
+	}
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(trimmed);
@@ -271,6 +274,13 @@ export function verifyExtractPointerLine(
 	const lineIndex = lineNumber - 1;
 	const trustProblem = trustedSelectedLine(lines, lineIndex);
 	if (trustProblem !== null) return { status: "rejected", detail: trustProblem };
+	let lastNonEmptyLine = -1;
+	for (let index = 0; index < lines.length; index++) {
+		if (lines[index].trim().length > 0) lastNonEmptyLine = index;
+	}
+	if (lineIndex !== lastNonEmptyLine) {
+		return { status: "rejected", detail: "selected line is not the last non-empty visible line" };
+	}
 	const rawLine = lines[lineIndex];
 	const trimmed = rawLine.trim();
 	if (
