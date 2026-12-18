@@ -2,13 +2,13 @@
 
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadBlindDataset } from "./blind.ts";
 import { comparePredictionFiles, formatComparisonMarkdown } from "./compare.ts";
-import { sanitizeServerProps } from "./config.ts";
+import { sanitizeServerProps, serverPropsIdentitySha256 } from "./config.ts";
 import { DEFAULT_SCORING_CONFIG, resolveScoringConfig } from "./fill-blank.ts";
-import { canonicalJson, isPlainObject, sha256Hex } from "./normalization.ts";
+import { isPlainObject } from "./normalization.ts";
 import { runTextBatch, TextRunFatalError } from "./run.ts";
 import { formatSummaryDisplay, scoreTextRun } from "./score.ts";
 import {
@@ -45,6 +45,9 @@ function parseIntegerOption(value: string, name: string, minimum: number, maximu
 }
 
 function parseNumberOption(value: string, name: string, minimum: number, maximum: number): number {
+	if (value.trim() === "") {
+		throw new Error(`--${name} must be a finite number from ${minimum} to ${maximum}`);
+	}
 	const parsed = Number(value);
 	if (!Number.isFinite(parsed) || parsed < minimum || parsed > maximum) {
 		throw new Error(`--${name} must be a finite number from ${minimum} to ${maximum}`);
@@ -95,39 +98,58 @@ function embeddedModelSha(modelVersion: string): string | null {
 async function resolveModelFingerprint(values: Record<string, string | boolean | undefined>): Promise<{
 	readonly provided: boolean;
 	readonly sha256: string | null;
+	readonly modelFilePath: string | null;
+	readonly modelFileBasename: string | null;
 }> {
 	const modelFile = values["model-file"] as string | undefined;
 	const expected = values["expected-model-sha256"] as string | undefined;
-	if (modelFile === undefined && expected === undefined) return { provided: false, sha256: null };
+	if (modelFile === undefined && expected === undefined) {
+		return { provided: false, sha256: null, modelFilePath: null, modelFileBasename: null };
+	}
 	if (!modelFile?.trim()) throw new Error("Missing --model-file");
 	if (!expected?.trim()) throw new Error("Missing --expected-model-sha256");
 	if (!SHA256_HEX.test(expected)) throw new Error("--expected-model-sha256 must be a sha256 hex digest");
-	const actual = await sha256File(resolve(modelFile));
+	const modelFilePath = resolve(modelFile);
+	const actual = await sha256File(modelFilePath);
 	if (actual !== expected) throw new Error("Model file SHA-256 does not match --expected-model-sha256");
-	return { provided: true, sha256: actual };
+	return { provided: true, sha256: actual, modelFilePath, modelFileBasename: basename(modelFilePath) };
 }
 
 async function resolveServerPropsFingerprint(values: Record<string, string | boolean | undefined>): Promise<{
 	readonly provided: boolean;
+	readonly raw: unknown;
 	readonly sanitized: Record<string, unknown> | undefined;
 	readonly serverPropsSha256: string | null;
 	readonly chatTemplateSha256: string | null;
 }> {
 	const serverPropsPath = values["server-props"] as string | undefined;
 	if (serverPropsPath === undefined) {
-		return { provided: false, sanitized: undefined, serverPropsSha256: null, chatTemplateSha256: null };
+		return {
+			provided: false,
+			raw: undefined,
+			sanitized: undefined,
+			serverPropsSha256: null,
+			chatTemplateSha256: null,
+		};
 	}
 	const raw = await readJsonInput(serverPropsPath, "server-props");
 	const sanitized = sanitizeServerProps(raw);
-	const serverPropsSha256 = sha256Hex(canonicalJson(sanitized));
+	const serverPropsSha256 = serverPropsIdentitySha256(sanitized);
 	const chatTemplate = sanitized.chat_template_sha256;
 	const chatTemplateSha256 = typeof chatTemplate === "string" && SHA256_HEX.test(chatTemplate) ? chatTemplate : null;
-	return { provided: true, sanitized, serverPropsSha256, chatTemplateSha256 };
+	return { provided: true, raw, sanitized, serverPropsSha256, chatTemplateSha256 };
 }
+
+const MIN_PROMPT_RESERVE_TOKENS = 4096;
 
 function validateFormalServerProps(
 	sanitized: Record<string, unknown>,
-	input: { readonly backendBuild: string | null; readonly concurrency: number; readonly maxTokens: number },
+	input: {
+		readonly backendBuild: string | null;
+		readonly concurrency: number;
+		readonly maxTokens: number;
+		readonly modelFileBasename: string | null;
+	},
 ): void {
 	const buildInfo = sanitized.build_info;
 	if (typeof buildInfo !== "string" || buildInfo.trim() === "") {
@@ -135,6 +157,22 @@ function validateFormalServerProps(
 	}
 	if (input.backendBuild !== buildInfo) {
 		throw new Error("--backend-build must equal server-props build_info for formal test runs");
+	}
+	const modelFile = sanitized.model_file;
+	if (typeof modelFile !== "string" || modelFile.length === 0) {
+		throw new Error("Formal test server-props must include model_path to bind the model file");
+	}
+	if (
+		input.modelFileBasename !== null &&
+		(process.platform === "win32"
+			? modelFile.toLowerCase() !== input.modelFileBasename.toLowerCase()
+			: modelFile !== input.modelFileBasename)
+	) {
+		throw new Error("Formal test server-props model_file does not match --model-file");
+	}
+	const modelAlias = sanitized.model_alias;
+	if (typeof modelAlias !== "string" || modelAlias.trim() === "") {
+		throw new Error("Formal test server-props must include model_alias");
 	}
 	if (typeof sanitized.chat_template_sha256 !== "string" || !SHA256_HEX.test(sanitized.chat_template_sha256)) {
 		throw new Error("Formal test server-props must include chat_template to bind chat_template_sha256");
@@ -149,8 +187,10 @@ function validateFormalServerProps(
 	}
 	const generation = sanitized.default_generation_settings;
 	const nCtx = isPlainObject(generation) ? generation.n_ctx : undefined;
-	if (typeof nCtx !== "number" || !Number.isSafeInteger(nCtx) || nCtx < input.maxTokens) {
-		throw new Error("Formal test server-props default_generation_settings.n_ctx must be >= --max-tokens");
+	if (typeof nCtx !== "number" || !Number.isSafeInteger(nCtx) || nCtx < input.maxTokens + MIN_PROMPT_RESERVE_TOKENS) {
+		throw new Error(
+			`Formal test server-props default_generation_settings.n_ctx must be >= --max-tokens + ${MIN_PROMPT_RESERVE_TOKENS}`,
+		);
 	}
 }
 
@@ -222,7 +262,21 @@ function buildDecoding(values: Record<string, string | boolean | undefined>): De
 	const topP = parseNumberOption((values["top-p"] as string | undefined) ?? "0.95", "top-p", 0, 1);
 	const topK = parseIntegerOption((values["top-k"] as string | undefined) ?? "40", "top-k", 0);
 	const minP = parseNumberOption((values["min-p"] as string | undefined) ?? "0.05", "min-p", 0, 1);
-	return { temperature, top_p: topP, top_k: topK, min_p: minP, max_tokens: maxTokens, seed_mode: "sha256-id-v1" };
+	const presencePenalty = parseNumberOption(
+		(values["presence-penalty"] as string | undefined) ?? "0",
+		"presence-penalty",
+		0,
+		2,
+	);
+	return {
+		temperature,
+		top_p: topP,
+		top_k: topK,
+		min_p: minP,
+		presence_penalty: presencePenalty,
+		max_tokens: maxTokens,
+		seed_mode: "sha256-id-v1",
+	};
 }
 
 async function textRun(args: string[]): Promise<number> {
@@ -244,6 +298,7 @@ async function textRun(args: string[]): Promise<number> {
 			"top-p": stringOption,
 			"top-k": stringOption,
 			"min-p": stringOption,
+			"presence-penalty": stringOption,
 			"timeout-ms": stringOption,
 			"retry-backoff-ms": stringOption,
 			"backend-build": stringOption,
@@ -302,6 +357,8 @@ async function textRun(args: string[]): Promise<number> {
 			"top-p": (values["top-p"] as string | undefined) ?? String(saved.protocol.decoding.top_p),
 			"top-k": (values["top-k"] as string | undefined) ?? String(saved.protocol.decoding.top_k),
 			"min-p": (values["min-p"] as string | undefined) ?? String(saved.protocol.decoding.min_p),
+			"presence-penalty":
+				(values["presence-penalty"] as string | undefined) ?? String(saved.protocol.decoding.presence_penalty),
 		});
 		if (JSON.stringify(decoding) !== JSON.stringify(saved.protocol.decoding)) {
 			throw new Error("Decoding parameters do not match the saved run protocol");
@@ -397,6 +454,7 @@ async function textRun(args: string[]): Promise<number> {
 				backendBuild: saved.protocol.backend_build,
 				concurrency: saved.protocol.concurrency,
 				maxTokens: saved.protocol.decoding.max_tokens,
+				modelFileBasename: modelFp.modelFileBasename,
 			});
 		}
 		return withTextRunLock(saved.runDir, async () => {
@@ -470,6 +528,7 @@ async function textRun(args: string[]): Promise<number> {
 			backendBuild,
 			concurrency,
 			maxTokens: decoding.max_tokens,
+			modelFileBasename: modelFp.modelFileBasename,
 		});
 	}
 	const datasetVersion =
@@ -501,7 +560,7 @@ async function textRun(args: string[]): Promise<number> {
 	const outputRoot = resolve(
 		(values["output-dir"] as string | undefined) ?? (values["output-root"] as string | undefined) ?? "text-runs",
 	);
-	const runDir = await createTextRun({ outputRoot, protocol, blind, sanitizedServerProps: propsFp.sanitized });
+	const runDir = await createTextRun({ outputRoot, protocol, blind, serverProps: propsFp.raw });
 	return withTextRunLock(runDir, async () => {
 		const store = await RunStore.open(runDir, { repairTail: true });
 		console.log(`Run ${protocol.run_id} directory ${runDir}`);
@@ -589,12 +648,18 @@ async function comparePredictions(args: string[]): Promise<number> {
 async function sealRun(args: string[]): Promise<number> {
 	const { values } = parseArgs({
 		args,
-		options: { "run-dir": stringOption },
+		options: { "run-dir": stringOption, "receipt-out": stringOption },
 	});
-	const result = await sealTextRun(resolve(required(values["run-dir"] as string | undefined, "run-dir")));
+	const runDir = resolve(required(values["run-dir"] as string | undefined, "run-dir"));
+	const receiptPath = values["receipt-out"] !== undefined ? resolve(values["receipt-out"] as string) : undefined;
+	const result = await sealTextRun(runDir, receiptPath === undefined ? undefined : { receiptPath });
 	console.log(`Sealed run ${result.seal.run_id} (${result.seal.terminal_count}/${result.seal.expected})`);
 	console.log(`Seal ${result.sealPath}`);
 	console.log(`Seal sha256 ${result.sealSha256}`);
+	if (result.receiptPath !== null) {
+		console.log(`Seal receipt ${result.receiptPath}`);
+		console.log(`Seal receipt sha256 ${result.receiptSha256}`);
+	}
 	return 0;
 }
 

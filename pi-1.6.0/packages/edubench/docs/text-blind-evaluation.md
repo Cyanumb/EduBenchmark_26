@@ -7,7 +7,7 @@
 - `edubench score`：无模型、无网络的独立离线评分与 Predictions 导出
 - `edubench compare-predictions`：两份 Predictions 的共同有效样本比较（先核对两份 ScoringAudit）
 
-合同冻结依据见工作区 `docs/phase1_spec_review.md` 与 `docs/phase1_predictions.schema.json`（`text-predictions-v1`、`fill-width-trim-v1`）。当前实现版本为 `text-prompt-v2` 与 `text-recover-v3`：M1 修复收紧了思考通道兜底、可见裸 JSON 终答位置、填空弃答与 R2 冲突声明；旧的 `text-prompt-v1`、`text-recover-v1` 与 `text-recover-v2` 运行记录会被 `validateProtocol` 明确拒绝，不能以新逻辑续跑。
+合同冻结依据见工作区 `docs/phase1_spec_review.md` 与 `docs/phase1_predictions.schema.json`（`text-predictions-v1`、`fill-width-trim-v1`）。当前实现版本为 `text-run-v2`、`text-prompt-v3` 与 `text-recover-v3`：Phase 2F 将 `presence_penalty` 加入冻结解码协议，按题型生成 R0/R3 系统提示与 `submit_answer` 工具 schema（填空提示不含选项/字母指令），并从稳定服务身份哈希剔除动态 `media_marker`；旧的 `text-run-v1`、`text-prompt-v1/v2`、`text-recover-v1/v2` 运行记录会被 `validateProtocol` 明确拒绝，不能以新逻辑续跑。
 
 ## 1. 盲测输入与 Gold 隔离
 
@@ -16,7 +16,8 @@
 - 恰好 10,000 条；单选 9,587、多选 147、填空 266；
 - 必须通过 `--expected-dataset-sha256 <sha256>` 绑定正式盲题文件指纹（当前正式盲题字节 SHA-256 为 `3a2ff50eb1b8de82c2a52da4b919bbf0009293a3c77ba8e06ea15c7d198221a8`）；
 - 开跑与续跑都必须提供 `--model-file <gguf> --expected-model-sha256 <sha256>`、`--server-props <props.json>` 与 `--backend-build <build>`，实际重算模型文件 SHA-256、模板/服务参数哈希并核对保存协议；
-- 要求 Git 工作树干净且 `code_commit` 为 40 位提交号；服务 props 必须满足 `build_info === --backend-build`、`modalities.vision === false`、`total_slots >= --concurrency`、`default_generation_settings.n_ctx >= --max-tokens`，且包含 `chat_template`；任一项缺失/不符在创建 run 或发请求前拒绝。续跑额外核对当前代码提交与保存提交一致。
+- 要求 Git 工作树干净且 `code_commit` 为 40 位提交号；服务 props 必须满足 `build_info === --backend-build`、`model_alias` 非空、`model_file` 与 `--model-file` 基名一致、`modalities.vision === false`、`total_slots >= --concurrency`、`default_generation_settings.n_ctx >= --max-tokens + 4096`，且包含 `model_path` 与 `chat_template`；任一项缺失/不符在创建 run 或发请求前拒绝。续跑额外核对当前代码提交与保存提交一致。
+- `server_props_sha256` 是**稳定文本推理身份哈希**：只包含模型文件/别名/构建、模板、槽位、模态与完整生成默认参数（含 `presence_penalty`、`frequency_penalty`、`repeat_penalty`、`repeat_last_n` 等），明确排除随机 `media_marker` 及端点/UI/休眠/CORS 状态；`snapshot.json` 仍保留完整净化摘要作为原始证据，并在读回时按白名单与稳定哈希重新核对。同配置冷重启（仅 `media_marker` 变化）可续跑；模板/模型/采样默认/别名/槽位变化会被拒绝。
 - 为兼容 Dev 压测编排器，非 `test` 运行未传 `--model-file/--expected-model-sha256` 时，可从 `--model-version` 末尾 `:<64位sha256>` 记录主机已核验的权重指纹（续跑时同样要求保存指纹与版本号内嵌指纹一致）；正式 `test` 永不使用该捷径，必须实际重算模型文件 SHA-256。
 
 `text-run` 没有任何 gold 参数或路径；不计算 gold 哈希、不在线判分、不输出正确率，也不存在实时正确率界面。`score` 与 `compare-predictions` 只离线读取 scoring 配置、gold 与 Predictions JSON，不发起网络请求。
@@ -35,8 +36,10 @@ packages/edubench/bin/edubench text-run \
   --expected-model-sha256 <gguf-sha256> \
   --base-url http://127.0.0.1:19101/v1 --thinking off \
   --max-tokens 12288 --temperature 0.2 --top-p 0.95 --top-k 40 --min-p 0.05 \
+  --presence-penalty 0 \
   --output-dir ../runs --concurrency 1 --timeout-ms 600000 --retry-backoff-ms 200 \
   --server-props ../runs/server-props.json --backend-build b11669-620d2225c
+# 防复读候选档（Phase 2F 有限 Dev 对照冻结后进入正式协议）：--temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 1.5
 
 # Thinking High（仅 thinking 切换；其余冻结参数与 Off 一致）
 packages/edubench/bin/edubench text-run ... --thinking high --output-dir ../runs
@@ -48,8 +51,9 @@ packages/edubench/bin/edubench text-run --no-shuffle \
   --model-file <gguf> --expected-model-sha256 <gguf-sha256> \
   --server-props ../runs/server-props.json --backend-build b11669-620d2225c
 
-# 终态封卷（必须在所有题项已终结并 flush 后执行；写入 seal.json 与 seal.sha256）
-packages/edubench/bin/edubench seal-run --run-dir ../runs/run-<run_id>
+# 终态封卷（必须在所有题项已终结并 flush 后执行；写入 seal.json 与 seal.sha256，并可在 run 外不可覆盖地保存签收收据）
+packages/edubench/bin/edubench seal-run --run-dir ../runs/run-<run_id> \
+  --receipt-out ../receipts/run-<run_id>.seal-receipt.json
 
 # 独立离线评分与 Predictions 导出（无模型、无网络；正式 test 必须已封卷）
 packages/edubench/bin/edubench score \
@@ -65,7 +69,7 @@ packages/edubench/bin/edubench compare-predictions \
 # 若文件名不是 Predictions_*.json，用 --base-audit / --target-audit 显式指定两份 ScoringAudit。
 ```
 
-`text-run` 显式要求 `--no-shuffle`；未知选项（`--shuffle-seeds`、`--variant-pairs`、`--limit`、`--gold` 等）直接拒绝。`--api-key-env` 默认读取 `LLAMA_API_KEY`；密钥不进入日志、事件、快照或输出。`--server-props <json>` 只接受 llama.cpp `/props` 数组/字段白名单内的类型化结构：拒绝数组伪 props、未知/答案型/凭据字段、嵌套哨兵和非法类型，错误不回显值；在创建 run 目录或发送任何请求之前拒绝。通过后只把净化摘要（如 `chat_template_sha256`、模型文件名、参数子集）写入 `snapshot.json`，不保存原始路径、原始模板、bos/eos 或 `generation_prompt`。
+`text-run` 显式要求 `--no-shuffle`；未知选项（`--shuffle-seeds`、`--variant-pairs`、`--limit`、`--gold` 等）直接拒绝。`--presence-penalty` 为有限数且限定 `[0, 2]`，缺省 0，拒绝空串、NaN、越界，显式作为顶层 HTTP 数值写入 R0/R2/R3/T 每个请求并进入协议/请求哈希/Predictions 配置/续跑校验。`--api-key-env` 默认读取 `LLAMA_API_KEY`；密钥不进入日志、事件、快照或输出。`--server-props <json>` 只接受 llama.cpp `/props` 数组/字段白名单内的类型化结构：拒绝数组伪 props、未知/答案型/凭据字段、嵌套哨兵和非法类型，错误不回显值；在创建 run 目录或发送任何请求之前拒绝。`createTextRun` 只接受原始 `serverProps` 并统一净化，不接受绕过净化的预净化参数；写盘前核对协议中的稳定指纹与模板指纹，读回时重新校验快照白名单与稳定指纹。通过后只把净化摘要（如 `chat_template_sha256`、模型文件名、采样默认参数子集）写入 `snapshot.json`，不保存原始路径、原始模板、bos/eos 或 `generation_prompt`。
 
 ## 3. 运行时行为
 
@@ -73,7 +77,8 @@ packages/edubench/bin/edubench compare-predictions \
 
 - 直接 HTTP `POST {base_url}/chat/completions`，`stream: false`，禁用任何 SDK 隐式重试；
 - 每个请求显式携带 `chat_template_kwargs.enable_thinking`：`off → false`，`high → true`；R0、R2、R3、T 重试全部保持同一模式；
-- `max_tokens` 冻结，不因截断翻倍、不缩减、不关闭思考；`temperature/top_p/top_k/min_p` 冻结并进入协议哈希；
+- `max_tokens` 冻结，不因截断翻倍、不缩减、不关闭思考；`temperature/top_p/top_k/min_p/presence_penalty` 冻结并进入协议哈希；`presence_penalty` 始终作为顶层数值显式发送；
+- 提示词与 `submit_answer` 工具 schema 按题型构造并分别进入 `prompt_sha256`/`tool_schema_sha256`：单选仅给单选项字母规则、多选给多选项字母规则、填空给按空位顺序的答案字符串规则；填空的 R0/R3 系统提示、工具描述与修复提示均不出现“选项/字母/选择”指令；
 - `seed` 按 `sha256("sha256-id-v1:" + id)` 取前 4 字节无符号整数，同一题在 Off/High、修复、重推、传输重试中保持一致；
 - 请求体（不含鉴权头）与完整响应对象（`content`、`reasoning_content`、`tool_calls`、`finish_reason`、`usage`、原始字段）逐次写入 `events.jsonl`。
 
@@ -104,19 +109,19 @@ packages/edubench/bin/edubench compare-predictions \
 
 | 文件 | 内容 |
 |---|---|
-| `protocol.json` | 不可变协议字段 + `protocol_hash`；包含脱敏 `base_url`、`concurrency`、提示词/工具/恢复版本指纹与解码预算，续跑不得静默更换端点或并发。 |
+| `protocol.json` | 不可变协议字段 + `protocol_hash`；运行协议版本 `text-run-v2`、提示词版本 `text-prompt-v3`，包含脱敏 `base_url`、`concurrency`、按题型的系统提示/工具 schema/恢复版本指纹、完整解码参数（含 `presence_penalty`）与稳定服务身份指纹；续跑不得静默更换端点、并发、采样或身份。 |
 | `blind-source.json` | 盲题原始字节快照，哈希等于 `dataset_sha256`。 |
-| `snapshot.json` | 脱敏配置、冻结提示词/工具模板、当前代码 commit、Node/平台、后端构建、数据指纹。 |
+| `snapshot.json` | 脱敏配置、按题型冻结提示词/工具 schema、当前代码 commit、Node/平台、后端构建、数据指纹；`server_props` 保留净化后的原始证据（含 `media_marker`），读回按白名单与稳定哈希复核。 |
 | `events.jsonl` | 追加式事件日志：`request_intent`（先落意图再发请求）→ `request_result`（完整响应或错误）→ `recovery_decision` → `terminal`。读取端按 1 MiB 块流式逐行解析校验，不整文件读入/不整文件重写。 |
 | `terminals.json` | 增量终态索引：`writeTerminal` 只追加事件并更新内存索引，每 500 个终态与最终 `flush()` 原子落盘快照；事件日志是权威来源，崩溃/缺索引时写模式打开会流式重建，只读评分/封卷要求索引完整一致。 |
 | `timing.json` | CLI 执行时序记录（`text-run-timing-v1`）：同一进程 `performance.now()` 从批处理开始前到最终 `store.flush()` 后的 `wall_ms`、首请求开始/末请求结束时间与偏移、`last_request_to_flush_ms`、物理请求数、`flushed: true` 与汇总计数；续跑无物理请求时首末请求时间为 `null`。 |
-| `seal.json` / `seal.sha256` | `seal-run` 生成的完成态封卷（`text-seal-v1`）：绑定 run_id、协议哈希、盲题字节指纹、盲题 ID 顺序哈希、原始协议/快照/盲题/事件/终态文件 SHA-256、原始响应摘要、计数与代码提交/模型/模板/服务参数/后端构建指纹；`seal.sha256` 为 `seal.json` 字节哈希。封卷后写入模式打开被拒绝；对 dev 运行也支持可选的封卷校验。 |
+| `seal.json` / `seal.sha256` | `seal-run` 生成的完成态封卷（`text-seal-v1`）：绑定 run_id、协议哈希、盲题字节指纹、盲题 ID 顺序哈希、原始协议/快照/盲题/事件/终态文件 SHA-256、原始响应摘要、计数与代码提交/模型/模板/服务参数/后端构建指纹；`seal.sha256` 为 `seal.json` 字节哈希，校验时两文件必须同时存在且一致（缺失/不匹配/全零均拒绝）。可选 `--receipt-out` 在 run 目录外以独占方式写入不可覆盖的签收收据（`text-seal-receipt-v1`，含 `seal_sha256` 与关键封卷哈希，`verifySealReceipt` 可核对）。封卷后写入模式打开被拒绝；对 dev 运行也支持可选的封卷校验。 |
 
 内存与长日志：读取/续跑时只为“未终结问题”保留完整事件，已终结问题的完整 `response`/`request` 负载从内存丢弃，公开 `events` 仅保留轻量摘要；运行中追加超过 8M 字符重负载阈值会压缩已终结事件；10,000 题长输出场景不会把整份日志或全部原始响应常驻内存。终态索引不再每题重写整个 `terminals.json`，避免 O(N²) 磁盘写。
 
 目录锁使用 `proper-lockfile`，防止同目录并发写入。续跑：
 
-- 校验 protocol 哈希、提示词/工具/恢复版本指纹、盲题快照哈希、CLI 传入的模型/模式/解码/预算/超时/退避/后端构建/`base_url`/并发是否一致；旧 v1/v2 版本日志拒绝续跑；正式 test 续跑还要求工作树干净、代码提交未变、模型文件/服务 props/模板/后端构建/盲题指纹实核一致；
+- 校验 protocol 哈希、提示词/工具/恢复版本指纹、盲题快照哈希、CLI 传入的模型/模式/解码（含 `presence_penalty`）/预算/超时/退避/后端构建/`base_url`/并发是否一致；旧 `text-run-v1`、`text-prompt-v1/v2`、`text-recover-v1/v2` 日志拒绝续跑；正式 test 续跑还要求工作树干净、代码提交未变、模型文件/服务 props 稳定身份与模板/后端构建/盲题指纹实核一致；
 - 尾行修复：完整 JSON 但缺 LF 时只追加 LF；最后一段无 LF 且 JSON 不完整时只截断该尾段（`truncate`），不重写整份日志；以 LF 结尾的非法/损坏记录不会被当作尾部忽略；中段损坏、冲突终态、异轮 run_id、未知 ID、未知事件类型、哈希不符均立即停止；
 - 每个已保存意图校验 `request_sha256` 与请求体一致，并按冻结协议/提示词/seed/模式/预算重建请求体比对；拒绝终态后追加请求、终态内外题号不一致、attempt_no 不连续、终态次数/attempted 与意图数不符、所有意图必须有结果、valid 必须有响应、request_failed 不得有可消费响应、not_attempted 不得有意图；
 - 已终态（包括失败异常）直接跳过，不反复续跑刷异常；
@@ -129,9 +134,9 @@ packages/edubench/bin/edubench compare-predictions \
 - 数学扩展配置接口：默认 `math.mode="off"`；传入 `exact_rational`/`tolerance` 等未实现模式直接拒绝，不会静默降级。规则配置、实现与适用范围联合哈希写入 `config.scoring_config_sha256` 与 `ScoringAudit_*.json`。
 - `score` 先核对 gold 与盲题 ID 全集、重复、题型和选项键合法性；gold 缺失/冲突/非法键属于评测故障，不写 Predictions。默认只接受所有题项已终结的完整 run；dev 合规中间稿必须显式传 `--allow-incomplete-draft` 才将未调度项记为 `not_attempted`。**正式 `test` 运行禁止 `--allow-incomplete-draft`，且必须通过 `seal-run` 封卷、校验封卷哈希并确认 10,000 个终态后才可评分；缺少封卷或封卷被篡改直接拒绝。** dev 运行若已封卷也强制校验；未封卷运行正常评分。评分在 run 锁内以只读方式打开事件日志/终态索引，不修改证据；同一输出路径下拒绝覆盖内容不同的既有 Predictions 或不同批次的 ScoringAudit。
 - 导出前执行结构校验（严格四键行、ID 原序一一对应、按盲题无 gold 校验真实选项键/基数/去重与填空非空文本、严格整数计数与有限 0..1 比率拒绝字符串/NaN/越界值、类型/组计数、宏平均）与独立逐题重算；任何不一致不落盘。`compare-predictions` 复用同一结构检查，拒收畸形选项/文本或字符串比率。
-- `Predictions_<model_id>_<run_id>.json` 严格符合 `docs/phase1_predictions.schema.json`；JSON 内比率不人为舍入（命令行展示保留 6 位）。行结构仍为固定四键 `id/prediction/score/loss_reason`，不新增字段。
-- `ScoringAudit_<model_id>_<run_id>.json`（`scoring-audit-v2`）记录 Predictions 文件字节哈希、gold 指纹、盲题指纹、评分规则/哈希、协议/提示词/工具/恢复版本、代码提交、模型/模板/服务参数/后端构建指纹、`seal_sha256`（未封卷 dev 为 `null`）与评分时间。
-- `compare-predictions` 比较前必须加载并校验两份 `ScoringAudit`：默认由 `Predictions_*.json` 推导同目录 `ScoringAudit_*.json`，也可用 `--base-audit`/`--target-audit` 显式指定；核对 Predictions 字节哈希/文件名/模型/run/split、同一 gold 指纹、同一盲题指纹、同一评分版本/配置哈希与协议版本。任一缺失或不匹配即拒绝比较；通过后比较结果 JSON 与 Markdown 追加 `audit_binding`（两份审计、Predictions、gold 与盲题的 SHA-256），不改变 Predictions 四键结构。
+- `Predictions_<model_id>_<run_id>.json` 严格符合 `docs/phase1_predictions.schema.json`；JSON 内比率不人为舍入（命令行展示保留 6 位）。行结构仍为固定四键 `id/prediction/score/loss_reason`，不新增字段；`config` 额外绑定 `protocol_hash`、`seal_sha256`（未封卷 dev 为 `null`）与完整 `decoding`（含 `presence_penalty`）。
+- `ScoringAudit_<model_id>_<run_id>.json`（`scoring-audit-v2`）记录 Predictions 文件字节哈希、gold 指纹、盲题指纹、评分规则/哈希、协议版本/哈希、提示词/工具/恢复版本、代码提交、模型/模板/服务参数/后端构建指纹、`seal_sha256`（未封卷 dev 为 `null`）与评分时间。
+- `compare-predictions` 比较前必须加载并校验两份 `ScoringAudit`：默认由 `Predictions_*.json` 推导同目录 `ScoringAudit_*.json`，也可用 `--base-audit`/`--target-audit` 显式指定；逐份强制要求 `audit_version === "scoring-audit-v2"`、`protocol_version` 与各自 Predictions config 一致、`protocol_hash` 与 config 一致、`seal_sha256` 字段存在且与 config 一致；正式 test 每份审计必须带非空 `seal_sha256`（不要求两轮 seal 相同），且核对 Predictions 字节哈希/文件名/模型/run/split、同一 gold 指纹、同一盲题指纹、同一评分版本/配置哈希与协议版本。任一缺失或不匹配即拒绝比较；通过后比较结果 JSON 与 Markdown 追加 `audit_binding`（两份审计、Predictions、协议哈希、封卷哈希、gold 与盲题的 SHA-256），不改变 Predictions 四键结构。
 
 ## 6. 测试与验证命令
 
@@ -139,11 +144,11 @@ packages/edubench/bin/edubench compare-predictions \
 cd pi-1.6.0/packages/edubench
 node ../../node_modules/vitest/dist/cli.js --run \
   test/text-blind.test.ts test/text-recovery.test.ts test/text-scoring.test.ts \
-  test/text-run.test.ts test/text-cli.test.ts test/text-phase2e.test.ts \
+  test/text-run.test.ts test/text-cli.test.ts test/text-phase2e.test.ts test/text-phase2f.test.ts \
   test/domain.test.ts test/metrics.test.ts test/runner.test.ts test/cli.test.ts
 ```
 
-当前测试规模：**10 个文件、158 passed / 1 skipped**（跳过为原有 Windows 符号链接测试；Phase 2E 新增 M1 回归、封卷/协议身份/正式 Test 门槛、10,000 题合成长输出流式读取/续跑/封卷/评分容量验证与 C4 审计绑定测试）。除原有覆盖外，新增：`text-recover-v3` 推理兜底示例/撤回/尾行/冲突守卫、裸 JSON 示例与推导数组忽略、填空标记/JSON/工具弃答、单选伪数组直接 R1、R2 混合声明拒收；协议新字段与正式 test 身份缺失/旧恢复版本拒绝；封卷完整性、文件篡改拒绝、封卷后写模式拒绝、审计 `seal_sha256` 绑定；10,000 题 >20MiB 长日志流式打开内存有界（完整响应不常驻）、离线续跑 2 题、封卷与离线评分；比较强制双审计绑定及 gold/配置/盲题/预测哈希不匹配拒绝；CLI `seal-run`、续跑封卷快捷返回、时序 `timing.json` 字段。
+当前测试规模：**11 个文件、166 passed / 1 skipped**（跳过为原有 Windows 符号链接测试）。Phase 2F 新增：`--presence-penalty` 全请求/协议/哈希/CLI/续跑/非法值校验；三题型提示与工具 schema 分离（填空提示及工具不含“选项/字母/选择”）；`text-run-v2`/`text-prompt-v3` 旧版本拒绝；稳定 `server_props_sha256` 忽略 `media_marker`、纳入采样默认参数与 `repeat_last_n`、同配置冷重启可续/采样或模板变化拒绝、快照白名单读回与伪造 `sanitizedServerProps` 拒绝；`seal.sha256` 缺失/全零/篡改拒绝与外部不可覆盖签收收据；双审计缺失 `audit_version/protocol_version/protocol_hash/seal_sha256` 或协议/封卷哈希不匹配拒绝。保留 Phase 2E 的 M1 恢复回归、10,000 题 >20MiB 流式容量/续跑/封卷/评分与 C4 绑定测试。
 
 补充验证（在 `pi-1.6.0/` 下）：
 

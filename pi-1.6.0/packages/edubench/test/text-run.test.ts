@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { parseBlindDataset } from "../src/text-eval/blind.ts";
 import { runTextCommand } from "../src/text-eval/cli.ts";
 import { callCompletion } from "../src/text-eval/client.ts";
-import { ConfigError, sanitizeServerProps } from "../src/text-eval/config.ts";
+import { ConfigError, sanitizeServerProps, serverPropsIdentitySha256 } from "../src/text-eval/config.ts";
 import {
 	buildInitialMessages,
 	buildReinferenceMessages,
@@ -70,6 +70,7 @@ async function makeFixture(input: {
 			top_p: 0.95,
 			top_k: 40,
 			min_p: 0.05,
+			presence_penalty: 0,
 			max_tokens: input.maxTokens ?? 512,
 			seed_mode: "sha256-id-v1",
 		},
@@ -135,6 +136,7 @@ describe("text blind execution and full request/response retention", () => {
 				top_p: 0.95,
 				top_k: 40,
 				min_p: 0.05,
+				presence_penalty: 0,
 				stream: false,
 				seed: deriveSeed("s_5opt"),
 				chat_template_kwargs: { enable_thinking: thinking === "high" },
@@ -804,6 +806,7 @@ describe("concurrency and gold isolation", () => {
 					top_p: 0.95,
 					top_k: 40,
 					min_p: 0.05,
+					presence_penalty: 0,
 					max_tokens: 512,
 					seed_mode: "sha256-id-v1",
 				},
@@ -865,6 +868,10 @@ describe("Phase 2 code-review regressions (A1/A2/A5)", () => {
 				top_p: 0.95,
 				min_p: 0.05,
 				max_tokens: 12288,
+				presence_penalty: 0,
+				frequency_penalty: 0,
+				repeat_penalty: 1,
+				repeat_last_n: 64,
 				n_predict: -1,
 				chat_format: "Content-only",
 				reasoning_format: "none",
@@ -941,6 +948,7 @@ describe("Phase 2 code-review regressions (A1/A2/A5)", () => {
 				top_p: 0.95,
 				top_k: 40,
 				min_p: 0.05,
+				presence_penalty: 0,
 				max_tokens: 512,
 				seed_mode: "sha256-id-v1",
 			},
@@ -1013,6 +1021,7 @@ describe("Phase 2 code-review regressions (A1/A2/A5)", () => {
 		for (const dir of roots) cleanup.push(() => rm(dir, { recursive: true, force: true }));
 		const [root, cliRoot] = roots;
 		const blind = parseBlindDataset(JSON.stringify([singleQuestion("s1")]), { split: "dev" });
+		const sanitizedLegalProps = sanitizeServerProps(legitServerProps);
 		const protocol = buildProtocol({
 			runId: "props-legal",
 			split: "dev",
@@ -1027,6 +1036,7 @@ describe("Phase 2 code-review regressions (A1/A2/A5)", () => {
 				top_p: 0.95,
 				top_k: 40,
 				min_p: 0.05,
+				presence_penalty: 0,
 				max_tokens: 512,
 				seed_mode: "sha256-id-v1",
 			},
@@ -1035,6 +1045,8 @@ describe("Phase 2 code-review regressions (A1/A2/A5)", () => {
 			baseUrl: server.baseUrl,
 			retryBackoffMs: 0,
 			timeoutMs: 5000,
+			chatTemplateSha256: sanitizedLegalProps.chat_template_sha256 as string,
+			serverPropsSha256: serverPropsIdentitySha256(sanitizedLegalProps),
 		});
 		for (const bad of invalidProps) {
 			const before = await readdir(root);
@@ -1176,6 +1188,7 @@ describe("Phase 2 code-review regressions (A1/A2/A5)", () => {
 						top_p: 0.95,
 						top_k: 40,
 						min_p: 0.05,
+						presence_penalty: 0,
 						max_tokens: 512,
 						seed_mode: "sha256-id-v1",
 					},
@@ -1536,6 +1549,7 @@ describe("Phase 2 code-review regressions (A1/A2/A5)", () => {
 				top_p: 0.95,
 				top_k: 40,
 				min_p: 0.05,
+				presence_penalty: 0,
 				max_tokens: 512,
 				seed_mode: "sha256-id-v1",
 			},

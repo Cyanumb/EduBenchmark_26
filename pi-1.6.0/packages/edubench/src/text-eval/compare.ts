@@ -58,6 +58,10 @@ export type ScoringAuditBinding = {
 	readonly target_audit_sha256: string;
 	readonly base_predictions_sha256: string;
 	readonly target_predictions_sha256: string;
+	readonly base_protocol_hash: string;
+	readonly target_protocol_hash: string;
+	readonly base_seal_sha256: string | null;
+	readonly target_seal_sha256: string | null;
 	readonly gold_sha256: string;
 	readonly dataset_sha256: string;
 	readonly scoring_version: string;
@@ -263,6 +267,8 @@ async function verifyAuditBinding(input: {
 	readonly auditSha256: string;
 	readonly predictionsSha256: string;
 	readonly goldSha256: string;
+	readonly protocolHash: string;
+	readonly sealSha256: string | null;
 	readonly audit: Record<string, unknown>;
 }> {
 	const side = input.side;
@@ -281,6 +287,12 @@ async function verifyAuditBinding(input: {
 	}
 	if (!isPlainObject(parsed)) throw new ComparisonError(`${side} ScoringAudit must be a JSON object`);
 	const audit = parsed;
+	if (audit.audit_version !== "scoring-audit-v2") {
+		throw new ComparisonError(`${side} ScoringAudit audit_version must be scoring-audit-v2`);
+	}
+	if (!("seal_sha256" in audit)) {
+		throw new ComparisonError(`${side} ScoringAudit seal_sha256 is missing`);
+	}
 	const predictionsSha256 = sha256Hex(input.predictionsBytes);
 	const auditPredictionsSha = requireAuditString(audit.predictions_sha256, `${side} audit predictions_sha256`);
 	if (auditPredictionsSha !== predictionsSha256) {
@@ -317,10 +329,52 @@ async function verifyAuditBinding(input: {
 	if (!isPlainObject(docConfig) || docConfig.scoring_version !== auditScoringVersion) {
 		throw new ComparisonError(`${side} ScoringAudit scoring_version does not match Predictions config`);
 	}
+	const auditProtocolVersion = requireAuditString(audit.protocol_version, `${side} audit protocol_version`);
+	if (docConfig.protocol_version !== auditProtocolVersion) {
+		throw new ComparisonError(`${side} ScoringAudit protocol_version does not match Predictions config`);
+	}
+	const auditProtocolHash = requireAuditString(audit.protocol_hash, `${side} audit protocol_hash`);
+	if (!/^[a-f0-9]{64}$/.test(auditProtocolHash)) {
+		throw new ComparisonError(`${side} ScoringAudit protocol_hash is not sha256`);
+	}
+	const configProtocolHash =
+		typeof docConfig.protocol_hash === "string"
+			? docConfig.protocol_hash
+			: (() => {
+					throw new ComparisonError(`${side} Predictions config protocol_hash is missing`);
+				})();
+	if (!/^[a-f0-9]{64}$/.test(configProtocolHash)) {
+		throw new ComparisonError(`${side} Predictions config protocol_hash is not sha256`);
+	}
+	if (configProtocolHash !== auditProtocolHash) {
+		throw new ComparisonError(`${side} ScoringAudit protocol_hash does not match Predictions config`);
+	}
+	if (typeof audit.prompt_version === "string" && docConfig.prompt_version !== audit.prompt_version) {
+		throw new ComparisonError(`${side} ScoringAudit prompt_version does not match Predictions config`);
+	}
+	const auditSealSha = audit.seal_sha256;
+	if (auditSealSha !== null && (typeof auditSealSha !== "string" || !/^[a-f0-9]{64}$/.test(auditSealSha))) {
+		throw new ComparisonError(`${side} ScoringAudit seal_sha256 must be null or sha256`);
+	}
+	if (!("seal_sha256" in docConfig)) {
+		throw new ComparisonError(`${side} Predictions config seal_sha256 is missing`);
+	}
+	const configSealSha = docConfig.seal_sha256;
+	if (configSealSha !== null && (typeof configSealSha !== "string" || !/^[a-f0-9]{64}$/.test(configSealSha))) {
+		throw new ComparisonError(`${side} Predictions config seal_sha256 must be null or sha256`);
+	}
+	if (configSealSha !== auditSealSha) {
+		throw new ComparisonError(`${side} ScoringAudit seal_sha256 does not match Predictions config`);
+	}
+	if (doc.split === "test" && (auditSealSha === null || configSealSha === null)) {
+		throw new ComparisonError(`${side} formal test ScoringAudit requires a verified seal_sha256`);
+	}
 	return {
 		auditSha256: sha256Hex(auditBytes),
 		predictionsSha256,
 		goldSha256: goldSha,
+		protocolHash: auditProtocolHash,
+		sealSha256: typeof auditSealSha === "string" ? auditSealSha : null,
 		audit,
 	};
 }
@@ -389,6 +443,10 @@ export async function comparePredictionFiles(input: {
 			target_audit_sha256: targetAudit.auditSha256,
 			base_predictions_sha256: baseAudit.predictionsSha256,
 			target_predictions_sha256: targetAudit.predictionsSha256,
+			base_protocol_hash: baseAudit.protocolHash,
+			target_protocol_hash: targetAudit.protocolHash,
+			base_seal_sha256: baseAudit.sealSha256,
+			target_seal_sha256: targetAudit.sealSha256,
 			gold_sha256: baseAudit.goldSha256,
 			dataset_sha256: blind.sha256,
 			scoring_version: scoring.config.version,
@@ -443,7 +501,7 @@ export function formatComparisonMarkdown(result: PredictionComparison): string {
 	);
 	if (result.audit_binding) {
 		lines.push(
-			`Audit binding: gold=${result.audit_binding.gold_sha256.slice(0, 12)}..., base_audit=${result.audit_binding.base_audit_sha256.slice(0, 12)}..., target_audit=${result.audit_binding.target_audit_sha256.slice(0, 12)}..., base_predictions=${result.audit_binding.base_predictions_sha256.slice(0, 12)}..., target_predictions=${result.audit_binding.target_predictions_sha256.slice(0, 12)}...`,
+			`Audit binding: gold=${result.audit_binding.gold_sha256.slice(0, 12)}..., base_audit=${result.audit_binding.base_audit_sha256.slice(0, 12)}..., target_audit=${result.audit_binding.target_audit_sha256.slice(0, 12)}..., base_predictions=${result.audit_binding.base_predictions_sha256.slice(0, 12)}..., target_predictions=${result.audit_binding.target_predictions_sha256.slice(0, 12)}..., base_protocol=${result.audit_binding.base_protocol_hash.slice(0, 12)}..., target_protocol=${result.audit_binding.target_protocol_hash.slice(0, 12)}..., base_seal=${result.audit_binding.base_seal_sha256?.slice(0, 12) ?? "null"}, target_seal=${result.audit_binding.target_seal_sha256?.slice(0, 12) ?? "null"}`,
 		);
 	}
 	lines.push("");

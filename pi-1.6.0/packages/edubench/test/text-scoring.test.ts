@@ -64,6 +64,7 @@ function makeProtocol(
 			top_p: 0.95,
 			top_k: 40,
 			min_p: 0.05,
+			presence_penalty: 0,
 			max_tokens: 4096,
 			seed_mode: "sha256-id-v1",
 		},

@@ -61,12 +61,13 @@ export type DecodingConfig = {
 	readonly top_k: number;
 	readonly min_p: number;
 	readonly max_tokens: number;
+	readonly presence_penalty: number;
 	readonly seed_mode: "sha256-id-v1";
 };
 
 export type TextProtocol = {
 	readonly protocol_version: "text-predictions-v1";
-	readonly run_protocol_version: "text-run-v1";
+	readonly run_protocol_version: "text-run-v2";
 	readonly run_id: string;
 	readonly split: PredictionSplit;
 	readonly model_id: string;
@@ -119,6 +120,7 @@ export type CompletionRequestBody = {
 	readonly top_p: number;
 	readonly top_k: number;
 	readonly min_p: number;
+	readonly presence_penalty: number;
 	readonly max_tokens: number;
 	readonly stream: false;
 	readonly seed: number;
@@ -258,6 +260,8 @@ export type PredictionsConfig = {
 	readonly thinking: string;
 	readonly scoring_version: string;
 	readonly protocol_version: string;
+	readonly protocol_hash: string;
+	readonly seal_sha256: string | null;
 	readonly scoring_config_sha256: string;
 	readonly recovery_version: string;
 };

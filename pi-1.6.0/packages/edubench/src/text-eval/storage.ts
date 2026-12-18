@@ -4,11 +4,11 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, createReadStream, existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm, truncate, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import lockfile from "proper-lockfile";
 import { parseBlindDataset } from "./blind.ts";
-import { sanitizeServerProps } from "./config.ts";
+import { sanitizeServerProps, serverPropsIdentitySha256, validateSanitizedServerPropsSummary } from "./config.ts";
 import { canonicalJson, isPlainObject, sanitizeUrlForLog, sha256Hex } from "./normalization.ts";
 import {
 	buildInitialMessages,
@@ -28,9 +28,9 @@ import {
 	RUN_PROTOCOL_VERSION,
 	requestSha256,
 	SEED_MODE,
-	SUBMIT_ANSWER_TOOL,
-	SYSTEM_PROMPT_INITIAL,
-	SYSTEM_PROMPT_REINFERENCE,
+	SUBMIT_ANSWER_TOOLS,
+	SYSTEM_PROMPTS_INITIAL,
+	SYSTEM_PROMPTS_REINFERENCE,
 } from "./prompts.ts";
 import {
 	ANOMALY_REASONS,
@@ -98,6 +98,9 @@ export function buildProtocol(input: BuildProtocolInput): TextProtocol {
 	if (!RUN_ID_PATTERN.test(input.runId)) {
 		throw new StorageError("run_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}");
 	}
+	// Runtime JS callers from older build scripts may omit presence_penalty; defaults to 0 here while
+	// validateProtocol always requires the explicit numeric field in persisted protocol.json files.
+	const decoding: DecodingConfig = { ...input.decoding, presence_penalty: input.decoding.presence_penalty ?? 0 };
 	const immutable: ImmutableProtocolFields = {
 		...protocolPromptFields(),
 		run_id: input.runId,
@@ -111,7 +114,7 @@ export function buildProtocol(input: BuildProtocolInput): TextProtocol {
 		max_requests_per_question: MAX_REQUESTS_PER_QUESTION,
 		retry_backoff_ms: input.retryBackoffMs,
 		timeout_ms: input.timeoutMs,
-		decoding: input.decoding,
+		decoding,
 		backend_build: input.backendBuild,
 		concurrency: input.concurrency,
 		base_url: sanitizeUrlForLog(input.baseUrl),
@@ -278,6 +281,14 @@ export function validateProtocol(value: unknown): TextProtocol {
 			throw new StorageError(`Invalid decoding.${key}`);
 		}
 	}
+	if (
+		typeof decoding.presence_penalty !== "number" ||
+		!Number.isFinite(decoding.presence_penalty) ||
+		decoding.presence_penalty < 0 ||
+		decoding.presence_penalty > 2
+	) {
+		throw new StorageError("Invalid decoding.presence_penalty");
+	}
 	if (!Number.isInteger(decoding.max_tokens) || (decoding.max_tokens as number) <= 0) {
 		throw new StorageError("Invalid decoding.max_tokens");
 	}
@@ -406,19 +417,21 @@ export async function writeRunTiming(runDirInput: string, record: RunTimingRecor
 
 export function buildSnapshotFields(
 	protocol: TextProtocol,
-	extra?: { readonly sanitizedServerProps?: unknown },
+	extra?: { readonly sanitizedServerProps?: Record<string, unknown> },
 ): Record<string, unknown> {
 	return {
 		protocol,
 		prompts: {
-			initialSystem: SYSTEM_PROMPT_INITIAL,
+			version: protocol.prompt_version,
+			implementation: "literal-interpolation-v1",
+			initialSystem: SYSTEM_PROMPTS_INITIAL,
 			questionUserTemplate: QUESTION_USER_TEMPLATE,
 			repairSystem: REPAIR_SYSTEM_PROMPT,
 			repairUserTemplate: REPAIR_USER_TEMPLATE,
-			reinfrenceSystem: SYSTEM_PROMPT_REINFERENCE,
+			reinfrenceSystem: SYSTEM_PROMPTS_REINFERENCE,
 			reinfrenceUserSuffix: REINFERENCE_USER_SUFFIX,
 		},
-		toolSchema: SUBMIT_ANSWER_TOOL,
+		toolSchema: SUBMIT_ANSWER_TOOLS,
 		runtime: {
 			node: process.version,
 			platform: process.platform,
@@ -436,15 +449,31 @@ export async function createTextRun(input: {
 	readonly protocol: TextProtocol;
 	readonly blind: BlindDataset;
 	readonly serverProps?: unknown;
-	readonly sanitizedServerProps?: unknown;
 }): Promise<string> {
-	// Validate optional server props before any directory, snapshot or request is created.
-	const sanitizedServerProps =
-		input.sanitizedServerProps !== undefined
-			? input.sanitizedServerProps
-			: input.serverProps === undefined
-				? undefined
-				: sanitizeServerProps(input.serverProps);
+	if ("sanitizedServerProps" in (input as unknown as Record<string, unknown>)) {
+		throw new StorageError("sanitizedServerProps is not accepted; pass raw serverProps for sanitization");
+	}
+	// Single checked entry: raw server props are sanitized here and must match the protocol's stable bindings.
+	let sanitizedServerProps: Record<string, unknown> | undefined;
+	if (input.serverProps !== undefined) {
+		sanitizedServerProps = sanitizeServerProps(input.serverProps);
+		const identity = serverPropsIdentitySha256(sanitizedServerProps);
+		if (input.protocol.server_props_sha256 === null) {
+			throw new StorageError("Protocol must bind server_props_sha256 when server props are provided");
+		}
+		if (input.protocol.server_props_sha256 !== identity) {
+			throw new StorageError("Protocol server_props_sha256 does not match supplied server props");
+		}
+		const templateSha =
+			typeof sanitizedServerProps.chat_template_sha256 === "string"
+				? sanitizedServerProps.chat_template_sha256
+				: null;
+		if (input.protocol.chat_template_sha256 !== templateSha) {
+			throw new StorageError("Protocol chat_template_sha256 does not match supplied server props");
+		}
+	} else if (input.protocol.server_props_sha256 !== null || input.protocol.chat_template_sha256 !== null) {
+		throw new StorageError("Protocol binds server props fingerprints but no serverProps were provided");
+	}
 	const root = resolve(input.outputRoot);
 	await mkdir(root, { recursive: true });
 	const runDir = join(root, `run-${input.protocol.run_id}`);
@@ -507,6 +536,27 @@ export async function loadRunFiles(runDirInput: string): Promise<{
 	if (!isPlainObject(snapshot)) throw new StorageError("snapshot.json must be a JSON object");
 	if (!isPlainObject(snapshot.protocol) || canonicalJson(snapshot.protocol) !== canonicalJson(protocol)) {
 		throw new StorageError("snapshot.json protocol does not match protocol.json");
+	}
+	if ("server_props" in snapshot) {
+		let validatedProps: Record<string, unknown>;
+		try {
+			validatedProps = validateSanitizedServerPropsSummary(snapshot.server_props);
+		} catch (error) {
+			throw new StorageError(
+				`snapshot.json server_props is invalid: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+		const identity = serverPropsIdentitySha256(validatedProps);
+		if (protocol.server_props_sha256 === null || protocol.server_props_sha256 !== identity) {
+			throw new StorageError("snapshot.json server_props fingerprint does not match protocol");
+		}
+		const templateSha =
+			typeof validatedProps.chat_template_sha256 === "string" ? validatedProps.chat_template_sha256 : null;
+		if (protocol.chat_template_sha256 !== templateSha) {
+			throw new StorageError("snapshot.json chat template fingerprint does not match protocol");
+		}
+	} else if (protocol.server_props_sha256 !== null || protocol.chat_template_sha256 !== null) {
+		throw new StorageError("snapshot.json is missing bound server_props");
 	}
 	return { runDir, protocol, blind, snapshot };
 }
@@ -854,6 +904,7 @@ function validateIntentRequest(event: RequestIntentEvent, protocol: TextProtocol
 			messages: buildRepairMessages(fragment),
 			seed,
 			includeTools: false,
+			questionType: question.question_type,
 		});
 	} else {
 		const messages = event.base_phase === "r0" ? buildInitialMessages(question) : buildReinferenceMessages(question);
@@ -864,6 +915,7 @@ function validateIntentRequest(event: RequestIntentEvent, protocol: TextProtocol
 			messages,
 			seed,
 			includeTools: true,
+			questionType: question.question_type,
 		});
 	}
 	if (canonicalJson(event.request) !== canonicalJson(expectedBody)) {
@@ -1299,12 +1351,23 @@ async function validateSealForStore(
 	store: RunStore,
 ): Promise<{ readonly seal: SealRecord; readonly sealSha256: string }> {
 	const sealPath = join(runDir, "seal.json");
+	const sidecarPath = join(runDir, "seal.sha256");
 	let rawText: string;
 	try {
 		rawText = await readFile(sealPath, "utf8");
 	} catch {
 		throw new StorageError("seal.json is missing");
 	}
+	let sidecarRaw: string;
+	try {
+		sidecarRaw = await readFile(sidecarPath, "utf8");
+	} catch {
+		throw new StorageError("seal.sha256 is missing");
+	}
+	const sidecarSha = sidecarRaw.trim();
+	if (!SHA_PATTERN.test(sidecarSha)) throw new StorageError("seal.sha256 is malformed");
+	const actualSealSha = sha256Hex(rawText);
+	if (sidecarSha !== actualSealSha) throw new StorageError("seal.sha256 does not match seal.json");
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(rawText);
@@ -1325,7 +1388,82 @@ async function validateSealForStore(
 	if (typeof seal.sealed_at !== "string" || seal.sealed_at.trim() === "") {
 		throw new StorageError("seal.json missing sealed_at");
 	}
-	return { seal, sealSha256: sha256Hex(rawText) };
+	return { seal, sealSha256: actualSealSha };
+}
+
+export type SealReceiptRecord = {
+	readonly receipt_version: "text-seal-receipt-v1";
+	readonly run_id: string;
+	readonly split: PredictionSplit;
+	readonly protocol_hash: string;
+	readonly dataset_sha256: string;
+	readonly id_order_sha256: string;
+	readonly seal_sha256: string;
+	readonly events_sha256: string;
+	readonly terminals_sha256: string;
+	readonly raw_responses_sha256: string;
+	readonly expected: number;
+	readonly terminal_count: number;
+	readonly valid_count: number;
+	readonly anomaly_count: number;
+	readonly code_commit: string | null;
+	readonly model_sha256: string | null;
+	readonly chat_template_sha256: string | null;
+	readonly server_props_sha256: string | null;
+	readonly backend_build: string | null;
+	readonly sealed_at: string;
+	readonly receipt_created_at: string;
+};
+
+function buildReceiptRecord(seal: SealRecord, sealSha256: string, now: Date = new Date()): SealReceiptRecord {
+	return {
+		receipt_version: "text-seal-receipt-v1",
+		run_id: seal.run_id,
+		split: seal.split,
+		protocol_hash: seal.protocol_hash,
+		dataset_sha256: seal.dataset_sha256,
+		id_order_sha256: seal.id_order_sha256,
+		seal_sha256: sealSha256,
+		events_sha256: seal.events_sha256,
+		terminals_sha256: seal.terminals_sha256,
+		raw_responses_sha256: seal.raw_responses_sha256,
+		expected: seal.expected,
+		terminal_count: seal.terminal_count,
+		valid_count: seal.valid_count,
+		anomaly_count: seal.anomaly_count,
+		code_commit: seal.code_commit,
+		model_sha256: seal.model_sha256,
+		chat_template_sha256: seal.chat_template_sha256,
+		server_props_sha256: seal.server_props_sha256,
+		backend_build: seal.backend_build,
+		sealed_at: seal.sealed_at,
+		receipt_created_at: now.toISOString(),
+	};
+}
+
+async function writeExternalSealReceipt(
+	runDir: string,
+	seal: SealRecord,
+	sealSha256: string,
+	receiptPathInput: string,
+): Promise<{ readonly receiptPath: string; readonly receipt: SealReceiptRecord; readonly receiptSha256: string }> {
+	const receiptPath = resolve(receiptPathInput);
+	const relativeToRun = relative(runDir, receiptPath);
+	if (relativeToRun === "" || (!relativeToRun.startsWith("..") && !isAbsolute(relativeToRun))) {
+		throw new StorageError("Seal receipt must be written outside the run directory");
+	}
+	const receipt = buildReceiptRecord(seal, sealSha256);
+	const json = `${JSON.stringify(receipt, null, 2)}\n`;
+	await mkdir(dirname(receiptPath), { recursive: true });
+	try {
+		await writeFile(receiptPath, json, { flag: "wx", flush: true, mode: 0o600 });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+			throw new StorageError("Seal receipt already exists and cannot be overwritten");
+		}
+		throw error;
+	}
+	return { receiptPath, receipt, receiptSha256: sha256Hex(json) };
 }
 
 export async function verifyTextRunSeal(runDirInput: string): Promise<SealVerification> {
@@ -1336,10 +1474,54 @@ export async function verifyTextRunSeal(runDirInput: string): Promise<SealVerifi
 	});
 }
 
-export async function sealTextRun(runDirInput: string): Promise<{
+export async function verifySealReceipt(
+	receiptPathInput: string,
+	runDirInput: string,
+): Promise<SealVerification & { readonly receipt: SealReceiptRecord; readonly receiptSha256: string }> {
+	const runDir = resolve(runDirInput);
+	const receiptPath = resolve(receiptPathInput);
+	return withTextRunLock(runDir, async () => {
+		const store = await RunStore.open(runDir, { repairTail: false, readOnly: true });
+		const verified = await validateSealForStore(runDir, store);
+		let rawText: string;
+		try {
+			rawText = await readFile(receiptPath, "utf8");
+		} catch {
+			throw new StorageError("Seal receipt is missing");
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(rawText);
+		} catch {
+			throw new StorageError("Seal receipt is not valid JSON");
+		}
+		if (!isPlainObject(parsed) || parsed.receipt_version !== "text-seal-receipt-v1") {
+			throw new StorageError("Seal receipt has unsupported format");
+		}
+		const receipt = parsed as unknown as SealReceiptRecord;
+		const expected = buildReceiptRecord(verified.seal, verified.sealSha256, new Date(0));
+		const keys = Object.keys(expected).filter((key) => key !== "receipt_created_at") as (keyof SealReceiptRecord)[];
+		for (const key of keys) {
+			if (canonicalJson(receipt[key] ?? null) !== canonicalJson(expected[key] ?? null)) {
+				throw new StorageError(`Seal receipt ${key} does not match the verified run seal`);
+			}
+		}
+		if (typeof receipt.receipt_created_at !== "string" || Number.isNaN(Date.parse(receipt.receipt_created_at))) {
+			throw new StorageError("Seal receipt missing valid receipt_created_at");
+		}
+		return { ...verified, receipt, receiptSha256: sha256Hex(rawText) };
+	});
+}
+
+export async function sealTextRun(
+	runDirInput: string,
+	options?: { readonly receiptPath?: string },
+): Promise<{
 	readonly sealPath: string;
 	readonly seal: SealRecord;
 	readonly sealSha256: string;
+	readonly receiptPath: string | null;
+	readonly receiptSha256: string | null;
 }> {
 	const runDir = resolve(runDirInput);
 	return withTextRunLock(runDir, async () => {
@@ -1370,16 +1552,33 @@ export async function sealTextRun(runDirInput: string): Promise<{
 		}
 		const sealPath = join(runDir, "seal.json");
 		const sealShaPath = join(runDir, "seal.sha256");
+		let seal: SealRecord;
+		let sealSha256: string;
 		if (existsSync(sealPath)) {
 			const existing = await validateSealForStore(runDir, store);
-			return { sealPath, seal: existing.seal, sealSha256: existing.sealSha256 };
+			seal = existing.seal;
+			sealSha256 = existing.sealSha256;
+		} else {
+			seal = await computeSealRecord(runDir, store, new Date().toISOString());
+			const json = `${JSON.stringify(seal, null, 2)}\n`;
+			sealSha256 = sha256Hex(json);
+			await atomicWrite(sealPath, json);
+			await atomicWrite(sealShaPath, `${sealSha256}\n`);
+			const verified = await validateSealForStore(runDir, store);
+			seal = verified.seal;
+			sealSha256 = verified.sealSha256;
 		}
-		const record = await computeSealRecord(runDir, store, new Date().toISOString());
-		const json = `${JSON.stringify(record, null, 2)}\n`;
-		const sealSha256 = sha256Hex(json);
-		await atomicWrite(sealPath, json);
-		await atomicWrite(sealShaPath, `${sealSha256}\n`);
-		return { sealPath, seal: record, sealSha256 };
+		if (options?.receiptPath !== undefined) {
+			const written = await writeExternalSealReceipt(runDir, seal, sealSha256, options.receiptPath);
+			return {
+				sealPath,
+				seal,
+				sealSha256,
+				receiptPath: written.receiptPath,
+				receiptSha256: written.receiptSha256,
+			};
+		}
+		return { sealPath, seal, sealSha256, receiptPath: null, receiptSha256: null };
 	});
 }
 

@@ -33,11 +33,13 @@ Usage
   edubench text-run --blind <path> --no-shuffle --split <train|dev|test>
     --model <id> --model-version <version> --base-url <url>
     --thinking <off|high> --max-tokens <count>
+    [--temperature <x>] [--top-p <x>] [--top-k <n>] [--min-p <x>]
+    [--presence-penalty <0..2>]
     [--expected-dataset-sha256 <sha256>] [--output-dir <dir>]
     [--concurrency <count>] [--resume <runDir>]
     [--model-file <gguf> --expected-model-sha256 <sha256>]
     [--server-props <props.json> --backend-build <build>]
-  edubench seal-run --run-dir <dir>
+  edubench seal-run --run-dir <dir> [--receipt-out <receipt.json>]
   edubench score --run-dir <dir> --gold <path> [--out-dir <dir>]
     [--scoring-config <json>] [--allow-incomplete-draft]
   edubench compare-predictions --base <Predictions.json> --target <Predictions.json>

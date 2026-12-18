@@ -209,7 +209,11 @@ function gradeValidRow(
 	return { prediction: [...predicted], score: 0, loss_reason: lossReason };
 }
 
-function buildConfig(protocol: RunStore["protocol"], scoring: ResolvedScoringConfig): PredictionsDocument["config"] {
+function buildConfig(
+	protocol: RunStore["protocol"],
+	scoring: ResolvedScoringConfig,
+	sealSha256: string | null,
+): PredictionsDocument["config"] {
 	return {
 		dataset_version: protocol.dataset_version,
 		dataset_sha256: protocol.dataset_sha256,
@@ -219,12 +223,15 @@ function buildConfig(protocol: RunStore["protocol"], scoring: ResolvedScoringCon
 			top_p: protocol.decoding.top_p,
 			top_k: protocol.decoding.top_k,
 			min_p: protocol.decoding.min_p,
+			presence_penalty: protocol.decoding.presence_penalty,
 			max_tokens: protocol.decoding.max_tokens,
 			seed_mode: protocol.decoding.seed_mode,
 		},
 		thinking: protocol.thinking,
 		scoring_version: scoring.config.version,
 		protocol_version: protocol.protocol_version,
+		protocol_hash: protocol.protocol_hash,
+		seal_sha256: sealSha256,
 		scoring_config_sha256: scoring.configSha256,
 		recovery_version: protocol.recovery_version,
 	};
@@ -236,10 +243,12 @@ export type BuildDocumentInput = {
 	readonly gold: GoldDataset;
 	readonly terminals: ReadonlyMap<string, TerminalState>;
 	readonly scoring?: ResolvedScoringConfig;
+	readonly sealSha256?: string | null;
 };
 
 export function buildPredictionsDocument(input: BuildDocumentInput): PredictionsDocument {
 	const scoring = input.scoring ?? resolveScoringConfig(DEFAULT_SCORING_CONFIG);
+	const sealSha256 = input.sealSha256 ?? null;
 	const rows: ScorablePredictionRow[] = [];
 	for (const question of input.blind.questions) {
 		const terminal = input.terminals.get(question.id);
@@ -265,7 +274,7 @@ export function buildPredictionsDocument(input: BuildDocumentInput): Predictions
 		model_version: input.protocol.model_version,
 		run_id: input.protocol.run_id,
 		split: input.protocol.split,
-		config: buildConfig(input.protocol, scoring),
+		config: buildConfig(input.protocol, scoring, sealSha256),
 		summary,
 		predictions: rows,
 	};
@@ -400,6 +409,18 @@ function validateConfigShape(config: unknown, blind: BlindDataset, scoring: Reso
 	if (scoringVersion !== scoring.config.version)
 		throw new ScoringError("config.scoring_version does not match scoring config");
 	requireNonEmptyString(config.protocol_version, "config.protocol_version");
+	if ("protocol_hash" in config) {
+		const protocolHash = requireNonEmptyString(config.protocol_hash, "config.protocol_hash");
+		if (!/^[a-f0-9]{64}$/.test(protocolHash)) {
+			throw new ScoringError("config.protocol_hash must be a sha256 hex digest");
+		}
+	}
+	if ("seal_sha256" in config && config.seal_sha256 !== null) {
+		const sealSha = requireNonEmptyString(config.seal_sha256, "config.seal_sha256");
+		if (!/^[a-f0-9]{64}$/.test(sealSha)) {
+			throw new ScoringError("config.seal_sha256 must be null or a sha256 hex digest");
+		}
+	}
 	if ("scoring_config_sha256" in config && config.scoring_config_sha256 !== scoring.configSha256) {
 		throw new ScoringError("config.scoring_config_sha256 does not match scoring config");
 	}
@@ -753,6 +774,7 @@ export async function scoreTextRun(input: {
 			gold,
 			terminals: store.terminals,
 			scoring,
+			sealSha256,
 		});
 		const validated = validatePredictionsSemantics(document, store.blind, gold, scoring);
 		const json = `${JSON.stringify(validated, null, 2)}\n`;

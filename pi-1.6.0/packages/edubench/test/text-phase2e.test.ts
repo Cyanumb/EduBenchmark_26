@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { parseBlindDataset } from "../src/text-eval/blind.ts";
 import { comparePredictionFiles, formatComparisonMarkdown } from "../src/text-eval/compare.ts";
+import { sanitizeServerProps, serverPropsIdentitySha256 } from "../src/text-eval/config.ts";
 import { DEFAULT_SCORING_CONFIG } from "../src/text-eval/fill-blank.ts";
-import { canonicalJson, sha256Hex } from "../src/text-eval/normalization.ts";
+import { sha256Hex } from "../src/text-eval/normalization.ts";
 import { buildInitialMessages, buildRequestBody, deriveSeed, requestSha256 } from "../src/text-eval/prompts.ts";
 import { runTextBatch } from "../src/text-eval/run.ts";
 import { scoreTextRun } from "../src/text-eval/score.ts";
@@ -47,15 +48,42 @@ const DECODING = {
 	top_p: 0.95,
 	top_k: 40,
 	min_p: 0.05,
+	presence_penalty: 0,
 	max_tokens: 64,
 	seed_mode: "sha256-id-v1",
 } as const;
 
+const RAW_SERVER_PROPS = {
+	build_info: "b11669-synthetic",
+	total_slots: 2,
+	model_alias: "qwen3.5-2b",
+	model_ftype: "Q4_K - Medium",
+	model_path: "C:\\models\\Qwen3.5-2B-Q4_K_M.gguf",
+	modalities: { vision: false, video: false, audio: false },
+	media_marker: "[img]",
+	chat_template: "synthetic chat template {{ messages }}",
+	chat_template_caps: { supports_tools: true, supports_tool_calls: true, supports_system_role: true },
+	default_generation_settings: {
+		n_ctx: 16384,
+		params: {
+			temperature: 0.2,
+			top_p: 0.95,
+			top_k: 40,
+			min_p: 0.05,
+			presence_penalty: 0,
+			frequency_penalty: 0,
+			repeat_penalty: 1,
+			repeat_last_n: 64,
+			max_tokens: 12288,
+		},
+	},
+};
+const SANITIZED_SERVER_PROPS = sanitizeServerProps(RAW_SERVER_PROPS);
 const IDENTITY = {
 	codeCommit: "a".repeat(40),
 	modelSha256: "b".repeat(64),
-	chatTemplateSha256: "c".repeat(64),
-	serverPropsSha256: "d".repeat(64),
+	chatTemplateSha256: SANITIZED_SERVER_PROPS.chat_template_sha256 as string,
+	serverPropsSha256: serverPropsIdentitySha256(SANITIZED_SERVER_PROPS),
 	backendBuild: "b11669-synthetic",
 } as const;
 
@@ -145,22 +173,14 @@ describe("Phase 2E C1: protocol identity, sealing, formal-test gates", () => {
 		const root = await tempRoot("edubench-phase2e-seal-");
 		const questions = [singleQuestion("s1"), multipleQuestion("m1"), fillQuestion("f1")];
 		const blind = parseBlindDataset(JSON.stringify(questions), { split: "dev" });
-		const sanitizedProps = {
-			build_info: IDENTITY.backendBuild,
-			total_slots: 2,
-			modalities: { vision: false },
-			chat_template_sha256: IDENTITY.chatTemplateSha256,
-			default_generation_settings: { n_ctx: 16384 },
-		};
 		const protocol = protocolFor(blind, "seal-complete-001", {
 			...IDENTITY,
-			serverPropsSha256: sha256Hex(canonicalJson(sanitizedProps)),
 		});
 		const runDir = await createTextRun({
 			outputRoot: join(root, "runs"),
 			protocol,
 			blind,
-			sanitizedServerProps: sanitizedProps,
+			serverProps: RAW_SERVER_PROPS,
 		});
 		const mock = await startMockServer((request) => {
 			const text = JSON.stringify(request.body.messages);
@@ -266,6 +286,7 @@ describe("Phase 2E C1: protocol identity, sealing, formal-test gates", () => {
 			outputRoot: join(root, "runs"),
 			protocol: testProtocol,
 			blind: testBlind,
+			serverProps: RAW_SERVER_PROPS,
 		});
 		const goldPath = join(root, "absent-gold.json");
 		await expect(
@@ -286,24 +307,16 @@ describe("Phase 2E C2: streaming log, incremental terminal index, 10k resume and
 	test("streams a >10k long-output event log with bounded retention, resumes two pending questions offline, seals and scores", async () => {
 		const root = await tempRoot("edubench-phase2e-capacity-");
 		const blind = syntheticTestBlind();
-		const sanitizedProps = {
-			build_info: IDENTITY.backendBuild,
-			total_slots: 2,
-			modalities: { vision: false },
-			chat_template_sha256: IDENTITY.chatTemplateSha256,
-			default_generation_settings: { n_ctx: 16384 },
-		};
 		const protocol = protocolFor(blind, "capacity-10k-001", {
 			split: "test",
 			datasetCount: 10000,
 			...IDENTITY,
-			serverPropsSha256: sha256Hex(canonicalJson(sanitizedProps)),
 		});
 		const runDir = await createTextRun({
 			outputRoot: join(root, "runs"),
 			protocol,
 			blind,
-			sanitizedServerProps: sanitizedProps,
+			serverProps: RAW_SERVER_PROPS,
 		});
 		const eventsFile = join(runDir, "events.jsonl");
 		const fd = openSync(eventsFile, "w");
@@ -336,6 +349,7 @@ describe("Phase 2E C2: streaming log, incremental terminal index, 10k resume and
 					messages: buildInitialMessages(question),
 					seed,
 					includeTools: true,
+					questionType: question.question_type,
 				});
 				const attemptId = `cap-${question.id}-a1`;
 				writeLine({

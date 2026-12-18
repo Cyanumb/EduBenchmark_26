@@ -192,6 +192,7 @@ function buildActionRequest(
 		messages,
 		seed,
 		includeTools,
+		questionType: question.question_type,
 	});
 	return { body, seed, messages: JSON.stringify(messages) };
 }

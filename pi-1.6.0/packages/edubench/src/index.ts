@@ -36,7 +36,13 @@ export {
 	comparePredictionFiles,
 	formatComparisonMarkdown,
 } from "./text-eval/compare.ts";
-export { ConfigError, sanitizeServerProps } from "./text-eval/config.ts";
+export {
+	ConfigError,
+	sanitizeServerProps,
+	serverPropsIdentitySha256,
+	stableServerPropsSummary,
+	validateSanitizedServerPropsSummary,
+} from "./text-eval/config.ts";
 export {
 	DEFAULT_SCORING_CONFIG,
 	fillAnswersMatch,
@@ -71,6 +77,7 @@ export type {
 	BuildProtocolInput,
 	QuestionAttemptMeta,
 	RunTimingRecord,
+	SealReceiptRecord,
 	SealRecord,
 	SealVerification,
 } from "./text-eval/storage.ts";
@@ -85,6 +92,7 @@ export {
 	StorageError,
 	sealTextRun,
 	sha256File,
+	verifySealReceipt,
 	verifySealWithStore,
 	verifyTextRunSeal,
 	withTextRunLock,

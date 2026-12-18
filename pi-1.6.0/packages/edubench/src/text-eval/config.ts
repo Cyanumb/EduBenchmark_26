@@ -1,6 +1,6 @@
 /** Strict, value-safe sanitizers for optional external configuration snapshots. */
 
-import { isPlainObject, sha256Hex } from "./normalization.ts";
+import { canonicalJson, isPlainObject, sha256Hex } from "./normalization.ts";
 
 export class ConfigError extends Error {
 	constructor(message: string) {
@@ -90,7 +90,13 @@ const STORED_GENERATION_PARAMS = [
 	"ignore_eos",
 	"stream",
 	"samplers",
+	"presence_penalty",
+	"frequency_penalty",
+	"repeat_penalty",
+	"repeat_last_n",
 ] as const;
+
+const STORED_GENERATION_PARAM_KEYS = new Set<string>(STORED_GENERATION_PARAMS);
 
 const MODALITY_KEYS = new Set(["vision", "video", "audio"]);
 const TEMPLATE_CAP_KEYS = new Set([
@@ -252,4 +258,151 @@ export function sanitizeServerProps(value: unknown): Record<string, unknown> {
 	if ("eos_token" in input) boundedString(input.eos_token, "server_props.eos_token", 64);
 	if ("build_info" in input) output.build_info = boundedString(input.build_info, "server_props.build_info", 128);
 	return output;
+}
+
+// Stable text-inference identity: excludes runtime/media/UI state such as random media_marker, endpoint flags,
+// sleep state, UI settings and CORS settings. Raw sanitized evidence (including media_marker) stays in snapshot.json.
+const STABLE_SERVER_PROPS_KEYS = [
+	"default_generation_settings",
+	"total_slots",
+	"model_alias",
+	"model_ftype",
+	"model_path_sha256",
+	"model_file",
+	"modalities",
+	"chat_template_sha256",
+	"chat_template_chars",
+	"chat_template_caps",
+	"build_info",
+] as const;
+
+const SANITIZED_SERVER_PROPS_KEYS = new Set<string>([
+	"default_generation_settings",
+	"total_slots",
+	"model_alias",
+	"model_ftype",
+	"model_path_sha256",
+	"model_file",
+	"modalities",
+	"media_marker",
+	"endpoint_slots",
+	"endpoint_props",
+	"endpoint_metrics",
+	"ui",
+	"is_sleeping",
+	"cors_proxy_enabled",
+	"ui_settings",
+	"chat_template_sha256",
+	"chat_template_chars",
+	"chat_template_caps",
+	"build_info",
+]);
+
+/** Projects a sanitized /props summary to the deterministic text-inference identity fields. */
+export function stableServerPropsSummary(sanitized: Readonly<Record<string, unknown>>): Record<string, unknown> {
+	const stable: Record<string, unknown> = {};
+	for (const key of STABLE_SERVER_PROPS_KEYS) {
+		if (key in sanitized) stable[key] = sanitized[key];
+	}
+	return stable;
+}
+
+/** Computes the stable server-props identity digest; dynamic media_marker never enters this hash. */
+export function serverPropsIdentitySha256(sanitized: Readonly<Record<string, unknown>>): string {
+	return sha256Hex(canonicalJson(stableServerPropsSummary(sanitized)));
+}
+
+const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+
+function validateStoredGenerationSettings(value: unknown): void {
+	const settings = plainObject(value, "server_props.default_generation_settings");
+	assertKeys(settings, new Set(["n_ctx", "params"]), "server_props.default_generation_settings");
+	if ("n_ctx" in settings) nonnegativeInteger(settings.n_ctx, "server_props.default_generation_settings.n_ctx");
+	if ("params" in settings) {
+		const params = plainObject(settings.params, "server_props.default_generation_settings.params");
+		assertKeys(params, STORED_GENERATION_PARAM_KEYS, "server_props.default_generation_settings.params");
+		for (const [key, raw] of Object.entries(params)) {
+			if (Array.isArray(raw)) {
+				if (!raw.every((entry) => typeof entry === "string")) {
+					throw new ConfigError("server_props.default_generation_settings.params array values must be strings");
+				}
+			} else if (typeof raw === "number") {
+				finiteNumber(raw, `server_props.default_generation_settings.params.${key}`);
+			} else if (typeof raw !== "string" && typeof raw !== "boolean") {
+				throw new ConfigError(
+					"server_props.default_generation_settings.params values must be scalar or string arrays",
+				);
+			} else if (typeof raw === "string" && raw.length > 512) {
+				throw new ConfigError("server_props.default_generation_settings.params string is too long");
+			}
+		}
+	}
+}
+
+/**
+ * Re-validates a server_props summary read back from snapshot.json. Every key and nested shape must be one the
+ * sanitizer can emit; unknown/answer-shaped keys and prototype keys are rejected before any run/evidence is trusted.
+ */
+export function validateSanitizedServerPropsSummary(value: unknown): Record<string, unknown> {
+	const input = plainObject(value, "snapshot.server_props");
+	for (const key of Object.keys(input)) {
+		if (!SANITIZED_SERVER_PROPS_KEYS.has(key)) {
+			throw new ConfigError("snapshot.server_props contains an undeclared or forbidden field");
+		}
+	}
+	if ("default_generation_settings" in input) validateStoredGenerationSettings(input.default_generation_settings);
+	if ("total_slots" in input) nonnegativeInteger(input.total_slots, "snapshot.server_props.total_slots");
+	if ("model_alias" in input) boundedString(input.model_alias, "snapshot.server_props.model_alias", 128);
+	if ("model_ftype" in input) boundedString(input.model_ftype, "snapshot.server_props.model_ftype", 64);
+	if ("model_path_sha256" in input) {
+		const digest = input.model_path_sha256;
+		if (typeof digest !== "string" || !SHA256_PATTERN.test(digest)) {
+			throw new ConfigError("snapshot.server_props.model_path_sha256 must be a sha256 hex digest");
+		}
+	}
+	if ("model_file" in input) {
+		if (input.model_file !== null) boundedString(input.model_file, "snapshot.server_props.model_file", 128);
+	}
+	if ("modalities" in input) {
+		const modalities = plainObject(input.modalities, "snapshot.server_props.modalities");
+		assertKeys(modalities, MODALITY_KEYS, "snapshot.server_props.modalities");
+		for (const [key, raw] of Object.entries(modalities)) {
+			booleanValue(raw, `snapshot.server_props.modalities.${key}`);
+		}
+	}
+	if ("media_marker" in input) boundedString(input.media_marker, "snapshot.server_props.media_marker", 64);
+	for (const flag of [
+		"endpoint_slots",
+		"endpoint_props",
+		"endpoint_metrics",
+		"ui",
+		"is_sleeping",
+		"cors_proxy_enabled",
+	] as const) {
+		if (flag in input) booleanValue(input[flag], `snapshot.server_props.${flag}`);
+	}
+	if ("ui_settings" in input) {
+		const uiSettings = plainObject(input.ui_settings, "snapshot.server_props.ui_settings");
+		if (Object.keys(uiSettings).length > 0) {
+			throw new ConfigError("snapshot.server_props.ui_settings contains undeclared fields");
+		}
+	}
+	if ("chat_template_sha256" in input) {
+		const digest = input.chat_template_sha256;
+		if (typeof digest !== "string" || !SHA256_PATTERN.test(digest)) {
+			throw new ConfigError("snapshot.server_props.chat_template_sha256 must be a sha256 hex digest");
+		}
+	}
+	if ("chat_template_chars" in input) {
+		nonnegativeInteger(input.chat_template_chars, "snapshot.server_props.chat_template_chars");
+	}
+	if ("chat_template_caps" in input) {
+		const caps = plainObject(input.chat_template_caps, "snapshot.server_props.chat_template_caps");
+		assertKeys(caps, TEMPLATE_CAP_KEYS, "snapshot.server_props.chat_template_caps");
+		for (const [key, raw] of Object.entries(caps)) {
+			booleanValue(raw, `snapshot.server_props.chat_template_caps.${key}`);
+		}
+	}
+	if ("build_info" in input) boundedString(input.build_info, "snapshot.server_props.build_info", 128);
+	return input;
 }
