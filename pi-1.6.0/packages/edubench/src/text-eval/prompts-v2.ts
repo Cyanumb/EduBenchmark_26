@@ -17,7 +17,7 @@ import type {
 export const COLLECTION_PROTOCOL_V2 = "text-collect-v2";
 export const RUN_PROTOCOL_VERSION_V2 = "text-run-v3";
 export const PROMPT_VERSION_V2 = "text-free-v3";
-export const RECOVERY_VERSION_V2 = "text-recover-v10";
+export const RECOVERY_VERSION_V2 = "text-recover-v11";
 export const EVENT_VERSION_V2 = "text-stream-v1";
 export const PHASE_B_DEFAULT_MAX_TOKENS = 64;
 export const PHASE_B_MAX_TOKENS_CAP = 64;

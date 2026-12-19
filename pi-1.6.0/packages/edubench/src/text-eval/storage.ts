@@ -52,7 +52,7 @@ import {
 	RUN_PROTOCOL_VERSION_V2,
 	typeLabelV2,
 } from "./prompts-v2.ts";
-import { analyzeCompletionV10, phaseBCandidateOf } from "./recovery-v8.ts";
+import { analyzeCompletionV10, analyzeCompletionV11, phaseBCandidateOf, RECOVERY_VERSION_V10 } from "./recovery-v8.ts";
 import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
@@ -309,7 +309,9 @@ export function validateProtocol(value: unknown): TextProtocol {
 		if (value.prompt_sha256 !== currentV2.promptSha256 || value.tool_schema_sha256 !== currentV2.toolSchemaSha256) {
 			throw new StorageError("Saved prompt or tool schema fingerprint does not match this build");
 		}
-		if (value.recovery_version !== RECOVERY_VERSION_V2) throw new StorageError("Unsupported recovery_version");
+		if (value.recovery_version !== RECOVERY_VERSION_V2 && value.recovery_version !== RECOVERY_VERSION_V10) {
+			throw new StorageError("Unsupported recovery_version");
+		}
 		if (value.collection_protocol !== COLLECTION_PROTOCOL_V2)
 			throw new StorageError("Unsupported collection_protocol");
 		if (value.event_version !== EVENT_VERSION_V2) throw new StorageError("Unsupported event_version");
@@ -1150,7 +1152,9 @@ function validateV2IntentRequest(
 		if (aResult.partial === true || aCompletion.finishReason !== "stop") {
 			throw new StorageError("v2 B request requires a complete normal-stop Phase A response");
 		}
-		const dOutcome = analyzeCompletionV10(question, aCompletion);
+		const analyzeFill =
+			protocol.recovery_version === RECOVERY_VERSION_V10 ? analyzeCompletionV10 : analyzeCompletionV11;
+		const dOutcome = analyzeFill(question, aCompletion);
 		const candidate = phaseBCandidateOf(dOutcome);
 		if (!candidate || candidate.channel !== "content") {
 			throw new StorageError(

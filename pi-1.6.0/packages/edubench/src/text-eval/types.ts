@@ -79,7 +79,12 @@ export type TextProtocol = {
 	readonly prompt_version: string;
 	readonly prompt_sha256: string;
 	readonly tool_schema_sha256: string;
-	readonly recovery_version: "text-recover-v7" | "text-recover-v8" | "text-recover-v9" | "text-recover-v10";
+	readonly recovery_version:
+		| "text-recover-v7"
+		| "text-recover-v8"
+		| "text-recover-v9"
+		| "text-recover-v10"
+		| "text-recover-v11";
 	readonly collection_protocol?: "text-collect-v2";
 	readonly event_version?: "text-stream-v1";
 	readonly phase_b_enabled?: boolean;

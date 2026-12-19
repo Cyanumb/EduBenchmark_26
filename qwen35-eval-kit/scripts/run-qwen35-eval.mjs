@@ -138,8 +138,7 @@ Commands:
   run           Start an owned llama-server, run text-run (blind only), stop the server, then seal + receipt.
                 If the same --run-id already exists it automatically resumes the saved run directory.
   resume        Alias of run.
-  preflight     Start an owned llama-server and send 2 synthetic requests (never reads blind/gold) to check
-                /props, chat template/tool handling, separated thinking evidence (High) and non-thinking compatibility.
+  preflight     Start an owned llama-server and send 2 synthetic non-streaming tool-probe requests (never reads blind/gold). This checks /props, chat template/tool handling, separated thinking evidence (High) and non-thinking compatibility; it is not a v2 SSE end-to-end validation.
   seal          Create seal.json + external receipt for an existing complete run, then verify the receipt.
   status        Print run/seal/receipt/server status for --run-id.
   stop-server   Stop an owned llama-server recorded in <runs>/<run-id>/server/owner.json after PID/cmdline/port checks.
@@ -162,8 +161,11 @@ Common options:
   --collection-protocol <text-collect-v1|text-collect-v2>
                             Default text-collect-v1 (legacy v1 protocol: text-run-v2 /
                             text-prompt-v3 / text-recover-v7). Pass text-collect-v2 explicitly to
-                            opt into text-run-v3 / text-free-v3 / text-recover-v10 / text-stream-v1.
-                            Never mix v1 and v2 within one run or resume.
+                            opt into text-run-v3 / text-free-v3 / text-recover-v11 / text-stream-v1
+                            (text-recover-v10 remains read-only compatible for historical runs).
+                            The runner always forwards this flag explicitly; resuming a v2 saved
+                            run with the v1 default is rejected. Never mix v1 and v2 within one
+                            run or resume, and resume rejects a missing saved plan.
   --phase-b-mode <shadow|off>
                             text-collect-v2 only (default shadow). The kit rejects active.
   --idle-timeout-ms <n>     text-collect-v2 only SSE idle timeout (default 15000; <= --timeout-ms)
@@ -587,10 +589,9 @@ function buildClientArgs(plan, propsPath, includeResume) {
 		"--server-props",
 		propsPath,
 	];
+	args.push("--collection-protocol", plan.collection_protocol);
 	if (plan.collection_protocol === "text-collect-v2") {
 		args.push(
-			"--collection-protocol",
-			"text-collect-v2",
 			"--idle-timeout-ms",
 			String(plan.protocol.idle_timeout_ms),
 			"--phase-b-mode",
@@ -686,7 +687,7 @@ async function buildPlan(command, values, presets) {
 			family: isV2 ? "v2" : "v1",
 			run_protocol_version: isV2 ? "text-run-v3" : "text-run-v2",
 			prompt_version: isV2 ? "text-free-v3" : "text-prompt-v3",
-			recovery_version: isV2 ? "text-recover-v10" : "text-recover-v7",
+			recovery_version: isV2 ? "text-recover-v11" : "text-recover-v7",
 			event_version: isV2 ? "text-stream-v1" : null,
 			phase_b_mode: phaseBMode,
 			idle_timeout_ms: idleTimeoutMs,
@@ -1160,18 +1161,26 @@ async function commandRun(plan, values, command) {
 		);
 		return;
 	}
-	mkdirSync(join(plan.run_root, "server"), { recursive: true });
-	mkdirSync(join(plan.run_root, "logs"), { recursive: true });
-	mkdirSync(join(plan.run_root, "analysis"), { recursive: true });
-	mkdirSync(join(plan.run_root, "receipt"), { recursive: true });
-	mkdirSync(join(plan.run_root, "orchestrator"), { recursive: true });
 	const prior = existsSync(planPath) ? readJson(planPath) : null;
+	const clientDirExists = existsSync(plan.run_dir);
+	if (prior === null && (command === "resume" || clientDirExists)) {
+		throw new Error(
+			`cannot resume run ${plan.run_id}: saved plan is missing: ${planPath}; refusing to rebuild a plan${
+				clientDirExists ? ` for existing client directory ${plan.run_dir}` : ""
+			}`,
+		);
+	}
 	if (prior) {
 		const mismatches = compareSavedPlan(prior, plan);
 		if (mismatches.length > 0) {
 			throw new Error(`cannot resume run ${plan.run_id} with a different plan:\n${mismatches.join("\n")}`);
 		}
 	}
+	mkdirSync(join(plan.run_root, "server"), { recursive: true });
+	mkdirSync(join(plan.run_root, "logs"), { recursive: true });
+	mkdirSync(join(plan.run_root, "analysis"), { recursive: true });
+	mkdirSync(join(plan.run_root, "receipt"), { recursive: true });
+	mkdirSync(join(plan.run_root, "orchestrator"), { recursive: true });
 	let serverState = null;
 	try {
 		if (plan.server.managed) {

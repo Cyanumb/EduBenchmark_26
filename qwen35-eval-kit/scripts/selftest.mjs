@@ -172,7 +172,7 @@ async function main() {
 			v2Ref?.collection_protocol === "text-collect-v2" &&
 				v2Ref?.run_protocol_version === "text-run-v3" &&
 				v2Ref?.prompt_version === "text-free-v3" &&
-				v2Ref?.recovery_version === "text-recover-v10" &&
+				v2Ref?.recovery_version === "text-recover-v11" &&
 				v2Ref?.event_version === "text-stream-v1" &&
 				v2Ref?.phase_b_default_mode === "shadow" &&
 				JSON.stringify(v2Ref?.phase_b_allowed_modes) === JSON.stringify(["shadow", "off"]),
@@ -536,7 +536,8 @@ async function main() {
 					clientArgs.includes("--concurrency") &&
 					clientArgs[clientArgs.indexOf("--concurrency") + 1] === "8" &&
 					!clientArgs.includes("--gold") &&
-					!clientArgs.includes("--collection-protocol") &&
+					clientArgs.includes("--collection-protocol") &&
+					clientArgs[clientArgs.indexOf("--collection-protocol") + 1] === "text-collect-v1" &&
 					!clientArgs.includes("--phase-b-mode") &&
 					!clientArgs.includes("--idle-timeout-ms"),
 			);
@@ -608,7 +609,7 @@ async function main() {
 					plan.protocol?.family === "v2" &&
 					plan.protocol?.run_protocol_version === "text-run-v3" &&
 					plan.protocol?.prompt_version === "text-free-v3" &&
-					plan.protocol?.recovery_version === "text-recover-v10" &&
+					plan.protocol?.recovery_version === "text-recover-v11" &&
 					plan.protocol?.event_version === "text-stream-v1" &&
 					plan.protocol?.phase_b_mode === "shadow" &&
 					plan.protocol?.idle_timeout_ms === 15000,
@@ -700,6 +701,113 @@ async function main() {
 				`selftest-neg-${name}`,
 			]);
 			check(`runner.${name}_rejected`, result.status !== 0 && expected.test(result.stderr), result.stderr);
+		}
+		const missingPlanId = "selftest-missing-plan-resume";
+		mkdirSync(join(runsDir, missingPlanId, "client", `run-${missingPlanId}`), { recursive: true });
+		const missingPlanResume = node([
+			RUNNER_SCRIPT,
+			"resume",
+			"--preset",
+			"qwen3.5-2b",
+			"--gpu",
+			"24",
+			"--thinking",
+			"off",
+			"--split",
+			"dev",
+			"--blind",
+			devBlindPath,
+			"--model-file",
+			fakeModel,
+			"--llama-server",
+			fakeServer,
+			"--runs-dir",
+			runsDir,
+			"--run-id",
+			missingPlanId,
+		]);
+		check(
+			"runner.missing_plan_resume_rejected",
+			missingPlanResume.status !== 0 &&
+				/saved plan is missing/u.test(missingPlanResume.stderr) &&
+				!`${missingPlanResume.stdout}${missingPlanResume.stderr}`.includes('"ok": true'),
+			missingPlanResume.stderr,
+		);
+		check(
+			"runner.missing_plan_resume_not_rebuilt",
+			!existsSync(join(runsDir, missingPlanId, "orchestrator", "plan.json")) &&
+				!existsSync(join(runsDir, missingPlanId, "server")),
+		);
+		const missingPlanRunExistingClient = node([
+			RUNNER_SCRIPT,
+			"run",
+			"--preset",
+			"qwen3.5-2b",
+			"--gpu",
+			"24",
+			"--thinking",
+			"off",
+			"--split",
+			"dev",
+			"--blind",
+			devBlindPath,
+			"--model-file",
+			fakeModel,
+			"--llama-server",
+			fakeServer,
+			"--runs-dir",
+			runsDir,
+			"--run-id",
+			missingPlanId,
+		]);
+		check(
+			"runner.missing_plan_run_existing_client_rejected",
+			missingPlanRunExistingClient.status !== 0 &&
+				/saved plan is missing/u.test(missingPlanRunExistingClient.stderr) &&
+				!`${missingPlanRunExistingClient.stdout}${missingPlanRunExistingClient.stderr}`.includes('"ok": true'),
+			missingPlanRunExistingClient.stderr,
+		);
+		const crossRunId = "selftest-cross-protocol";
+		const crossV2Args = v2Args.map((arg) => (arg === "selftest-dry-run-v2" ? crossRunId : arg));
+		const crossV2Dry = node(crossV2Args);
+		check("runner.cross_protocol_fixture_dry_run", crossV2Dry.status === 0, crossV2Dry.stderr);
+		if (crossV2Dry.status === 0) {
+			const crossPlan = JSON.parse(crossV2Dry.stdout);
+			const crossPlanPath = join(runsDir, crossRunId, "orchestrator", "plan.json");
+			mkdirSync(dirname(crossPlanPath), { recursive: true });
+			mkdirSync(join(runsDir, crossRunId, "client", `run-${crossRunId}`), { recursive: true });
+			writeFileSync(crossPlanPath, `${JSON.stringify(crossPlan, null, 2)}\n`, "utf8");
+			const crossResume = node([
+				RUNNER_SCRIPT,
+				"run",
+				"--preset",
+				"qwen3.5-2b",
+				"--gpu",
+				"24",
+				"--thinking",
+				"off",
+				"--split",
+				"dev",
+				"--blind",
+				devBlindPath,
+				"--model-file",
+				fakeModel,
+				"--llama-server",
+				fakeServer,
+				"--runs-dir",
+				runsDir,
+				"--run-id",
+				crossRunId,
+			]);
+			check(
+				"runner.cross_protocol_resume_rejected",
+				crossResume.status !== 0 &&
+					/different plan/u.test(crossResume.stderr) &&
+					/collection_protocol/u.test(crossResume.stderr) &&
+					!`${crossResume.stdout}${crossResume.stderr}`.includes('"ok": true'),
+				crossResume.stderr,
+			);
+			check("runner.cross_protocol_no_server_started", !existsSync(join(runsDir, crossRunId, "server")));
 		}
 		const ntModel = join(tmp, "Fake-Qwen2.5-7B-Instruct-Q4_K_M.gguf");
 		writeFileSync(ntModel, "FAKE-NON-THINKING-MODEL".repeat(16), "utf8");

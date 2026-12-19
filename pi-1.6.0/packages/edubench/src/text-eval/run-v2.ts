@@ -18,8 +18,10 @@ import {
 } from "./prompts-v2.ts";
 import {
 	analyzeCompletionV10,
+	analyzeCompletionV11,
 	parsePhaseBSubmission,
 	phaseBCandidateOf,
+	RECOVERY_VERSION_V10,
 	type RecoveryOutcomeV8,
 	verifyPhaseBSubmission,
 } from "./recovery-v8.ts";
@@ -790,7 +792,9 @@ export async function runQuestionV2(
 		if (pendingAction === "a_solve") {
 			aCompletion = completion;
 			aPartial = isPartialResponse;
-			aOutcome = analyzeCompletionV10(question, completion, { partial: isPartialResponse });
+			const analyzeFill =
+				store.protocol.recovery_version === RECOVERY_VERSION_V10 ? analyzeCompletionV10 : analyzeCompletionV11;
+			aOutcome = analyzeFill(question, completion, { partial: isPartialResponse });
 			decision({
 				attemptId: attempt.intent.attempt_id,
 				stage: "D",

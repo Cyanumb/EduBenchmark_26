@@ -1,9 +1,9 @@
-import { appendFile, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { parseBlindDataset } from "../src/text-eval/blind.ts";
 import { runTextCommand } from "../src/text-eval/cli.ts";
 import { callCompletionStream, type StreamChunkEvent } from "../src/text-eval/client.ts";
@@ -25,9 +25,11 @@ import {
 	analyzeCompletionV8,
 	analyzeCompletionV9,
 	analyzeCompletionV10,
+	analyzeCompletionV11,
 	parsePhaseBSubmission,
 	phaseBCandidateOf,
 	RECOVERY_VERSION_V10,
+	RECOVERY_VERSION_V11,
 	verifyPhaseBSubmission,
 } from "../src/text-eval/recovery-v8.ts";
 import { runTextBatch } from "../src/text-eval/run.ts";
@@ -735,7 +737,7 @@ describe("text-recover-v9 fill revalidation and terminal independent value extra
 		);
 		expect(messages[0]?.content).not.toMatch(/JSON|FINAL_ANSWER|submit_answer|最后一行/);
 		expect(PROMPT_VERSION_V2).toBe("text-free-v3");
-		expect(RECOVERY_VERSION_V2).toBe("text-recover-v10");
+		expect(RECOVERY_VERSION_V2).toBe("text-recover-v11");
 	});
 });
 
@@ -1020,32 +1022,38 @@ describe("text-recover-v10 terminal answers, equation matching and open Phase B 
 		).toMatchObject({ status: "rejected" });
 	});
 
-	test("v10 cleans generic display-layer fill notation without changing exact scoring semantics", () => {
+	test("v11 cleans generic display-layer fill notation while v10 stays read-only compatible", () => {
+		expect(RECOVERY_VERSION_V10).toBe("text-recover-v10");
+		expect(RECOVERY_VERSION_V11).toBe("text-recover-v11");
 		const rangeQ = fillQuestion("v10-display-range", {
 			question: "已知关于 x 的方程没有实数根，那么 a 的取值范围是______．",
 		});
-		const blockquote = analyzeCompletionV10(
-			rangeQ,
-			parsedCompletion({ content: "推导略。\n\n### 最终答案\n\n> a > 9" }),
-		);
+		const rawBlockquote = parsedCompletion({ content: "推导略。\n\n### 最终答案\n\n> a > 9" });
+		const legacyBlockquote = analyzeCompletionV10(rangeQ, rawBlockquote);
+		expect(legacyBlockquote).toMatchObject({ status: "valid", prediction: ["> a > 9"] });
+		const blockquote = analyzeCompletionV11(rangeQ, rawBlockquote);
 		expect(blockquote).toMatchObject({ status: "valid", prediction: ["a > 9"] });
 		if (blockquote.status === "valid") expect(blockquote.rules).toContain("v9_wrapper_md_blockquote");
-		const relational = analyzeCompletionV10(rangeQ, parsedCompletion({ content: "推导略。\n\n### 最终答案\n\n> 3" }));
+		const relational = analyzeCompletionV11(rangeQ, parsedCompletion({ content: "推导略。\n\n### 最终答案\n\n> 3" }));
 		expect(relational).toMatchObject({ status: "valid", prediction: ["> 3"] });
 
 		const polygonQ = fillQuestion("v10-display-sentence", {
 			question: "如果一个正多边形的中心角是 20°，那么这个正多边形的边数为______．",
 		});
-		const wholeSentence = analyzeCompletionV10(
-			polygonQ,
-			parsedCompletion({ content: "推导略。\n\n### 最终答案\n\n这个正多边形的边数为 **18**．" }),
-		);
+		const wholeSentenceContent = parsedCompletion({
+			content: "推导略。\n\n### 最终答案\n\n这个正多边形的边数为 **18**．",
+		});
+		expect(analyzeCompletionV10(polygonQ, wholeSentenceContent)).toMatchObject({
+			status: "valid",
+			prediction: ["这个正多边形的边数为 **18**．"],
+		});
+		const wholeSentence = analyzeCompletionV11(polygonQ, wholeSentenceContent);
 		expect(wholeSentence).toMatchObject({ status: "valid", prediction: ["18"] });
 		if (wholeSentence.status === "valid") {
-			expect(wholeSentence.rules).toContain("v10_sentence_terminal_value");
+			expect(wholeSentence.rules).toContain("v11_sentence_terminal_value");
 			expect(wholeSentence.rules).toContain("v9_wrapper_bold_whole");
 		}
-		const mismatchedSentence = analyzeCompletionV10(
+		const mismatchedSentence = analyzeCompletionV11(
 			rangeQ,
 			parsedCompletion({ content: "推导略。\n\n### 最终答案\n\n这个正多边形的边数为 **18**．" }),
 		);
@@ -1054,23 +1062,25 @@ describe("text-recover-v10 terminal answers, equation matching and open Phase B 
 		const rationalQ = fillQuestion("v10-display-alt", {
 			question: "请写出一个小于 π 的有理数______．",
 		});
-		const alternative = analyzeCompletionV10(
-			rationalQ,
-			parsedCompletion({ content: "推导略。\n\n答案：$\\frac{1}{2}$ (或 0.5)" }),
-		);
+		const alternativeContent = parsedCompletion({ content: "推导略。\n\n答案：$\\frac{1}{2}$ (或 0.5)" });
+		expect(analyzeCompletionV10(rationalQ, alternativeContent)).toMatchObject({
+			status: "valid",
+			prediction: ["$\\frac{1}{2}$ (或 0.5)"],
+		});
+		const alternative = analyzeCompletionV11(rationalQ, alternativeContent);
 		expect(alternative.status).not.toBe("valid");
 
-		const htmlFormatted = analyzeCompletionV10(
+		const htmlFormatted = analyzeCompletionV11(
 			fillQuestion("v10-display-html", { question: "计算：______．" }),
 			parsedCompletion({ content: "推导略。\n\n答案：<b>18</b>" }),
 		);
 		expect(htmlFormatted).toMatchObject({ status: "valid", prediction: ["18"] });
-		const superscript = analyzeCompletionV10(
+		const superscript = analyzeCompletionV11(
 			fillQuestion("v10-display-sup", { question: "用科学记数法表示，可以表示为______元．" }),
 			parsedCompletion({ content: "推导略。\n\n答案：1.1×10<sup>16</sup>" }),
 		);
 		expect(superscript).toMatchObject({ status: "valid", prediction: ["1.1×10<sup>16</sup>"] });
-		const displayMath = analyzeCompletionV10(
+		const displayMath = analyzeCompletionV11(
 			factorFill,
 			parsedCompletion({ content: "### 最终答案\n\n$$ a(a - 7) $$" }),
 		);
@@ -1620,7 +1630,7 @@ describe("text-run-v3 protocol isolation, runner, sealing and receipt", () => {
 			protocol_version: "text-predictions-v1",
 			run_protocol_version: "text-run-v3",
 			prompt_version: "text-free-v3",
-			recovery_version: "text-recover-v10",
+			recovery_version: "text-recover-v11",
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: true,
@@ -2467,17 +2477,48 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 		expect(protocol).toMatchObject({
 			run_protocol_version: "text-run-v3",
 			prompt_version: "text-free-v3",
-			recovery_version: "text-recover-v10",
+			recovery_version: "text-recover-v11",
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: false,
 			phase_b_mode: "off",
 			idle_timeout_ms: 1000,
 		});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const implicitResume = await runTextCommand("text-run", ["--no-shuffle", "--resume", runDir]);
+		const implicitResumeError = errorSpy.mock.calls.flat().map(String).join("\n");
+		expect(implicitResume, "v2 resume without explicit protocol must be rejected").toBe(1);
+		expect(implicitResumeError).toMatch(
+			/--collection-protocol does not match the saved run protocol.*saved=text-collect-v2.*requested=text-collect-v1/u,
+		);
+		errorSpy.mockRestore();
+		expect(
+			await runTextCommand("text-run", [
+				"--no-shuffle",
+				"--resume",
+				runDir,
+				"--collection-protocol",
+				"text-collect-v2",
+			]),
+		).toBe(0);
 		const receiptPath = join(root, "cli-receipt.json");
 		expect(await runTextCommand("seal-run", ["--run-dir", runDir, "--receipt-out", receiptPath])).toBe(0);
 		const receipt = JSON.parse(await readFile(receiptPath, "utf8")) as Record<string, unknown>;
 		expect(receipt.receipt_version).toBe("text-seal-receipt-v2");
+	});
+
+	test("CLI text-run resume rejects a run directory without a saved protocol instead of rebuilding it", async () => {
+		const root = await mkdtemp(join(tmpdir(), "edubench-v2-missing-protocol-"));
+		cleanup.push(() => rm(root, { recursive: true, force: true }));
+		const orphanRunDir = join(root, "run-orphan");
+		await mkdir(orphanRunDir, { recursive: true });
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const code = await runTextCommand("text-run", ["--no-shuffle", "--resume", orphanRunDir]);
+		const message = errorSpy.mock.calls.flat().map(String).join("\n");
+		errorSpy.mockRestore();
+		expect(code).toBe(1);
+		expect(message).toMatch(/Cannot read protocol\.json from run directory/u);
+		await expect(readFile(join(orphanRunDir, "protocol.json"), "utf8")).rejects.toThrow();
 	});
 
 	test("E2 comparison accepts v1 vs v2 Prediction documents and reports config diff while enforcing shared bindings", async () => {
@@ -2576,7 +2617,7 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 			base_prompt_version: "text-prompt-v3",
 			target_prompt_version: "text-free-v3",
 			base_recovery_version: "text-recover-v7",
-			target_recovery_version: "text-recover-v10",
+			target_recovery_version: "text-recover-v11",
 			cross_protocol_identity: true,
 		});
 		expect(comparison.common_size).toBe(2);

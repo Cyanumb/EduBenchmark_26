@@ -375,14 +375,16 @@ async function textRun(args: string[]): Promise<number> {
 		if (timeoutMs !== saved.protocol.timeout_ms)
 			throw new Error("--timeout-ms does not match the saved run protocol");
 		const savedV2 = saved.protocol.run_protocol_version === "text-run-v3";
-		if (values["collection-protocol"] !== undefined) {
-			const requested = values["collection-protocol"] as string;
-			if (requested !== "text-collect-v2" && requested !== "text-collect-v1") {
-				throw new Error("--collection-protocol must be text-collect-v2 (or text-collect-v1 for legacy runs)");
-			}
-			if ((requested === "text-collect-v2") !== savedV2) {
-				throw new Error("--collection-protocol does not match the saved run protocol");
-			}
+		const requestedCollectionProtocol = (values["collection-protocol"] as string | undefined) ?? "text-collect-v1";
+		if (requestedCollectionProtocol !== "text-collect-v2" && requestedCollectionProtocol !== "text-collect-v1") {
+			throw new Error("--collection-protocol must be text-collect-v2 (or text-collect-v1 for legacy runs)");
+		}
+		if ((requestedCollectionProtocol === "text-collect-v2") !== savedV2) {
+			throw new Error(
+				`--collection-protocol does not match the saved run protocol (saved=${
+					savedV2 ? "text-collect-v2" : "text-collect-v1"
+				}, requested=${requestedCollectionProtocol})`,
+			);
 		}
 		if (values["disable-phase-b"] === true || values["phase-b-mode"] !== undefined) {
 			if (!savedV2) {

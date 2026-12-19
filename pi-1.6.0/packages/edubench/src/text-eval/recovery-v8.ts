@@ -15,6 +15,7 @@ import type { BlindQuestion, ParsedCompletion } from "./types.ts";
 export const RECOVERY_VERSION_V8 = "text-recover-v8" as const;
 export const RECOVERY_VERSION_V9 = "text-recover-v9" as const;
 export const RECOVERY_VERSION_V10 = "text-recover-v10" as const;
+export const RECOVERY_VERSION_V11 = "text-recover-v11" as const;
 
 export type V8Evidence = {
 	readonly channel: "content" | "tool" | "reasoning_content" | "reasoning_conclusion" | "phase_b";
@@ -2842,7 +2843,14 @@ function questionBlankLhsV10(question: BlindQuestion): string | null {
 	return normalizeExpressionCompareV10(lhs);
 }
 
-function extractQuestionMatchedEquationRhsV10(question: BlindQuestion, rawValue: string): string | null {
+type FillNormalizer = (question: BlindQuestion, rawValue: string) => V9FillNormalization;
+type FillCleanCheck = (value: string) => boolean;
+
+function extractQuestionMatchedEquationRhsCore(
+	question: BlindQuestion,
+	rawValue: string,
+	isClean: FillCleanCheck,
+): string | null {
 	const unwrapped = stripTrailingSentencePunctuation(rawValue.trim());
 	const stripped = stripFillOuterWrappersV9(unwrapped);
 	const direct = stripped.text.trim();
@@ -2858,36 +2866,45 @@ function extractQuestionMatchedEquationRhsV10(question: BlindQuestion, rawValue:
 	if (template && rhs.length > template.suffix.length && rhs.endsWith(template.suffix)) {
 		const withoutSuffix = rhs.slice(0, rhs.length - template.suffix.length).trim();
 		const suffixStripped = stripFillOuterWrappersV9(withoutSuffix).text.trim();
-		if (suffixStripped.length > 0 && isCleanFillValueV10(suffixStripped)) rhs = suffixStripped;
+		if (suffixStripped.length > 0 && isClean(suffixStripped)) rhs = suffixStripped;
 	}
-	if (rhs.length === 0 || !isCleanFillValueV10(rhs)) return null;
+	if (rhs.length === 0 || !isClean(rhs)) return null;
 	return rhs;
 }
 
-const V10_HTML_FORMAT_TAG = /<\/?(?:b|strong|em|i|u|code|mark|small)\s*>/giu;
-const V10_SENTENCE_TRAILING_VALUE =
+function extractQuestionMatchedEquationRhsV10(question: BlindQuestion, rawValue: string): string | null {
+	return extractQuestionMatchedEquationRhsCore(question, rawValue, isCleanFillValueV9);
+}
+
+function extractQuestionMatchedEquationRhsV11(question: BlindQuestion, rawValue: string): string | null {
+	const display = stripDisplayLayerFillV11(rawValue);
+	return extractQuestionMatchedEquationRhsCore(question, display.text, isCleanFillValueV11);
+}
+
+const V11_HTML_FORMAT_TAG = /<\/?(?:b|strong|em|i|u|code|mark|small)\s*>/giu;
+const V11_SENTENCE_TRAILING_VALUE =
 	/^([\s\S]{2,100}?)(为|是|等于|＝|=)\s*((?:\*\*|__)[^*\n]+(?:\*\*|__)|`[^`\n]+`|\$\$[^$\n]+\$\$|\$[^$\n]+\$|\\\([^)\n]+\\\)|\\\[[^\]\n]+\\\]|[^\s。．.!！?？，,;；:：]+)\s*[。．.!！?？]$/u;
 
-type V10SentenceValue = {
+type V11SentenceValue = {
 	readonly prefixBase: string;
 	readonly copula: string;
 	readonly valueRaw: string;
 };
 
-function hasAlternativeFillAnnotationV10(value: string): boolean {
+function hasAlternativeFillAnnotationV11(value: string): boolean {
 	return /或/u.test(value) || /[（(]\s*(?:or|and\/or)\b/iu.test(value);
 }
 
-function isCleanFillValueV10(value: string): boolean {
+function isCleanFillValueV11(value: string): boolean {
 	const text = value.trim();
 	if (!isCleanFillValueV9(text)) return false;
 	// Fullwidth sentence period and alternative annotations are display/prose, never a single value.
 	if (/[．]/u.test(text)) return false;
-	if (hasAlternativeFillAnnotationV10(text)) return false;
+	if (hasAlternativeFillAnnotationV11(text)) return false;
 	return true;
 }
 
-function stripDisplayLayerFillV10(raw: string): { readonly text: string; readonly wrappers: readonly string[] } {
+function stripDisplayLayerFillV11(raw: string): { readonly text: string; readonly wrappers: readonly string[] } {
 	let text = raw.trim();
 	const wrappers: string[] = [];
 	let changed = true;
@@ -2905,7 +2922,7 @@ function stripDisplayLayerFillV10(raw: string): { readonly text: string; readonl
 			}
 		}
 	}
-	const withoutHtml = text.replace(V10_HTML_FORMAT_TAG, "").trim();
+	const withoutHtml = text.replace(V11_HTML_FORMAT_TAG, "").trim();
 	if (withoutHtml !== text) {
 		text = withoutHtml;
 		wrappers.push("html_format_tag");
@@ -2913,8 +2930,8 @@ function stripDisplayLayerFillV10(raw: string): { readonly text: string; readonl
 	return { text, wrappers: [...new Set(wrappers)] };
 }
 
-function parseSentenceTrailingValueV10(text: string): V10SentenceValue | null {
-	const match = V10_SENTENCE_TRAILING_VALUE.exec(text.trim());
+function parseSentenceTrailingValueV11(text: string): V11SentenceValue | null {
+	const match = V11_SENTENCE_TRAILING_VALUE.exec(text.trim());
 	if (!match) return null;
 	return {
 		prefixBase: (match[1] ?? "").trim(),
@@ -2923,14 +2940,14 @@ function parseSentenceTrailingValueV10(text: string): V10SentenceValue | null {
 	};
 }
 
-function normalizeSentenceClauseV10(text: string): string {
+function normalizeSentenceClauseV11(text: string): string {
 	return text
 		.replace(/\*\*|__|`|\$|\\\(|\\\)|\\\[|\\\]/gu, "")
 		.replace(/[，,。．；;：:、\s]+/gu, "")
 		.replace(/是|等于|＝|=/gu, "为");
 }
 
-function sentenceValueAllowedV10(question: BlindQuestion, fullText: string, sentence: V10SentenceValue): boolean {
+function sentenceValueAllowedV11(question: BlindQuestion, fullText: string, sentence: V11SentenceValue): boolean {
 	if (!/[\u4e00-\u9fff]/u.test(sentence.prefixBase)) return false;
 	if (/[\p{N}<>=≤≥≠]/u.test(sentence.prefixBase)) return false;
 	if (/[\r\n]/u.test(fullText)) return false;
@@ -2945,21 +2962,84 @@ function sentenceValueAllowedV10(question: BlindQuestion, fullText: string, sent
 	}
 	const matches = [...question.question.matchAll(new RegExp(V9_FILL_BLANK_PATTERN.source, "gu"))];
 	if (matches.length !== 1 || matches[0].index === undefined) return false;
-	const questionPrefix = normalizeSentenceClauseV10(question.question.slice(0, matches[0].index));
+	const questionPrefix = normalizeSentenceClauseV11(question.question.slice(0, matches[0].index));
 	if (questionPrefix.length === 0) return false;
-	const prefix = normalizeSentenceClauseV10(`${sentence.prefixBase}${sentence.copula}`);
+	const prefix = normalizeSentenceClauseV11(`${sentence.prefixBase}${sentence.copula}`);
 	const strippedLead = prefix.replace(/^(?:因此|所以|故|综上(?:所述)?|那么|则|即|由此(?:可得|可知)?|可得|于是)+/u, "");
 	return [prefix, strippedLead].some((candidate) => candidate.length > 0 && questionPrefix.endsWith(candidate));
 }
 
 function normalizeFillValueV10(question: BlindQuestion, rawValue: string): V9FillNormalization {
-	const display = stripDisplayLayerFillV10(rawValue);
+	const stripped = stripFillOuterWrappersV9(rawValue);
+	const wrappers = [...stripped.wrappers];
+	const direct = stripped.text.trim();
+	const equation = findEquationV10(direct);
+	if (equation === "multiple") {
+		return {
+			ok: false,
+			detail: "fill equation has multiple equals signs and cannot be locked as a single value",
+			wrappers,
+		};
+	}
+	if (equation) {
+		const rhs = extractQuestionMatchedEquationRhsV10(question, direct);
+		if (rhs !== null) {
+			return { ok: true, value: rhs, wrappers, rule: "v10_question_matched_rhs" };
+		}
+		return {
+			ok: false,
+			detail:
+				"fill equation left-hand side does not match the question blank or its right-hand side is not a clean value",
+			wrappers,
+		};
+	}
+	const template = fillBlankTemplateV9(question);
+	if (direct.length > 0 && isCleanFillValueV9(direct)) {
+		if (template && direct.endsWith(template.suffix)) {
+			const withoutSuffix = direct.slice(0, direct.length - template.suffix.length).trim();
+			const suffixStripped = stripFillOuterWrappersV9(withoutSuffix);
+			if (suffixStripped.text.length > 0 && isCleanFillValueV9(suffixStripped.text)) {
+				return {
+					ok: true,
+					value: suffixStripped.text,
+					wrappers: [...new Set([...wrappers, ...suffixStripped.wrappers])],
+					rule: "v9_fill_blank_suffix_unit",
+				};
+			}
+		}
+		return {
+			ok: true,
+			value: direct,
+			wrappers,
+			rule: wrappers.length > 0 ? "v9_fill_display_wrapper" : "v9_fill_clean_value",
+		};
+	}
+	if (template) {
+		const sentence = extractFillSentenceTemplateV9(rawValue, template.suffix);
+		if (sentence) {
+			return {
+				ok: true,
+				value: sentence.value,
+				wrappers: [...new Set([...wrappers, ...sentence.wrappers])],
+				rule: "v9_fill_blank_suffix_sentence",
+			};
+		}
+	}
+	return {
+		ok: false,
+		detail: "fill value is a full sentence, process list, or explanation, not an unambiguous single answer",
+		wrappers,
+	};
+}
+
+function normalizeFillValueV11(question: BlindQuestion, rawValue: string): V9FillNormalization {
+	const display = stripDisplayLayerFillV11(rawValue);
 	const wrappers: string[] = [...display.wrappers];
 	let working = display.text;
 	let sentenceExtracted = false;
-	const sentence = parseSentenceTrailingValueV10(working);
+	const sentence = parseSentenceTrailingValueV11(working);
 	if (sentence) {
-		if (!sentenceValueAllowedV10(question, working, sentence)) {
+		if (!sentenceValueAllowedV11(question, working, sentence)) {
 			return {
 				ok: false,
 				detail: "fill value is a whole-sentence explanation, not an unambiguous single answer",
@@ -2968,7 +3048,7 @@ function normalizeFillValueV10(question: BlindQuestion, rawValue: string): V9Fil
 		}
 		const extracted = stripFillOuterWrappersV9(sentence.valueRaw);
 		const extractedText = extracted.text.trim();
-		if (extractedText.length === 0 || !isCleanFillValueV10(extractedText)) {
+		if (extractedText.length === 0 || !isCleanFillValueV11(extractedText)) {
 			return {
 				ok: false,
 				detail: "fill value is a whole-sentence explanation, not an unambiguous single answer",
@@ -2991,7 +3071,7 @@ function normalizeFillValueV10(question: BlindQuestion, rawValue: string): V9Fil
 		};
 	}
 	if (equation) {
-		const rhs = extractQuestionMatchedEquationRhsV10(question, direct);
+		const rhs = extractQuestionMatchedEquationRhsV11(question, direct);
 		if (rhs !== null) {
 			return { ok: true, value: rhs, wrappers: [...new Set(wrappers)], rule: "v10_question_matched_rhs" };
 		}
@@ -3003,11 +3083,11 @@ function normalizeFillValueV10(question: BlindQuestion, rawValue: string): V9Fil
 		};
 	}
 	const template = fillBlankTemplateV9(question);
-	if (direct.length > 0 && isCleanFillValueV10(direct)) {
+	if (direct.length > 0 && isCleanFillValueV11(direct)) {
 		if (!sentenceExtracted && template && direct.endsWith(template.suffix)) {
 			const withoutSuffix = direct.slice(0, direct.length - template.suffix.length).trim();
 			const suffixStripped = stripFillOuterWrappersV9(withoutSuffix);
-			if (suffixStripped.text.length > 0 && isCleanFillValueV10(suffixStripped.text)) {
+			if (suffixStripped.text.length > 0 && isCleanFillValueV11(suffixStripped.text)) {
 				return {
 					ok: true,
 					value: suffixStripped.text,
@@ -3021,13 +3101,13 @@ function normalizeFillValueV10(question: BlindQuestion, rawValue: string): V9Fil
 			value: direct,
 			wrappers: [...new Set(wrappers)],
 			rule: sentenceExtracted
-				? "v10_sentence_terminal_value"
+				? "v11_sentence_terminal_value"
 				: wrappers.length > 0
 					? "v9_fill_display_wrapper"
 					: "v9_fill_clean_value",
 		};
 	}
-	if (hasAlternativeFillAnnotationV10(direct)) {
+	if (hasAlternativeFillAnnotationV11(direct)) {
 		return {
 			ok: false,
 			detail: "fill value contains an alternative annotation and is not an unambiguous single answer",
@@ -3060,14 +3140,27 @@ function blockingFillOutcomeV10(
 	return blockingFillOutcomeCommon(question, content, legacy, parseConclusionHeaderV10, normalizeFillValueV10);
 }
 
+function blockingFillOutcomeV11(
+	question: BlindQuestion,
+	content: string,
+	legacy: RecoveryOutcome,
+): RecoveryOutcomeV8 | null {
+	return blockingFillOutcomeCommon(question, content, legacy, parseConclusionHeaderV10, normalizeFillValueV11);
+}
+
 function revalidateLegacyFillV10(
 	question: BlindQuestion,
 	legacy: Extract<RecoveryOutcome, { status: "valid" }>,
+	version: "v10" | "v11" = "v10",
+	normalize: FillNormalizer = normalizeFillValueV10,
 ): LegacyFillRevalidationV9 {
 	const predictions: string[] = [];
-	const rules = new Set<string>(["v9_fill_revalidated_legacy", "v10_fill_revalidated_legacy"]);
+	const rules = new Set<string>([
+		"v9_fill_revalidated_legacy",
+		version === "v11" ? "v11_fill_revalidated_legacy" : "v10_fill_revalidated_legacy",
+	]);
 	for (const raw of legacy.prediction) {
-		const normalized = normalizeFillValueV10(question, String(raw));
+		const normalized = normalize(question, String(raw));
 		if (!normalized.ok) {
 			const evidence = legacyEvidence(legacy).map((item) => ({
 				...item,
@@ -3100,6 +3193,13 @@ function revalidateLegacyFillV10(
 	};
 }
 
+function revalidateLegacyFillV11(
+	question: BlindQuestion,
+	legacy: Extract<RecoveryOutcome, { status: "valid" }>,
+): LegacyFillRevalidationV9 {
+	return revalidateLegacyFillV10(question, legacy, "v11", normalizeFillValueV11);
+}
+
 function terminalFillOutcomeV10(
 	question: BlindQuestion,
 	content: string,
@@ -3107,8 +3207,9 @@ function terminalFillOutcomeV10(
 	header: ConclusionHeader,
 	valueLi: LineInfo,
 	rawValue: string,
+	normalize: FillNormalizer = normalizeFillValueV10,
 ): RecoveryOutcomeV8 | null {
-	const normalized = normalizeFillValueV10(question, rawValue);
+	const normalized = normalize(question, rawValue);
 	if (!normalized.ok) return null;
 	if (normalized.rule === "v9_fill_blank_suffix_sentence") return null;
 	const headerRules = ["v10_terminal_conclusion_header", ...header.rules.map((rule) => `v9_wrapper_${rule}`)];
@@ -3163,6 +3264,8 @@ function extractDerivedIndependentFillV10(
 	question: BlindQuestion,
 	content: string,
 	nonEmpty: readonly LineInfo[],
+	normalize: FillNormalizer = normalizeFillValueV10,
+	isClean: FillCleanCheck = isCleanFillValueV9,
 ): RecoveryOutcomeV8 | null {
 	if (nonEmpty.length < 2) return null;
 	const last = nonEmpty[nonEmpty.length - 1];
@@ -3173,7 +3276,7 @@ function extractDerivedIndependentFillV10(
 	if (parseConclusionHeaderV10(raw)) return null;
 	if (raw.startsWith("$$") || raw.startsWith("\\[") || /[=＝]/u.test(raw)) return null;
 	if (isExampleIntroLine(raw) || isRetractionLine(raw) || isNegativeOrHypotheticalLine(raw)) return null;
-	const normalized = normalizeFillValueV10(question, raw);
+	const normalized = normalize(question, raw);
 	if (!normalized.ok || normalized.rule === "v9_fill_blank_suffix_sentence") return null;
 	const template = fillBlankTemplateV9(question);
 	const compareFinal = normalizeDerivedComparableV10(normalized.value);
@@ -3202,7 +3305,7 @@ function extractDerivedIndependentFillV10(
 				rhs = rhs.slice(0, -2).trim();
 			}
 		}
-		if (rhs.length === 0 || !isCleanFillValueV10(rhs)) return null;
+		if (rhs.length === 0 || !isClean(rhs)) return null;
 		let compareRhs = normalizeDerivedComparableV10(rhs);
 		if (template && template.suffix.length > 0 && compareRhs.endsWith(template.suffix)) {
 			compareRhs = compareRhs.slice(0, compareRhs.length - template.suffix.length);
@@ -3248,7 +3351,14 @@ function extractDerivedIndependentFillV10(
 	return null;
 }
 
-function extractTerminalAnswerFillV10(question: BlindQuestion, content: string): RecoveryOutcomeV8 | null {
+function extractTerminalAnswerFillV10(
+	question: BlindQuestion,
+	content: string,
+	normalize: FillNormalizer = normalizeFillValueV10,
+	isClean: FillCleanCheck = isCleanFillValueV9,
+	rhsExtractor: (question: BlindQuestion, rawValue: string) => string | null = extractQuestionMatchedEquationRhsV10,
+	displayClean: ((raw: string) => string) | null = null,
+): RecoveryOutcomeV8 | null {
 	if (content.trim().length === 0) return null;
 	const blanks = [...question.question.matchAll(new RegExp(V9_FILL_BLANK_PATTERN.source, "gu"))].length;
 	if (blanks !== 1) return null;
@@ -3265,7 +3375,7 @@ function extractTerminalAnswerFillV10(question: BlindQuestion, content: string):
 		if (isExampleIntroLine(previous) || isRetractionLine(previous)) continue;
 		if (header.payload.length > 0) {
 			if (headerIndex !== nonEmpty.length - 1) continue;
-			return terminalFillOutcomeV10(question, content, headerLi, header, headerLi, header.payload);
+			return terminalFillOutcomeV10(question, content, headerLi, header, headerLi, header.payload, normalize);
 		}
 		if (headerIndex >= nonEmpty.length - 1) continue;
 		let safe = true;
@@ -3295,9 +3405,9 @@ function extractTerminalAnswerFillV10(question: BlindQuestion, content: string):
 		if (parseConclusionHeaderV10(rawValue)) continue;
 		const lastMarker = parseMarkerLine(rawValue);
 		if (lastMarker && lastMarker.payload.length > 0) continue;
-		return terminalFillOutcomeV10(question, content, headerLi, header, lastLine, rawValue);
+		return terminalFillOutcomeV10(question, content, headerLi, header, lastLine, rawValue, normalize);
 	}
-	const derived = extractDerivedIndependentFillV10(question, content, nonEmpty);
+	const derived = extractDerivedIndependentFillV10(question, content, nonEmpty, normalize, isClean);
 	if (derived) return derived;
 	const lastRaw = lastLine.line.trim();
 	if (
@@ -3306,10 +3416,11 @@ function extractTerminalAnswerFillV10(question: BlindQuestion, content: string):
 		!isNegativeOrHypotheticalLine(lastRaw) &&
 		!parseConclusionHeaderV10(lastRaw)
 	) {
-		const equationLine = stripFillOuterWrappersV9(stripTrailingSentencePunctuation(lastRaw)).text.trim();
+		const rawForEquation = displayClean ? displayClean(lastRaw) : lastRaw;
+		const equationLine = stripFillOuterWrappersV9(stripTrailingSentencePunctuation(rawForEquation)).text.trim();
 		const equation = findEquationV10(equationLine);
 		if (equation && equation !== "multiple") {
-			const rhs = extractQuestionMatchedEquationRhsV10(question, equationLine);
+			const rhs = rhsExtractor(question, equationLine);
 			if (rhs !== null) {
 				const span = lineSpan(lastLine);
 				return {
@@ -3343,7 +3454,7 @@ function extractTerminalAnswerFillV10(question: BlindQuestion, content: string):
 		!trimmed.startsWith("\\[") &&
 		!/[=＝]/u.test(trimmed)
 	) {
-		const normalized = normalizeFillValueV10(question, trimmed);
+		const normalized = normalize(question, trimmed);
 		if (normalized.ok && normalized.rule !== "v9_fill_blank_suffix_sentence") {
 			const span = lineSpan(nonEmpty[0]);
 			return {
@@ -3369,6 +3480,17 @@ function extractTerminalAnswerFillV10(question: BlindQuestion, content: string):
 		}
 	}
 	return null;
+}
+
+function extractTerminalAnswerFillV11(question: BlindQuestion, content: string): RecoveryOutcomeV8 | null {
+	return extractTerminalAnswerFillV10(
+		question,
+		content,
+		normalizeFillValueV11,
+		isCleanFillValueV11,
+		extractQuestionMatchedEquationRhsV11,
+		(raw) => stripDisplayLayerFillV11(raw).text,
+	);
 }
 
 function phaseBLineUsableV10(line: string): boolean {
@@ -3422,7 +3544,11 @@ function openChoiceCandidateV10(
 const V10_FILL_PROSE_CONCLUSION =
 	/^(?:因此|所以|故|综上(?:所述)?)?[，,：:\s]*(?:最终|最后|正确)?(?:答案|结论|故填|应填|正确答案|最终选择|结果为)\s*(?:是|为|[:：])\s*(.+)$/u;
 
-function findFillPhaseBCandidateOpenV10(question: BlindQuestion, content: string): PhaseBCandidate | null {
+function findFillPhaseBCandidateOpenV10(
+	question: BlindQuestion,
+	content: string,
+	normalize: FillNormalizer = normalizeFillValueV10,
+): PhaseBCandidate | null {
 	if (question.question_type !== "fill_blank" || content.trim().length === 0) return null;
 	const nonEmpty = splitLinesWithOffsets(content).filter((li) => li.line.trim().length > 0);
 	if (nonEmpty.length === 0) return null;
@@ -3476,13 +3602,17 @@ function findFillPhaseBCandidateOpenV10(question: BlindQuestion, content: string
 				!/[=＝]/u.test(trimmed) &&
 				!trimmed.startsWith("$$") &&
 				!trimmed.startsWith("\\[") &&
-				normalizeFillValueV10(question, trimmed).ok
+				normalize(question, trimmed).ok
 			) {
 				return openCandidateV10(content, "content", li, li, "v10_phase_b_standalone_value");
 			}
 		}
 	}
 	return null;
+}
+
+function findFillPhaseBCandidateOpenV11(question: BlindQuestion, content: string): PhaseBCandidate | null {
+	return findFillPhaseBCandidateOpenV10(question, content, normalizeFillValueV11);
 }
 
 function choiceLineHasOptionKeyV10(question: BlindQuestion, line: string): boolean {
@@ -3704,10 +3834,11 @@ function analyzeChoiceV10(
  * compatible. Conflict, abstention, retraction and truncation gates stay in front; only normal-stop
  * responses receive the v10 terminal/decorated conclusion recovery and open Phase B candidates.
  */
-export function analyzeCompletionV10(
+function analyzeCompletionFillVersioned(
 	question: BlindQuestion,
 	completion: ParsedCompletion,
-	gate?: { readonly partial?: boolean },
+	gate: { readonly partial?: boolean } | undefined,
+	version: "v10" | "v11",
 ): RecoveryOutcomeV8 {
 	const incomplete = incompleteCompletionOutcome(completion, gate);
 	if (incomplete) return incomplete;
@@ -3720,6 +3851,11 @@ export function analyzeCompletionV10(
 	const content = completion.content ?? "";
 	const reasoning = completion.reasoningContent ?? "";
 	const legacy = analyzeCompletion(question, completion);
+	const isV11 = version === "v11";
+	const blockingFill = isV11 ? blockingFillOutcomeV11 : blockingFillOutcomeV10;
+	const terminalFill = isV11 ? extractTerminalAnswerFillV11 : extractTerminalAnswerFillV10;
+	const normalizeFill = isV11 ? normalizeFillValueV11 : normalizeFillValueV10;
+	const openFillCandidate = isV11 ? findFillPhaseBCandidateOpenV11 : findFillPhaseBCandidateOpenV10;
 	if (legacy.status === "valid") {
 		const overturned = legacyDeclarationOverturn(legacy, content, reasoning);
 		if (overturned) return overturned;
@@ -3731,13 +3867,13 @@ export function analyzeCompletionV10(
 				evidence: legacyEvidence(legacy),
 			};
 		}
-		const revalidated = revalidateLegacyFillV10(question, legacy);
+		const revalidated = isV11 ? revalidateLegacyFillV11(question, legacy) : revalidateLegacyFillV10(question, legacy);
 		if (revalidated.kind === "valid") return revalidated.outcome;
-		const blocking = blockingFillOutcomeV10(question, content, legacy);
+		const blocking = blockingFill(question, content, legacy);
 		if (blocking) return blocking;
-		const terminal = extractTerminalAnswerFillV10(question, content);
+		const terminal = terminalFill(question, content);
 		if (terminal) return terminal;
-		if (/alternative annotation|whole-sentence explanation/u.test(revalidated.detail)) {
+		if (isV11 && /alternative annotation|whole-sentence explanation/u.test(revalidated.detail)) {
 			return { status: "parse_error", detail: revalidated.detail, evidence: revalidated.evidence };
 		}
 		const candidate = findFillCandidateV9(question, reasoning, content);
@@ -3751,7 +3887,7 @@ export function analyzeCompletionV10(
 		}
 		return { status: "parse_error", detail: revalidated.detail, evidence: revalidated.evidence };
 	}
-	const blocking = blockingFillOutcomeV10(question, content, legacy);
+	const blocking = blockingFill(question, content, legacy);
 	if (blocking) return blocking;
 	const v8 = analyzeCompletionV8(question, completion, gate);
 	if (
@@ -3762,14 +3898,14 @@ export function analyzeCompletionV10(
 	) {
 		return v8;
 	}
-	const terminal = extractTerminalAnswerFillV10(question, content);
+	const terminal = terminalFill(question, content);
 	if (terminal) return terminal;
 	if (v8.status === "valid") {
 		const predictions: string[] = [];
 		const rules = new Set<string>(["v9_fill_revalidated_v8"]);
 		let validValues = true;
 		for (const raw of v8.prediction) {
-			const normalized = normalizeFillValueV10(question, String(raw));
+			const normalized = normalizeFill(question, String(raw));
 			if (!normalized.ok) {
 				validValues = false;
 				break;
@@ -3816,10 +3952,31 @@ export function analyzeCompletionV10(
 		}
 	}
 	if (v8.status === "parse_error" && content.trim().length > 0) {
-		const open = findFillPhaseBCandidateOpenV10(question, content);
+		const open = openFillCandidate(question, content);
 		if (open) return { ...v8, candidate: open };
 	}
 	return v8;
+}
+
+export function analyzeCompletionV10(
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: { readonly partial?: boolean },
+): RecoveryOutcomeV8 {
+	return analyzeCompletionFillVersioned(question, completion, gate, "v10");
+}
+
+/**
+ * Runs the deterministic D-stage collector with text-recover-v11. v10 behavior is preserved
+ * read-only in analyzeCompletionV10; v11 adds generic display-layer fill cleaning (Markdown
+ * blockquote, harmless HTML, whole-sentence guard and alternative-annotation rejection).
+ */
+export function analyzeCompletionV11(
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: { readonly partial?: boolean },
+): RecoveryOutcomeV8 {
+	return analyzeCompletionFillVersioned(question, completion, gate, "v11");
 }
 
 /** Returns the Phase B candidate carried by a needs_reformat or v10 parse_error outcome. */
