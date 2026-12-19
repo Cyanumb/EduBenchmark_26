@@ -12,7 +12,7 @@
 
 1. 盲评机使用分发的 `.tar.gz` 独立包。完整开发仓库含旧题库和历史评分键。保留解包后的 `.git`，将模型、数据和输出放在解包目录之外。
 2. 预检成功只说明服务可按协议工作。用盲 Dev 选并发，正式 Test 不用于调参、筛题或调整等价规则。切换模型、量化、模板、解码、协议或硬件配置后新开一轮。
-3. 默认 `text-collect-v2`、`text-run-v3`、`text-free-v3`、`text-recover-v19`、`text-stream-v1`，Phase B 为 `active`。历史 v10 至 v18 封卷按原规则读取。旧任务续跑使用创建它的包和原计划。显式选 `--collection-protocol text-collect-v1` 才使用旧协议，不能与本轮混跑。
+3. 默认 `text-collect-v2`、`text-run-v3`、`text-free-v3`、`text-recover-v20`、`text-stream-v1`，Phase B 为 `active`。历史 v10 至 v19 封卷按原规则读取。旧任务续跑使用创建它的包和原计划。显式选 `--collection-protocol text-collect-v1` 才使用旧协议，不能与本轮混跑。
 
 新机器依次完成验包、合成自检、模型预检、盲 Dev 选档。先用所选档位跑一小份盲 Dev，确认能封卷、复核收据、估算磁盘和工时，再接受负责人发放的正式盲题及其独立哈希。不要把模型答错、主动放弃或生成到达上限当成重新作答的理由。
 
@@ -46,11 +46,12 @@ git rev-parse HEAD
 node -p "const m=require('./MANIFEST.json'); [m.source.commit,m.git_snapshot.commit,m.versions.recovery_version]"
 git status --short
 npm ci --prefix pi-1.6.0 --ignore-scripts
+node --input-type=module -e 'await import("./pi-1.6.0/packages/edubench/src/text-eval/storage.ts")'
 node qwen35-eval-kit/scripts/selftest.mjs
 node qwen35-eval-kit/scripts/verify-pipeline.mjs --out-dir ../check-synthetic --interrupt
 ```
 
-每一步都要检查返回码。Node 22 下可能看到与本入口无关的 Pi p3 引擎警告，仍需确认安装成功，工具自检应为零失败。无需下载 Pi 在线模型目录。最后一条用回环服务跑 16 道合成题，强制终止一次子进程，校验续跑、转录、封卷、盲审与离线评分。输出目录须全新，`git status --short` 应无输出。维护者可在干净的包上做万题演练，全程使用脚本合成的数据和模拟服务。
+每一步都要检查返回码。Node 22 下可能看到与本入口无关的 Pi p3 引擎警告，仍需确认安装成功。存储模块导入应正常退出，工具自检应为零失败。若缺少 `proper-lockfile`，先核对 Node 版本与安装目录，重新执行本节的 `npm ci`。单独的模型预检无法确认存储依赖已安装。无需下载 Pi 在线模型目录。最后一条用回环服务跑 16 道合成题，强制终止一次子进程，校验续跑、转录、封卷、盲审与离线评分。输出目录须全新，`git status --short` 应无输出。维护者可在干净的包上做万题演练，全程使用脚本合成的数据和模拟服务。
 
 ```sh
 node qwen35-eval-kit/scripts/verify-pipeline.mjs --out-dir ../check-10k --formal-size --interrupt --outages
@@ -173,7 +174,7 @@ Qwen3.5 示例的冻结采样为 `temperature=1, top_p=0.95, top_k=20, min_p=0, 
 
 ### 恢复与评分边界
 
-1. A 使用自然语言提示独立作答。D 只读取盲题、原始回答和状态，处理明确更正、重复声明、选项键、Markdown 和配对展示包装。“横线上应填”“空白处的值为”等声明同样参与冲突检查。不能按出现次数、先后顺序或逐项推演猜答案。多选以完整集合为准。填空不计算、不补符号、不化简、不改内部空格。
+1. A 使用自然语言提示独立作答。D 只读取盲题、原始回答和状态，处理明确更正、重复声明、选项键、Markdown 和配对展示包装。“横线上应填”“空白处的值为”等声明同样参与冲突检查。标题后的步骤编号、作答要求和空位数量不能代替提交值。不能按出现次数、先后顺序或逐项推演猜答案。多选以完整集合为准。填空不计算、不补符号、不化简、不改内部空格。
 2. 有原文证据且 D 无法定稿时，B 只让同一模型在关闭思考、贪心解码、最多 64 个输出 Token 下转录候选片段，不发送原问题、选项正文或评分信号。V 独立核验原文范围、答案边界、集合完整性和空位顺序。只有 `active` 且核验通过才进入正式结果。`shadow` 只记录，`off` 不调用。无可靠结论、放弃、冲突、部分响应均不送 B。
 3. 收到合法的 `finish_reason=stop` 且正常读到 EOF，即使没有 `[DONE]`，仍按完整响应处理，记录 `finish_eof` 和 `done_seen=false`。`length` 始终保留生成截断状态。超时、连接重置或缺少完成原因仍按中断处理。只有闭合且无冲突的可见终答有机会恢复。只剩未完推理、半个多选或数字、撤回未完成、损坏帧都不猜补。`usage` 和 `timings` 可缺，缺失保持未知。
 4. 每题最多 3 次物理模型请求。A 只独立作答一次，B 只转录同一份证据。未得到可消费响应的传输重试也计费、计次，日志用 `t_retry` 与 `retry_of` 关联。HTTP 408、429、5xx 等按原参数与种子退避。单题上下文错误留痕，只有可信计数表明放得下输入时才按剩余空间缩小本题输出上限。题干不截短。知识错误、拒答、推理到上限、已产生实质内容的断流都不再独立作答。

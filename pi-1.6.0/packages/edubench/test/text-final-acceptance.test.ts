@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { buildPhaseBMessages } from "../src/text-eval/prompts-v2.ts";
 import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recovery-v8.ts";
 import {
-	analyzeCompletionV19 as analyze,
+	analyzeCompletionV20 as analyze,
 	analyzeCompletionV15,
 	collectorFor,
 	verifyTranscription,
@@ -697,6 +697,138 @@ describe("complete slot declarations and option-by-option analysis", () => {
 		expect(
 			analyze(multiple, parsedCompletion({ content: body, finish_reason: "unknown" }), { partial: true }).status,
 		).not.toBe("valid");
+	});
+});
+
+describe("headings are not proof that the next number is an answer", () => {
+	const quantity = fillQuestion("expression", { question: "已知条件成立，则 p+q 的值为______。" });
+	for (const heading of [
+		"### 最终答案",
+		"**最终答案：**",
+		"答案：",
+		"### 最终结论",
+		"Final answer:",
+		"### Final Answer",
+	]) {
+		for (const prose of [
+			"1. 先分析条件。\n2. 再计算。",
+			"2. **代入公式**：还需要检查。",
+			"1. First, identify the variables.\n2. Substitute.",
+			"1． 列出等式。\n2． 代入。",
+			"填空题需要按空位顺序给出数值。",
+			"填空题按空位顺序给出每个空的最终答案。这里只需要填一个空。",
+			"本题只有一个空。",
+			"请按空格顺序填写正确答案，无需重复单位。",
+			"- 1. 分析。\n- 2. 验算。",
+			"1. \n2. 待确认",
+			"**1**. 首先列式。",
+			"题目要求填写使条件成立的符号。",
+			"请填入一个数。",
+			"只填写数字即可。",
+			"按题目要求填写数值。",
+		]) {
+			test(`${heading} / ${prose.slice(0, 20)}`, () => {
+				const prefix = `${heading}\n\n${prose}`;
+				for (const content of [prefix, `答案：68。\n${prefix}`]) {
+					const noValue = analyze(quantity, parsedCompletion({ content }));
+					expect(noValue.status, content).not.toBe("valid");
+					expect(phaseBCandidateOf(noValue)).toBeNull();
+				}
+				const content = `${prefix}\n\n最终答案：-28.00。`;
+				const r = analyze(quantity, parsedCompletion({ content }));
+				expect(r, content).toMatchObject({ status: "valid", prediction: ["-28.00"] });
+				expect(r.evidence.some((e) => e.span && content.slice(e.span.start, e.span.end).includes("-28.00"))).toBe(
+					true,
+				);
+			});
+		}
+	}
+	for (const [body, value] of [
+		["### 最终答案\n1. 列式。\n2. 验算。\n故 $p+q$ 的值为 **81**。", "81"],
+		["### 最终答案\n1. 列式。\n2. 验算。\n所以 p+q 的值为 **1**。", "1"],
+		["### 最终答案\n填空题需要按空位顺序给出数值。这里有一个空。\n最终填入值为：+17", "+17"],
+		["### 最终结论\n填空题按空位顺序给出每个空的最终答案。此处只有一个空。\n\n**$k(k+2)$**", "k(k+2)"],
+		["### 最终答案\n1.25", "1.25"],
+		["### 最终答案\n1.", "1"],
+		["答案：1. 因为理由见前文。", "1"],
+		["答案：3.1415。", "3.1415"],
+		["最终答案：\n**1**", "1"],
+		["最终答案：\n-0.50", "-0.50"],
+		["最终答案：\n无解", "无解"],
+		["### 最终答案\n1. 列出公式。\n2. 化简。\n\n答案：\\boxed{37}", "37"],
+	]) {
+		test(body, () => {
+			const r = analyze(quantity, parsedCompletion({ content: body }));
+			expect(r).toMatchObject({ status: "valid", prediction: [value] });
+			const spans = r.evidence.filter((e) => e.span && body.slice(e.span.start, e.span.end).includes(value));
+			expect(spans.some((e) => e.span && e.span.end > body.lastIndexOf(value))).toBe(true);
+		});
+	}
+	for (const content of [
+		"最终答案：\n1. 列出条件。\n2. 验算。\n故 $p-q$ 的值为 **81**。",
+		"最终答案：\n1. 列出条件。\n2. 验算。\n故 $q$ 的值为 **81**。",
+		"最终答案：\n1. 列出条件。\n2. 验算。\n故 $p+q$ 的值为 **81** 或 82。",
+		"最终答案：\n1. 列式。\n下一步待定。",
+		"最终答案：\n1. 列式。\n答案为 56。最终答案：38。",
+		"答案：21。\n### 最终结论\n填空题按空位顺序写出答案。\n\n**22**",
+		"最终答案：\n1. 所求量的值是 5 还是 6？",
+		"最终答案：\n根据计算结果，填空处应填的值。",
+		"最终答案：\n此处只有一个空。",
+		"最终答案：\n1. 首先列式，\n2. 接下来",
+		"最终答案：1. 先整理问题，2. 接下来计算",
+		"最终答案：\n1) 分析条件。\n2) 代入题目。",
+		"最终答案：\n第一步",
+	]) {
+		test(content, () => {
+			const result = analyze(quantity, parsedCompletion({ content }));
+			expect(result.status).not.toBe("valid");
+			expect(phaseBCandidateOf(result)).toBeNull();
+		});
+	}
+	test("the earlier grammar is still available for historical seals", () => {
+		const content = "### 最终答案\n1. 列出步骤。\n2. 代入验算。\n故 $p+q$ 的值为 **97**。";
+		const v19 = collectorFor({ recovery_version: "text-recover-v19" });
+		expect(v19(quantity, parsedCompletion({ content }))).toMatchObject({ status: "valid", prediction: ["1"] });
+	});
+	test("only the actual submission after an echoed blank counts", () => {
+		for (const note of [
+			"本题只有一个空，位于“p+q 的值为______”",
+			"该题只有一个空，位于“p+q 的值为______”",
+			"题面未指定单位，故直接填写数字",
+			"题目未给单位且公式无量纲，故直接填写数值",
+		]) {
+			const lead = `### 最终答案\n填空题需要按空位顺序给出数值。${note}。`;
+			expect(analyze(quantity, parsedCompletion({ content: lead })).status).not.toBe("valid");
+			expect(analyze(quantity, parsedCompletion({ content: `${lead}\n答案：86。` })), lead).toMatchObject({
+				status: "valid",
+				prediction: ["86"],
+			});
+		}
+	});
+	test("instruction words do not absorb an actual written value", () => {
+		for (const content of ["空位中填写甲。", "空位应填甲。", "最后填入甲。", "答案：甲。"]) {
+			expect(analyze(quantity, parsedCompletion({ content }))).toMatchObject({
+				status: "valid",
+				prediction: ["甲"],
+			});
+			const conflicting = `答案：乙。${content}答案：乙。`;
+			const r = analyze(quantity, parsedCompletion({ content: conflicting }));
+			expect(r.status).not.toBe("valid");
+			expect(phaseBCandidateOf(r)).toBeNull();
+		}
+	});
+	test("format comments never cancel an explicit competing answer", () => {
+		for (const body of [
+			"空位应填入 5。",
+			"请按顺序给出数值。答案：7。",
+			"应该填写的数字是 31。",
+			"题目未给单位，最终答案：11。",
+		]) {
+			const content = `最终答案：\n${body}\n最后填写 12。`;
+			const r = analyze(quantity, parsedCompletion({ content }));
+			expect(r.status, body).not.toBe("valid");
+			expect(phaseBCandidateOf(r)).toBeNull();
+		}
 	});
 });
 
