@@ -17,8 +17,9 @@ import {
 	phaseBModeOf,
 } from "./prompts-v2.ts";
 import {
-	analyzeCompletionV9,
+	analyzeCompletionV10,
 	parsePhaseBSubmission,
+	phaseBCandidateOf,
 	type RecoveryOutcomeV8,
 	verifyPhaseBSubmission,
 } from "./recovery-v8.ts";
@@ -158,6 +159,18 @@ function outcomeDetail(outcome: RecoveryOutcomeV8): Record<string, unknown> {
 			rules: e.rules,
 			excerpt: e.excerpt,
 		})),
+		...(outcome.status === "parse_error" && outcome.candidate
+			? {
+					phase_b_candidate: {
+						kind: outcome.candidate.kind,
+						channel: outcome.candidate.channel,
+						rule: outcome.candidate.rule ?? null,
+						candidate_keys: outcome.candidate.candidateKeys,
+						candidate_values: outcome.candidate.candidateValues,
+						fragment_excerpt: outcome.candidate.fragment.slice(0, 240),
+					},
+				}
+			: {}),
 	};
 }
 
@@ -374,13 +387,14 @@ function buildV2RequestBodyForAttempt(input: {
 			}),
 		};
 	}
-	if (!input.aCompletion || !input.aOutcome || input.aOutcome.status !== "needs_reformat") {
+	const candidate = input.aOutcome ? phaseBCandidateOf(input.aOutcome) : null;
+	if (!input.aCompletion || !candidate) {
 		throw new StorageError("v2 B request requires a stored Phase A completion and D candidate");
 	}
 	const messages = buildPhaseBMessages({
 		question: input.question,
 		phaseA: input.aCompletion,
-		candidate: input.aOutcome.candidate,
+		candidate,
 	});
 	return {
 		seed,
@@ -624,17 +638,23 @@ export async function runQuestionV2(
 		readonly gateDetail?: unknown;
 		readonly attemptId: string | null;
 	}): TerminalState => {
-		if (!aOutcome || aOutcome.status !== "needs_reformat") {
-			throw new StorageError("Shadow Phase B terminal requires a D needs_reformat outcome");
+		if (!aOutcome || !phaseBCandidateOf(aOutcome)) {
+			throw new StorageError("Shadow Phase B terminal requires a D candidate outcome");
 		}
+		const dStatus = aOutcome.status;
+		if (dStatus !== "needs_reformat" && dStatus !== "parse_error") {
+			throw new StorageError("Shadow Phase B terminal requires a D needs_reformat or parse_error outcome");
+		}
+		const source = dStatus === "needs_reformat" ? "v2_d_needs_reformat_shadow" : "v2_d_parse_error_shadow";
 		decision({
 			attemptId: input.attemptId,
 			stage: "FINAL",
 			action: "terminal_anomaly",
-			outcome: "needs_reformat",
-			source: "v2_d_needs_reformat_shadow",
+			outcome: dStatus,
+			source,
 			detail: {
 				shadow: true,
+				d_status: dStatus,
 				gate_outcome: input.gateOutcome,
 				gate_detail: input.gateDetail ?? null,
 				d_detail: aOutcome.detail,
@@ -647,7 +667,7 @@ export async function runQuestionV2(
 			questionId: question.id,
 			reason: "parse_error",
 			attempted: true,
-			source: "v2_d_needs_reformat_shadow",
+			source,
 			stage: "D",
 			attemptsUsed,
 			recoveryKind: "none",
@@ -770,7 +790,7 @@ export async function runQuestionV2(
 		if (pendingAction === "a_solve") {
 			aCompletion = completion;
 			aPartial = isPartialResponse;
-			aOutcome = analyzeCompletionV9(question, completion, { partial: isPartialResponse });
+			aOutcome = analyzeCompletionV10(question, completion, { partial: isPartialResponse });
 			decision({
 				attemptId: attempt.intent.attempt_id,
 				stage: "D",
@@ -797,26 +817,33 @@ export async function runQuestionV2(
 				});
 				break;
 			}
+			const candidate = phaseBCandidateOf(aOutcome);
+			const visibleContent = (completion.content ?? "").trim().length > 0;
 			const canPhaseB =
-				aOutcome.status === "needs_reformat" &&
+				candidate !== null &&
+				(aOutcome.status === "needs_reformat" || aOutcome.status === "parse_error") &&
+				candidate.channel === "content" &&
 				phaseBMode !== "off" &&
 				!bAttempted &&
 				attemptsUsed < maxRequests &&
 				!isPartialResponse &&
-				completion.finishReason === "stop";
-			if (canPhaseB && aOutcome.status === "needs_reformat") {
+				completion.finishReason === "stop" &&
+				visibleContent;
+			if (canPhaseB && candidate !== null) {
 				decision({
 					attemptId: attempt.intent.attempt_id,
 					stage: "D",
 					action: "schedule_phase_b",
-					outcome: "needs_reformat",
+					outcome: aOutcome.status,
 					source: null,
 					detail: {
 						phase_b_mode: phaseBMode,
-						candidate_kind: aOutcome.candidate.kind,
-						candidate_channel: aOutcome.candidate.channel,
-						candidate_keys: aOutcome.candidate.candidateKeys,
-						candidate_values: aOutcome.candidate.candidateValues,
+						d_status: aOutcome.status,
+						candidate_rule: candidate.rule ?? null,
+						candidate_kind: candidate.kind,
+						candidate_channel: candidate.channel,
+						candidate_keys: candidate.candidateKeys,
+						candidate_values: candidate.candidateValues,
 					},
 					stageForEvent: "D",
 					recoveryKind: "constrained_submit",
@@ -837,7 +864,7 @@ export async function runQuestionV2(
 
 		// Phase B response: strict envelope checks -> parse -> V -> shadow/active terminal.
 		bAttempted = true;
-		if (!aCompletion || !aOutcome || aOutcome.status !== "needs_reformat") {
+		if (!aCompletion || !aOutcome || !phaseBCandidateOf(aOutcome)) {
 			throw new StorageError("v2 Phase B response exists without a D candidate from Phase A");
 		}
 		const bEnvelopeReject = isPartialResponse

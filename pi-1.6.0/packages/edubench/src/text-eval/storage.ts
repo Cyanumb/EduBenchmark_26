@@ -52,7 +52,7 @@ import {
 	RUN_PROTOCOL_VERSION_V2,
 	typeLabelV2,
 } from "./prompts-v2.ts";
-import { analyzeCompletionV9 } from "./recovery-v8.ts";
+import { analyzeCompletionV10, phaseBCandidateOf } from "./recovery-v8.ts";
 import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
@@ -1122,7 +1122,7 @@ function validateV2IntentRequest(
 			seed,
 		});
 		if (canonicalJson(request) !== canonicalJson(expected)) {
-			throw new StorageError("v2 A request does not match the frozen text-free-v2 prompt or decoding settings");
+			throw new StorageError("v2 A request does not match the frozen text-free-v3 prompt or decoding settings");
 		}
 		if (event.seed !== seed || event.enable_thinking !== (protocol.thinking === "high")) {
 			throw new StorageError("v2 A intent seed or enable_thinking does not match the frozen protocol");
@@ -1150,9 +1150,12 @@ function validateV2IntentRequest(
 		if (aResult.partial === true || aCompletion.finishReason !== "stop") {
 			throw new StorageError("v2 B request requires a complete normal-stop Phase A response");
 		}
-		const dOutcome = analyzeCompletionV9(question, aCompletion);
-		if (dOutcome.status !== "needs_reformat") {
-			throw new StorageError("v2 B request requires a D needs_reformat candidate from the saved Phase A response");
+		const dOutcome = analyzeCompletionV10(question, aCompletion);
+		const candidate = phaseBCandidateOf(dOutcome);
+		if (!candidate || candidate.channel !== "content") {
+			throw new StorageError(
+				"v2 B request requires a D needs_reformat/parse_error candidate from the saved Phase A response",
+			);
 		}
 		const messages = request.messages;
 		if (!Array.isArray(messages) || messages.length !== 2) {
@@ -1174,7 +1177,7 @@ function validateV2IntentRequest(
 		const expectedMessages = buildPhaseBMessages({
 			question,
 			phaseA: aCompletion,
-			candidate: dOutcome.candidate,
+			candidate,
 		});
 		if (canonicalJson(request.messages) !== canonicalJson(expectedMessages)) {
 			throw new StorageError("v2 B request does not match the anchored candidate evidence excerpt");

@@ -24,7 +24,10 @@ import { analyzeCompletion } from "../src/text-eval/recovery.ts";
 import {
 	analyzeCompletionV8,
 	analyzeCompletionV9,
+	analyzeCompletionV10,
 	parsePhaseBSubmission,
+	phaseBCandidateOf,
+	RECOVERY_VERSION_V10,
 	verifyPhaseBSubmission,
 } from "../src/text-eval/recovery-v8.ts";
 import { runTextBatch } from "../src/text-eval/run.ts";
@@ -725,14 +728,296 @@ describe("text-recover-v9 fill revalidation and terminal independent value extra
 		expect(candidateLike).toMatchObject({ status: "truncated" });
 	});
 
-	test("text-free-v2 prompt keeps natural guidance only and version constants are bumped", () => {
+	test("text-free-v3 prompt restores step-by-step guidance and version constants are bumped", () => {
 		const messages = buildAPromptMessages(makeRecoveryQuestion("single"));
 		expect(messages[0]?.content).toContain(
-			"请独立解题，必要时简要说明。确定答案后直接给出结论，不必重复分析。选择题写出所选字母；填空题按空位顺序给出实际填入的值，题目已给出的单位无需重复。",
+			"请独立解题，先认真分析题意和已知条件，逐步解答，最后清楚给出最终答案。选择题请写出所选选项的字母；填空题请按空位顺序写出最终填入的值，题面空位后已有的单位无需重复。",
 		);
 		expect(messages[0]?.content).not.toMatch(/JSON|FINAL_ANSWER|submit_answer|最后一行/);
-		expect(PROMPT_VERSION_V2).toBe("text-free-v2");
-		expect(RECOVERY_VERSION_V2).toBe("text-recover-v9");
+		expect(PROMPT_VERSION_V2).toBe("text-free-v3");
+		expect(RECOVERY_VERSION_V2).toBe("text-recover-v10");
+	});
+});
+
+describe("text-recover-v10 terminal answers, equation matching and open Phase B candidates", () => {
+	const arithFill: BlindQuestion = {
+		...makeRecoveryQuestion("fill"),
+		id: "v10-arith-fill",
+		question: "计算：3×(-1)+|-3| = ______．",
+	};
+	const factorFill: BlindQuestion = {
+		...makeRecoveryQuestion("fill"),
+		id: "v10-factor-fill",
+		question: "因式分解：m²-3m = ______．",
+	};
+	const pentagonFill: BlindQuestion = {
+		...makeRecoveryQuestion("fill"),
+		id: "v10-pentagon-fill",
+		question: "在凸五边形 ABCDE 中，∠A = ∠B = ∠C = 90°，∠D = ∠E，则 ∠D = ______°．",
+	};
+
+	test("v10 recovers decorated conclusion markers and bold/TeX wrapped fill answers", () => {
+		const highD0c3 = analyzeCompletionV10(
+			factorFill,
+			parsedCompletion({
+				content: "原式可提取公因式 $m$：\n$$m^2 - 3m = m \\cdot m - m \\cdot 3 = m(m - 3)$$\n\n故填：**$m(m-3)$**",
+			}),
+		);
+		expect(highD0c3).toMatchObject({ status: "valid", prediction: ["m(m-3)"] });
+		if (highD0c3.status === "valid") {
+			expect(highD0c3.rules).toContain("v10_terminal_conclusion_header");
+			expect(highD0c3.rules).toContain("v10_terminal_independent_value");
+			expect(highD0c3.rules).toContain("v9_wrapper_tex_inline_math");
+		}
+		expect(RECOVERY_VERSION_V10).toBe("text-recover-v10");
+	});
+
+	test("v10 recovers 结论/正确答案为/交叉行 choice conclusions and first-last consistent multiple-choice sets", () => {
+		const singleQ = makeRecoveryQuestion("single");
+		const dui = analyzeCompletionV10(
+			singleQ,
+			parsedCompletion({
+				content: "A、B、C 三项行为会产生污染物。使用太阳能热水器属于清洁能源利用。\n\n结论：D",
+			}),
+		);
+		expect(dui).toMatchObject({ status: "valid", prediction: ["D"], source: "v10_choice_consistent_claims" });
+		const ab28 = analyzeCompletionV10(
+			singleQ,
+			parsedCompletion({
+				content: ["**结论：C**", "", "**简要说明：**", "1. 选项 A 错误。", "", "综上，正确答案为 **C**。"].join(
+					"\n",
+				),
+			}),
+		);
+		expect(ab28).toMatchObject({ status: "valid", prediction: ["C"] });
+		if (ab28.status === "valid") expect(ab28.evidence).toHaveLength(2);
+		const crossLine = analyzeCompletionV10(
+			singleQ,
+			parsedCompletion({ content: "先分析四个选项。\n\n**结论：**\nC" }),
+		);
+		expect(crossLine).toMatchObject({ status: "valid", prediction: ["C"] });
+		const multipleQ = makeRecoveryQuestion("multiple");
+		const fca9 = analyzeCompletionV10(
+			multipleQ,
+			parsedCompletion({
+				content: [
+					"**答案：A, B, C, D**",
+					"",
+					"**解析：**",
+					"可能 D 不对。",
+					"重新检查一下。",
+					"如果选错怎么办？",
+					"",
+					"**结论**：A、B、C、D 均为正确选项。",
+				].join("\n"),
+			}),
+		);
+		expect(fca9).toMatchObject({
+			status: "valid",
+			prediction: ["A", "B", "C", "D"],
+			source: "v10_choice_consistent_claims",
+		});
+		if (fca9.status === "valid") {
+			expect(fca9.rules).toContain("v10_choice_first_last_agree");
+			expect(fca9.evidence).toHaveLength(2);
+		}
+	});
+
+	test("v10 rejects conflicting declarations and post-declaration questioning for choices", () => {
+		const multipleQ = makeRecoveryQuestion("multiple");
+		const conflict = analyzeCompletionV10(
+			multipleQ,
+			parsedCompletion({
+				content: "**答案：A、B、C**\n\n**结论**：A、B、C、D 均为正确选项。",
+			}),
+		);
+		expect(conflict).toMatchObject({ status: "conflict" });
+		const questioned = analyzeCompletionV10(
+			multipleQ,
+			parsedCompletion({
+				content: "**结论**：A、B、C、D 均为正确选项。\n\n等等，D 可能不对，是否选 ABC？",
+			}),
+		);
+		expect(questioned).toMatchObject({ status: "parse_error" });
+		expect(questioned.status).not.toBe("valid");
+		expect(phaseBCandidateOf(questioned)).toBeNull();
+	});
+
+	test("v10 recovers derived single-blank answers only when the last explicit result agrees", () => {
+		const pentagon = analyzeCompletionV10(
+			pentagonFill,
+			parsedCompletion({
+				content: [
+					"在凸五边形 $ABCDE$ 中，内角和为 $(5-2) \\times 180^\\circ = 540^\\circ$。",
+					"已知 $\\angle A = \\angle B = \\angle C = 90^\\circ$，则这部分的和为 $90^\\circ + 90^\\circ + 90^\\circ = 270^\\circ$。",
+					"剩余的 $\\angle D$ 和 $\\angle E$ 的和为 $540^\\circ - 270^\\circ = 270^\\circ$。",
+					"因为 $\\angle D = \\angle E$，所以 $\\angle D + \\angle E = 2 \\angle D = 270^\\circ$。",
+					"解得 $\\angle D = 135^\\circ$。",
+					"",
+					"135",
+				].join("\n"),
+			}),
+		);
+		expect(pentagon).toMatchObject({
+			status: "valid",
+			prediction: ["135"],
+			source: "v10_terminal_derived_value",
+		});
+		if (pentagon.status === "valid") {
+			expect(pentagon.rules).toContain("v10_derived_result_match");
+			expect(pentagon.rules).toContain("v10_terminal_independent_value");
+			expect(pentagon.evidence.map((item) => item.source)).toEqual([
+				"v10_derived_result_match",
+				"v10_terminal_independent_value",
+			]);
+		}
+		const arith = analyzeCompletionV10(
+			arithFill,
+			parsedCompletion({
+				content: [
+					"计算过程如下：",
+					"1.  先算乘法部分：$3 \\times (-1) = -3$",
+					"2.  再算绝对值部分：$|-3| = 3$",
+					"3.  最后算加法：$-3 + 3 = 0$",
+					"",
+					"0",
+				].join("\n"),
+			}),
+		);
+		expect(arith).toMatchObject({ status: "valid", prediction: ["0"] });
+		const mismatched = analyzeCompletionV10(
+			arithFill,
+			parsedCompletion({ content: "计算过程：\n$-3 + 3 = 1$\n\n0" }),
+		);
+		expect(mismatched).toMatchObject({ status: "parse_error" });
+		expect(mismatched.status).not.toBe("valid");
+		const noEquation = analyzeCompletionV10(arithFill, parsedCompletion({ content: "推导结束。\n\n135" }));
+		expect(noEquation).toMatchObject({ status: "parse_error" });
+		if (noEquation.status === "parse_error") {
+			expect(noEquation.candidate?.rule).toBe("v10_phase_b_standalone_value");
+		}
+		const sameParagraph = analyzeCompletionV10(arithFill, parsedCompletion({ content: "解得 $x = 5$\n5" }));
+		expect(sameParagraph).toMatchObject({ status: "parse_error" });
+		expect(phaseBCandidateOf(sameParagraph)).toBeNull();
+	});
+
+	test("v10 extracts equation RHS only when the left side matches the question blank", () => {
+		const matched = analyzeCompletionV10(factorFill, parsedCompletion({ content: "m²-3m = m(m-3)" }));
+		expect(matched).toMatchObject({ status: "valid", prediction: ["m(m-3)"] });
+		if (matched.status === "valid") expect(matched.rules).toContain("v10_question_matched_rhs");
+		const otherQuestion: BlindQuestion = {
+			...factorFill,
+			id: "v10-other-factor-fill",
+			question: "因式分解：a²-3a = ______．",
+		};
+		const unmatched = analyzeCompletionV10(otherQuestion, parsedCompletion({ content: "m²-3m = m(m-3)" }));
+		expect(unmatched).toMatchObject({ status: "parse_error" });
+		expect(phaseBCandidateOf(unmatched)).toBeNull();
+		const multipleEquals = analyzeCompletionV10(
+			factorFill,
+			parsedCompletion({ content: "m²-3m = m·m - m·3 = m(m-3)" }),
+		);
+		expect(multipleEquals).toMatchObject({ status: "parse_error" });
+		expect(phaseBCandidateOf(multipleEquals)).toBeNull();
+		const displayMathBody = analyzeCompletionV10(factorFill, parsedCompletion({ content: "$$m(m-3)$$" }));
+		expect(displayMathBody).toMatchObject({ status: "parse_error" });
+		const wholeBody = analyzeCompletionV10(arithFill, parsedCompletion({ content: "135" }));
+		expect(wholeBody).toMatchObject({ status: "valid", prediction: ["135"] });
+	});
+
+	test("v10 open Phase B candidates require complete conclusion evidence and V anchors values in the span", () => {
+		const standalone = analyzeCompletionV10(arithFill, parsedCompletion({ content: "推导过程略。\n\n0" }));
+		expect(standalone).toMatchObject({ status: "parse_error" });
+		if (standalone.status !== "parse_error") throw new Error("expected parse_error");
+		expect(standalone.candidate).toMatchObject({
+			kind: "fill",
+			channel: "content",
+			candidateKeys: null,
+			candidateValues: null,
+			rule: "v10_phase_b_standalone_value",
+		});
+		const accepted = parsePhaseBSubmission(arithFill, '{"status":"answered","answers":["0"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: arithFill,
+				phaseA: parsedCompletion({ content: "推导过程略。\n\n0" }),
+				dOutcome: standalone,
+				submission: accepted,
+			}),
+		).toMatchObject({
+			status: "accepted",
+			prediction: ["0"],
+			gate: "V_verified",
+		});
+		const wrong = parsePhaseBSubmission(arithFill, '{"status":"answered","answers":["1"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: arithFill,
+				phaseA: parsedCompletion({ content: "推导过程略。\n\n0" }),
+				dOutcome: standalone,
+				submission: wrong,
+			}),
+		).toMatchObject({ status: "rejected" });
+		const wrongCount = parsePhaseBSubmission(arithFill, '{"status":"answered","answers":["0","1"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: arithFill,
+				phaseA: parsedCompletion({ content: "推导过程略。\n\n0" }),
+				dOutcome: standalone,
+				submission: wrongCount,
+			}),
+		).toMatchObject({ status: "rejected" });
+
+		const derivationOnly = analyzeCompletionV10(
+			arithFill,
+			parsedCompletion({ content: "计算如下：\n3×(-1)+|-3| = 0\n然后继续检查。" }),
+		);
+		expect(derivationOnly).toMatchObject({ status: "parse_error" });
+		expect(phaseBCandidateOf(derivationOnly)).toBeNull();
+		const processList = analyzeCompletionV10(arithFill, parsedCompletion({ content: "计算结果依次为：-3、3、0。" }));
+		expect(processList).toMatchObject({ status: "parse_error" });
+		expect(phaseBCandidateOf(processList)).toBeNull();
+		const unresolved = analyzeCompletionV10(
+			makeRecoveryQuestion("single"),
+			parsedCompletion({ content: "推导如下。\n\n结论：尚不确定，可能选 A。" }),
+		);
+		expect(unresolved).toMatchObject({ status: "parse_error" });
+		expect(phaseBCandidateOf(unresolved)).toBeNull();
+
+		const choiceQ = makeRecoveryQuestion("single");
+		const choiceOpen = analyzeCompletionV10(
+			choiceQ,
+			parsedCompletion({ content: "推导略。\n\n结论：B（详见解析）" }),
+		);
+		expect(choiceOpen).toMatchObject({ status: "parse_error" });
+		if (choiceOpen.status !== "parse_error") throw new Error("expected parse_error");
+		expect(choiceOpen.candidate).toMatchObject({
+			kind: "choice",
+			channel: "content",
+			candidateKeys: null,
+			rule: "v10_phase_b_choice_conclusion",
+		});
+		const goodChoice = parsePhaseBSubmission(choiceQ, '{"status":"answered","answers":["B"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: choiceQ,
+				phaseA: parsedCompletion({ content: "推导略。\n\n结论：B（详见解析）" }),
+				dOutcome: choiceOpen,
+				submission: goodChoice,
+			}),
+		).toMatchObject({
+			status: "accepted",
+			prediction: ["B"],
+		});
+		const badChoice = parsePhaseBSubmission(choiceQ, '{"status":"answered","answers":["A"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: choiceQ,
+				phaseA: parsedCompletion({ content: "推导略。\n\n结论：B（详见解析）" }),
+				dOutcome: choiceOpen,
+				submission: badChoice,
+			}),
+		).toMatchObject({ status: "rejected" });
 	});
 });
 
@@ -1189,8 +1474,8 @@ describe("text-run-v3 protocol isolation, runner, sealing and receipt", () => {
 		expect(v2).toMatchObject({
 			protocol_version: "text-predictions-v1",
 			run_protocol_version: "text-run-v3",
-			prompt_version: "text-free-v2",
-			recovery_version: "text-recover-v9",
+			prompt_version: "text-free-v3",
+			recovery_version: "text-recover-v10",
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: true,
@@ -1620,6 +1905,92 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 		expect(events.some((e) => e.type === "terminal" && e.terminal?.outcome === "valid")).toBe(false);
 	});
 
+	test("shadow Phase B also accepts a v10 parse_error candidate and keeps the D-only parse_error terminal", async () => {
+		const server = await startSseReplyServer({
+			reply: (_body, index) =>
+				index === 0
+					? sseBody({ content: "推导过程略。\n\n0" })
+					: sseBody({ content: '{"status":"answered","answers":["0"]}' }),
+		});
+		const q: BlindQuestion = {
+			...fillQuestion("v2-shadow-parse-error"),
+			question: "UNIQUE_SHADOW_STEM_不应出现：3×(-1)+|-3| = ______．",
+			choices: {},
+		};
+		const fixture = await makeV2Run({ questions: [q], baseUrl: server.baseUrl, phaseBMode: "shadow" });
+		const terminal = await runQuestionV2(q, fixture.store, {
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(terminal).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "parse_error",
+			source: "v2_d_parse_error_shadow",
+			stage: "D",
+			attempts_used: 2,
+			recovery_kind: "none",
+		});
+		expect(server.requests).toHaveLength(2);
+		const bRequest = server.requests[1];
+		const serialized = JSON.stringify(bRequest.body);
+		expect(serialized).not.toContain("UNIQUE_SHADOW_STEM_不应出现");
+		expect(bRequest.body.stream).toBe(true);
+		expect(bRequest.body.tools).toBeUndefined();
+		expect(bRequest.body.temperature).toBe(0);
+		expect((bRequest.body.max_tokens as number) <= 64).toBe(true);
+		expect(bRequest.body.response_format).toMatchObject({ type: "json_schema" });
+		const events = fixture.store.events;
+		const schedule = events.find(
+			(event) => event.type === "recovery_decision" && event.action === "schedule_phase_b",
+		) as { outcome?: string; detail?: Record<string, unknown> } | undefined;
+		expect(schedule).toMatchObject({ outcome: "parse_error" });
+		expect(schedule?.detail).toMatchObject({
+			d_status: "parse_error",
+			candidate_rule: "v10_phase_b_standalone_value",
+		});
+		const verify = events.find((event) => event.type === "recovery_decision" && event.action === "verify_phase_b") as
+			| { outcome?: string; detail?: Record<string, unknown> }
+			| undefined;
+		expect(verify).toMatchObject({ outcome: "accepted" });
+		expect(verify?.detail).toMatchObject({
+			shadow: true,
+			shadow_prediction: ["0"],
+			terminal_effect: "none",
+		});
+		expect(events.some((event) => event.type === "terminal" && event.terminal?.outcome === "valid")).toBe(false);
+	});
+
+	test("pure derivation parse_error without complete conclusion evidence never schedules Phase B", async () => {
+		const server = await startSseReplyServer({
+			reply: () => sseBody({ content: "计算如下：\n3×(-1)+|-3| = 0\n然后继续检查。" }),
+		});
+		const q: BlindQuestion = {
+			...fillQuestion("v2-no-open-candidate"),
+			question: "计算：3×(-1)+|-3| = ______．",
+			choices: {},
+		};
+		const fixture = await makeV2Run({ questions: [q], baseUrl: server.baseUrl, phaseBMode: "shadow" });
+		const terminal = await runQuestionV2(q, fixture.store, {
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(terminal).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "parse_error",
+			source: "v2_d_parse_error",
+			stage: "D",
+			attempts_used: 1,
+		});
+		expect(server.requests).toHaveLength(1);
+		expect(
+			fixture.store.events.some(
+				(event) => event.type === "recovery_decision" && event.action === "schedule_phase_b",
+			),
+		).toBe(false);
+	});
+
 	test("length completion with partial=false never schedules Phase B in the v2 runner", async () => {
 		const server = await startSseReplyServer({
 			reply: () => sseBody({ content: "最终答案分别是 30 和 42", finishReason: "length" }),
@@ -1950,8 +2321,8 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 		const protocol = JSON.parse(await readFile(join(runDir, "protocol.json"), "utf8")) as Record<string, unknown>;
 		expect(protocol).toMatchObject({
 			run_protocol_version: "text-run-v3",
-			prompt_version: "text-free-v2",
-			recovery_version: "text-recover-v9",
+			prompt_version: "text-free-v3",
+			recovery_version: "text-recover-v10",
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: false,
@@ -2058,9 +2429,9 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 			different_prompt_version: true,
 			different_recovery_version: true,
 			base_prompt_version: "text-prompt-v3",
-			target_prompt_version: "text-free-v2",
+			target_prompt_version: "text-free-v3",
 			base_recovery_version: "text-recover-v7",
-			target_recovery_version: "text-recover-v9",
+			target_recovery_version: "text-recover-v10",
 			cross_protocol_identity: true,
 		});
 		expect(comparison.common_size).toBe(2);
