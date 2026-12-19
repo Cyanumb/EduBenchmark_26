@@ -26,7 +26,15 @@ const done = "data: [DONE]\n\n";
 
 async function collect(
 	chunks: string[],
-	options: { queue?: number; first?: number; idle?: number; total?: number; wait?: number[]; headers?: number } = {},
+	options: {
+		queue?: number;
+		first?: number;
+		idle?: number;
+		total?: number;
+		wait?: number[];
+		headers?: number;
+		disconnect?: boolean;
+	} = {},
 	records: StreamChunkEvent[] = [],
 ) {
 	const server = createServer(async (_req, res) => {
@@ -39,7 +47,10 @@ async function collect(
 			if (res.destroyed) return;
 			res.write(chunk);
 		}
-		res.end();
+		if (options.disconnect) {
+			await delay(40);
+			res.destroy();
+		} else res.end();
 	});
 	await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
 	const addr = server.address();
@@ -95,6 +106,26 @@ describe("SSE integrity and deadlines", () => {
 		const result = await collect([frame("42", "stop"), done], { wait: [0, 500], idle: 100 }, records);
 		expect(result).toMatchObject({ status: "transient_error", partial: true, meta: { stop_reason: "idle_timeout" } });
 		expect(replay(records)).toMatchObject({ partial: true, meta: { stop_reason: "idle_timeout" } });
+	});
+	for (const wire of [frame("A", "stop"), 'data: {"choices":[{"delta":{"content":"答案：A。']) {
+		test(`socket loss and torn frames agree on replay ${wire.length}`, async () => {
+			const records: StreamChunkEvent[] = [];
+			const live = await collect([wire], { disconnect: true }, records);
+			expect(live.status).toBe("transient_error");
+			if (live.status !== "transient_error") throw new Error("expected socket loss");
+			expect(replay(records)).toMatchObject({
+				partial: live.partial,
+				completion: live.completion ? { content: live.completion.content } : null,
+				meta: { protocol_errors: live.meta.protocol_errors, stop_reason: "transport_error" },
+			});
+		});
+	}
+	test("never choose between competing message and delta channels", async () => {
+		const wire = 'data: {"choices":[{"delta":{"content":"A"},"message":{"content":"B"},"finish_reason":"stop"}]}\n\n';
+		const records: StreamChunkEvent[] = [];
+		const live = await collect([wire], {}, records);
+		expect(live).toMatchObject({ status: "transient_error", completion: null, meta: { protocol_errors: 1 } });
+		expect(replay(records)).toMatchObject({ completion: null, meta: { protocol_errors: 1 } });
 	});
 	test("legacy derived records alone still require both finish and done", () => {
 		const records: StreamChunkEvent[] = [

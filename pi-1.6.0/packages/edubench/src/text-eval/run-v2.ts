@@ -24,7 +24,7 @@ import {
 	type RecoveryOutcomeV8,
 	verifyPhaseBSubmission,
 } from "./recovery-v8.ts";
-import { collectorFor, verifyTranscription } from "./recovery-v12.ts";
+import { collectorFor, RECOVERY_VERSION_V16, verifyTranscription } from "./recovery-v12.ts";
 import {
 	contextRefusal,
 	measurePrompt,
@@ -97,7 +97,7 @@ export class ServiceGuard {
 
 	/** Count fresh transport evidence only. A refusal to answer, an incorrect answer or a model length limit is a response. */
 	observe(store: RunStore, { intent, result }: AttemptViewV2): void {
-		const context = contextRefusal(result.http_status, result.raw_text);
+		const context = contextRefusal(result.http_status, result.raw_text, store.protocol);
 		if (context || (result.status === "response" && !result.partial)) {
 			this.consecutive = 0;
 			return;
@@ -106,8 +106,9 @@ export class ServiceGuard {
 		this.consecutive++;
 		const fatal = result.status === "fatal_error";
 		// Reserve the last attempt for a deliberate resume after repeated failures, even across restarts.
-		const repeated = intent.phase === "t_retry" && result.status !== "response";
-		if (!fatal && this.consecutive < 2 && !repeated) return;
+		const lastRetryAtRisk =
+			intent.attempt_no >= store.protocol.max_requests_per_question - 1 && result.status !== "response";
+		if (!fatal && this.consecutive < 2 && !lastRetryAtRisk) return;
 		const reason = fatal ? "fatal" : "service_unavailable";
 		store.appendDecision({
 			question_id: intent.question_id,
@@ -304,9 +305,9 @@ async function loadAttemptsV2(questionId: string, store: RunStore): Promise<Atte
 			},
 			records,
 		);
-		const reconstructed = restored?.completion;
 		let result: RequestResultEvent;
-		if (restored && reconstructed) {
+		if (restored?.completion) {
+			const reconstructed = restored.completion;
 			result = store.appendResult({
 				question_id: questionId,
 				attempt_id: intent.attempt_id,
@@ -346,10 +347,13 @@ async function loadAttemptsV2(questionId: string, store: RunStore): Promise<Atte
 				attempt_id: intent.attempt_id,
 				phase: intent.phase,
 				base_phase: intent.base_phase,
-				status: "interrupted",
-				http_status: null,
-				duration_ms: 0,
-				error: "unresolved v2 request intent recovered on resume with no persisted stream fragments",
+				status: restored ? "bad_response" : "interrupted",
+				http_status: restored ? 200 : null,
+				duration_ms: restored?.meta.duration_ms ?? 0,
+				...(restored ? { raw_text: restored.raw, stream_meta: restored.meta } : {}),
+				error: restored
+					? (restored.error ?? "no usable SSE frames")
+					: "unresolved v2 request intent recovered on resume with no persisted stream fragments",
 				collection_stage: stage,
 				recovery_kind: "none",
 			});
@@ -358,7 +362,7 @@ async function loadAttemptsV2(questionId: string, store: RunStore): Promise<Atte
 				attempt_id: intent.attempt_id,
 				stage,
 				action: "recover_unresolved_intent",
-				outcome: "interrupted_no_stream_fragments",
+				outcome: restored ? "recovered_bad_response" : "interrupted_no_stream_fragments",
 				source: null,
 				detail: { phase: intent.phase, base_phase: intent.base_phase, stream_records: records.length },
 				collection_stage: stage,
@@ -512,7 +516,9 @@ async function sendAttemptV2(input: {
 			attempt_id: attemptId,
 			phase: intent.phase,
 			base_phase: intent.base_phase,
-			status: contextRefusal(streamResult.http_status, streamResult.raw_text) ? "http_error" : "fatal_error",
+			status: contextRefusal(streamResult.http_status, streamResult.raw_text, store.protocol)
+				? "http_error"
+				: "fatal_error",
 			stream_meta: streamResult.meta,
 			http_status: streamResult.http_status,
 			duration_ms: streamResult.duration_ms,
@@ -726,8 +732,8 @@ export async function runQuestionV2(
 			attempt = existing;
 			if (
 				attempt.result.status === "fatal_error" &&
-				!contextRefusal(attempt.result.http_status, attempt.result.raw_text) &&
-				(!store.protocol.inference || !providerRejection(attempt.result))
+				!contextRefusal(attempt.result.http_status, attempt.result.raw_text, store.protocol) &&
+				(store.protocol.recovery_version !== RECOVERY_VERSION_V16 || !providerRejection(attempt.result))
 			) {
 				throw new TextRunFatalError(
 					`Saved fatal request error (${attempt.result.error ?? "unknown"})`,
@@ -787,7 +793,7 @@ export async function runQuestionV2(
 		const stageLetter: CollectionStage = pendingAction === "b_submit" ? "B" : "A";
 		const isPartialResponse = result.status === "response" && result.partial === true;
 		if (result.status !== "response") {
-			const context = contextRefusal(result.http_status, result.raw_text);
+			const context = contextRefusal(result.http_status, result.raw_text, store.protocol);
 			retry = retryPlan(store.protocol, attempt.intent, result);
 			const exhausted = providerRejection(result) && attemptsUsed === maxRequests;
 			decision({
@@ -827,7 +833,7 @@ export async function runQuestionV2(
 					attemptsUsed,
 					recoveryKind: "none",
 				});
-			} else if (phaseBMode === "shadow" && pendingAction === "b_submit" && !exhausted) {
+			} else if (phaseBMode === "shadow" && pendingAction === "b_submit") {
 				terminal = shadowTerminal({
 					gateOutcome: result.status,
 					gateDetail: { error: result.error ?? null, http_status: result.http_status },

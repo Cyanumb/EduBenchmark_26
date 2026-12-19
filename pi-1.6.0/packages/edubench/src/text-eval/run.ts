@@ -44,7 +44,7 @@ function isUncertainTransientFailure(result: RequestResultEvent): boolean {
 	return /timed out|timeout|transport error|connection|socket|fetch failed|aborted|response read error/i.test(error);
 }
 
-export type RunBatchOptions = RunV2Options;
+export type RunBatchOptions = Omit<RunV2Options, "service">;
 
 export type RunBatchSummary = {
 	readonly planned: number;
@@ -618,7 +618,8 @@ export async function runTextBatch(store: RunStore, input: RunBatchOptions): Pro
 			const question = pending[index];
 			if (!question) return;
 			try {
-				await runQuestion(question, store, options);
+				if (isV2Protocol(store.protocol)) await runQuestionV2(question, store, options);
+				else await runQuestion(question, store, options);
 				completed++;
 				options.onProgress?.({ completed, pending: pending.length, questionId: question.id });
 			} catch (error) {

@@ -1,5 +1,6 @@
 /** Bound transport retries to non-answers. A local context refusal never changes the question or its seed. */
 import { isPlainObject } from "./normalization.ts";
+import { RECOVERY_VERSION_V16 } from "./recovery-v12.ts";
 import type {
 	CompletionRequestBody,
 	ContextBudget,
@@ -18,17 +19,30 @@ function rejectionBody(raw: string) {
 	return { message: raw };
 }
 
-export function contextRefusal(status: number | null, raw: string | undefined): boolean {
+export function contextRefusal(
+	status: number | null,
+	raw: string | undefined,
+	protocol?: Pick<TextProtocol, "recovery_version">,
+): boolean {
 	if (status === 413) return true;
 	if (!raw || ![400, 422, 500, 503].includes(status ?? 0)) return false;
 	const body = rejectionBody(raw);
-	const message = [body.type, body.code, body.message, body.detail]
+	const current = !protocol || protocol.recovery_version === RECOVERY_VERSION_V16;
+	const message = [body.type, body.code, body.message, body.detail, current ? body.error : null]
 		.filter((item) => typeof item === "string")
 		.join(" ");
-	// A busy gateway may say "request exceeds rate limit". That is not a question-specific refusal.
-	if ((status === 500 || status === 503) && /(?:rate|quota|capacity|concurrency|overload|限流)/iu.test(message))
+	// Older retry links must validate with the same classifier that created them. A gateway throughput
+	// limit can also say "request exceeds ...", so new runs require affirmative input/context evidence.
+	if (!current && /request (?:exceeds|is too large)/iu.test(message)) return true;
+	if (
+		current &&
+		/(?:^|[ _-])(?:rate[_ -]?limit|quota|throughput|overload|concurrency|tokens? per (?:minute|second))|限流/iu.test(
+			message,
+		) &&
+		!/context[_ -](?:length|window|size)[_ -](?:exceeded|overflow)|prompt[_ -]too[_ -]long/iu.test(message)
+	)
 		return false;
-	return /(?:context[_ -](?:length|window|size)[_ -](?:exceeded|overflow|limit)|exceed(?:s|ed)?[ _-](?:the[ _-])?context[ _-]size|context[_ -]overflow|prompt[_ -]too[_ -]long|n_ctx.{0,32}(?:exceed|small|limit)|exceed(?:s|ed)? (?:the )?(?:available |maximum )?(?:context|n_ctx)|(?:maximum|max) context length|prompt (?:is )?too long|request (?:exceeds|is too large)|too many (?:input |prompt )?tokens|n_prompt_tokens.*n_ctx|(?:prompt|input).{0,40}(?:longer than |exceeds? |too large for ).{0,30}(?:context|tokens)|上下文.{0,8}(?:超限|过长|超过))/iu.test(
+	return /(?:context[_ -](?:length|window|size)[_ -](?:exceeded|overflow|limit)|exceed(?:s|ed)?[ _-](?:the[ _-])?context[ _-]size|context[_ -]overflow|prompt[_ -]too[_ -]long|n_ctx.{0,32}(?:exceed|small|limit)|exceed(?:s|ed)? (?:the )?(?:available |maximum )?(?:context|n_ctx)|(?:maximum|max) context length|prompt (?:is )?too long|too many (?:input |prompt )?tokens|n_prompt_tokens.*n_ctx|(?:prompt|input).{0,40}(?:longer than |exceeds? |too large for ).{0,30}(?:context|tokens)|上下文.{0,8}(?:超限|过长|超过))/iu.test(
 		message,
 	);
 }
@@ -136,12 +150,15 @@ export function retryPlan(
 	if (
 		!protocol.inference ||
 		(previous.base_phase !== "a_solve" && previous.base_phase !== "b_submit") ||
+		(protocol.recovery_version !== RECOVERY_VERSION_V16 &&
+			(previous.base_phase === "b_submit" || result.status === "fatal_error")) ||
 		previous.attempt_no >= protocol.max_requests_per_question ||
 		result.status === "response" ||
+		result.response !== undefined ||
 		(result.status === "fatal_error" && !providerRejection(result))
 	)
 		return null;
-	if (contextRefusal(result.http_status, result.raw_text)) {
+	if (contextRefusal(result.http_status, result.raw_text, protocol)) {
 		if (previous.base_phase === "b_submit") return null;
 		const budget = budgetFromError(result.raw_text ?? "", protocol);
 		if (!budget || outputBudget(previous.request.max_tokens, budget) >= previous.request.max_tokens) return null;

@@ -178,9 +178,95 @@ const cases: Case[] = [
 	[fill, "我认为是某个奇数。", null],
 	[fill, "最终答案：0。最后填写1或2。", null],
 	[single, "我选 A。最后我确定选 B。", null],
+	[single, "我认为是 A。最终我会选 B。", null],
+	[fill, "我认为是 42。最后我会填写 43。", null],
+	[fill, "答案：42。最后改填43。", ["43"]],
+	[single, "答案：A。实际上应该选 B。", null],
+	[single, "答案：A。更正为B。", ["B"]],
+	[single, "我认为是 A。我改变主意了，现在选择 B。", ["B"]],
+	[single, "答案：A。不，应该选 B。\n**最终答案：C。**", null],
+	[single, "**最终答案：C。**\n我最终选择的是【D】。", null],
+	[single, "答案：A。**我最后会选择 B。**", null],
+	[single, "推导完毕。\n选项 A 正确。", ["A"]],
+	[single, "A，因为 B、C、D 都不正确。", ["A"]],
+	[single, "我认为是 A，因为其他选项均不正确。", ["A"]],
+	[single, "The correct answer is A, because 4 is not odd.", ["A"]],
+	[single, "A，因为 A 不正确。", null],
+	[single, "A，因为这个选项是错误的。", null],
+	[single, "The correct answer is A, because A is wrong.", null],
+	[single, "A，因为我不能选 A。", null],
+	[single, "A，因为这一项可能不对。", null],
+	[single, "The correct answer is A, because this is wrong.", null],
+	[single, '我选 A。\n```json\n["B"]\n```', null],
+	[single, '```json\n["A"]\n```\n最终我选 C。', null],
+	[single, '```json\n["A"]\n```\n最终我选 A。', ["A"]],
+	[multiple, "我认为是 A、B。**最终答案：B、D 都正确。**", null],
+	[multiple, "我会选 C 和 D，因为 A、B 都不正确。", ["C", "D"]],
+	[multiple, "A、C，因为其中 A 是错的。", null],
+	[fill, "我认为是 42。**最后填写43。**", null],
+	[fill, "最后填写不出来。", null],
+	[fill, "最后填写暂时无法解题。", null],
+	[fill, "最后填写 我答不出来。", null],
+	[fill, "最后填写 我答不出来（见上）。", null],
+	[fill, "最后填写 放弃。", null],
+	[fill, "最后填写 不回答（见上）。", null],
+	[fill, "最后填写 我不回答。", null],
+	[fill, "最后填写 无法求解。", null],
+	[fill, "最终答案：没有实数解。", ["没有实数解"]],
+	[pair, "我认为是 1、2。第一空为3，第二空为4。", null],
+	[pair, "我认为是 1、2。第一空填2，第二空填1。", null],
+	[pair, "最终答案是 1、2。\n第一空：3\n第二空：4", null],
+	[pair, "第一空填30，第二空填42。", ["30", "42"]],
+	[pair, "第一个空填 -3，第二个空填 +4。", ["-3", "+4"]],
+	[pair, "第一空填 30，第三空填 42。", null],
+	[pair, "第二空填 30，第一空填 42。", null],
+	[pair, "我认为是 1、2。第一空填 1，第二空填 2。", ["1", "2"]],
+	[pair, "第一空填 30，第二空不确定。", null],
+	[single, "我最终的选择是 B。", ["B"]],
+	[single, "我最后提交 B。", ["B"]],
+	[fill, "答：43。", ["43"]],
+	[fill, "最后我写 43。", ["43"]],
+	[fill, "我提交的答案是 43。", ["43"]],
+	[fill, "填空的最终答案为 43。", ["43"]],
+	[multiple, "Both B and D are correct.", ["B", "D"]],
+	[single, "答案：A。我最终的选择是 B。", null],
+	[single, "我认为是 A。**我提交的答案是 B**。", null],
+	[single, "我认为是 A。最后我会选 B。", null],
+	[fill, "我认为是 42。**答：43**。", null],
+	[fill, "答案：42。最后我写43。", null],
+	[fill, "答案：42。最后的答案：43。", null],
+	[multiple, "我认为是 A、C。Both B and D are correct.", null],
 ];
 
 describe("visible commitments and conflicting submissions", () => {
+	test("a display wrapper cannot hide an incompatible answer from either D or B", () => {
+		for (const [q, first, second] of [
+			[single, "A", "我最后会选 B"],
+			[single, "A", "B"],
+			[single, "A", "The correct answer is B"],
+			[multiple, "A、C", "选项 B、D 都正确"],
+			[multiple, "A、C", "我认为是 B、D"],
+			[fill, "42", "最后填写 43"],
+			[fill, "42", "43"],
+			[pair, "1、2", "第一空填2，第二空填1"],
+		] as const) {
+			for (const wrapper of ["**", "__"]) {
+				for (const body of [
+					`${wrapper + second}。${wrapper}`,
+					`${wrapper + second + wrapper}。`,
+					wrapper + second + wrapper,
+					`### ${second}`,
+				]) {
+					for (const prefix of [`答案：${first}。`, `答案：D。更正：我认为是 ${first}。\n`]) {
+						const content = prefix + body;
+						const result = analyze(q, parsedCompletion({ content }));
+						expect(result.status, content).not.toBe("valid");
+						expect(phaseBCandidateOf(result), content).toBeNull();
+					}
+				}
+			}
+		}
+	});
 	test("the same answer grammar applies before and after corrections and across delimiters", () => {
 		const groups = [
 			[

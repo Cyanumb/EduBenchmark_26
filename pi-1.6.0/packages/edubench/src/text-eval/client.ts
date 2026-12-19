@@ -164,7 +164,18 @@ export async function callCompletion(input: CallCompletionInput): Promise<Comple
 	return { status: "response", http_status: response.status, duration_ms: duration, completion };
 }
 
-type Interruption = "queue_timeout" | "first_token_timeout" | "idle_timeout" | "total_timeout" | "transport_error";
+const INTERRUPTIONS = [
+	"queue_timeout",
+	"first_token_timeout",
+	"idle_timeout",
+	"total_timeout",
+	"transport_error",
+] as const;
+type Interruption = (typeof INTERRUPTIONS)[number];
+
+export function isStreamInterruption(reason: unknown): reason is Interruption {
+	return INTERRUPTIONS.some((value) => reason === value);
+}
 
 export type StreamStopReason =
 	| Interruption
@@ -473,7 +484,13 @@ function createStreamDecoder(input: DecoderOptions, emit: (event: StreamChunkEve
 			protocolError = "invalid choices envelope";
 			return;
 		}
-		if (!Array.isArray(choices) || choices.length === 0) return;
+		if (!Array.isArray(choices) || choices.length === 0) {
+			if (payload.usage == null && payload.timings == null) {
+				protocolErrors++;
+				protocolError = "missing SSE choice and accounting data";
+			}
+			return;
+		}
 		const choice = choices[0];
 		if (!isPlainObject(choice) || choices.length !== 1 || (choice.index !== undefined && choice.index !== 0)) {
 			protocolErrors++;
@@ -486,6 +503,8 @@ function createStreamDecoder(input: DecoderOptions, emit: (event: StreamChunkEve
 				? choice.message
 				: null;
 		if (
+			(choice.delta != null && choice.message != null) ||
+			(!deltaFields && choice.finish_reason == null) ||
 			(choice.delta != null && !isPlainObject(choice.delta)) ||
 			(choice.message != null && !isPlainObject(choice.message)) ||
 			(choice.finish_reason != null && (typeof choice.finish_reason !== "string" || !choice.finish_reason.trim())) ||
@@ -631,8 +650,14 @@ function createStreamDecoder(input: DecoderOptions, emit: (event: StreamChunkEve
 			// Transport completeness and generation length are independent. The collector still gates "length".
 			const terminalEof = cleanEof && (finishReason === "stop" || finishReason === "length");
 			const partial = !finishSeen || !(doneSeen || terminalEof) || protocolErrors > 0 || !!interruption;
-			const completion = buildCompletion(reason, duration);
-			return { completion, partial, meta: meta(reason, duration), error: protocolError };
+			// Keep a damaged envelope distinguishable from an intent for which no stream ever arrived.
+			const completion = !tokenEvents && (!finishSeen || protocolErrors) ? null : buildCompletion(reason, duration);
+			return {
+				completion,
+				partial: completion !== null && partial,
+				meta: meta(completion || interruption ? reason : "protocol_error", duration),
+				error: protocolError,
+			};
 		},
 	};
 }
@@ -653,13 +678,8 @@ export function replayStream(input: DecoderOptions, records: readonly unknown[])
 	for (const record of chunks) {
 		if (typeof record.at_ms === "number") at = Math.max(at, record.at_ms);
 		if (record.kind === "interruption") {
-			interruption =
-				record.reason === "idle_timeout" ||
-				record.reason === "total_timeout" ||
-				record.reason === "first_token_timeout" ||
-				record.reason === "queue_timeout"
-					? record.reason
-					: "transport_error";
+			if (!isStreamInterruption(record.reason)) throw new Error("Invalid stream interruption");
+			interruption = record.reason;
 			continue;
 		}
 		if (raw) {
@@ -688,12 +708,8 @@ export function replayStream(input: DecoderOptions, records: readonly unknown[])
 	// Replay the final unterminated block just as the live reader does at a normal EOF.
 	if (raw && !interruption && !decoder.done) decoder.eof();
 	const decoded = decoder.finish(at, interruption);
-	if (
-		!decoded.completion ||
-		(!decoded.meta.token_events && !decoded.meta.finish_reason && !decoded.meta.protocol_errors)
-	)
-		return null;
 	const meta = { ...decoded.meta, recovered_from_stream: true, stream_records: records.length, raw_frames: raw };
+	if (!decoded.completion) return { completion: null, partial: false, meta, raw: decoder.raw, error: decoded.error };
 	const data = decoded.completion.raw;
 	const completion = { ...decoded.completion, raw: { ...(isPlainObject(data) ? data : {}), _stream: meta } };
 	return { completion, partial: decoded.partial, meta };
@@ -785,7 +801,7 @@ export async function callCompletionStream(input: StreamingCallInput): Promise<S
 		if (decoder.done) await reader.cancel().catch(() => {});
 		const duration_ms = elapsed();
 		const { completion, partial, meta, error } = decoder.finish(duration_ms);
-		if (!completion || (!meta.token_events && (!meta.finish_reason || meta.protocol_errors))) {
+		if (!completion) {
 			return {
 				status: "transient_error",
 				http_status: 200,

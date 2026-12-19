@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import lockfile from "proper-lockfile";
 import { parseBlindDataset } from "./blind.ts";
+import { isStreamInterruption } from "./client.ts";
 import { sanitizeServerProps, serverPropsIdentitySha256, validateSanitizedServerPropsSummary } from "./config.ts";
 import { inferenceRuntime, thinkingObservation, validateInference } from "./inference.ts";
 import { sha256File } from "./model-identity.ts";
@@ -63,15 +64,8 @@ import {
 	RUN_PROTOCOL_VERSION_V2,
 	typeLabelV2,
 } from "./prompts-v2.ts";
-import { parsePhaseBSubmission, phaseBCandidateOf, RECOVERY_VERSION_V10, RECOVERY_VERSION_V11 } from "./recovery-v8.ts";
-import {
-	collectorFor,
-	RECOVERY_VERSION_V12,
-	RECOVERY_VERSION_V13,
-	RECOVERY_VERSION_V14,
-	RECOVERY_VERSION_V15,
-	verifyTranscription,
-} from "./recovery-v12.ts";
+import { parsePhaseBSubmission, phaseBCandidateOf } from "./recovery-v8.ts";
+import { collectorFor, streamingRecovery, verifyTranscription } from "./recovery-v12.ts";
 import { contextRefusal, outputBudget, providerRejection, retryPlan } from "./request-policy.ts";
 import {
 	ANOMALY_REASONS,
@@ -291,6 +285,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 		throw new StorageError("Unsupported run_protocol_version");
 	}
 	const protocolIsV2 = value.run_protocol_version === RUN_PROTOCOL_VERSION_V2;
+	const recovery = protocolIsV2 ? streamingRecovery(value.recovery_version) : undefined;
 	if (protocolIsV2) {
 		for (const key of [
 			"collection_protocol",
@@ -333,15 +328,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 		if (value.prompt_sha256 !== currentV2.promptSha256 || value.tool_schema_sha256 !== currentV2.toolSchemaSha256) {
 			throw new StorageError("Saved prompt or tool schema fingerprint does not match this build");
 		}
-		if (
-			value.recovery_version !== RECOVERY_VERSION_V2 &&
-			value.recovery_version !== RECOVERY_VERSION_V12 &&
-			value.recovery_version !== RECOVERY_VERSION_V13 &&
-			value.recovery_version !== RECOVERY_VERSION_V14 &&
-			value.recovery_version !== RECOVERY_VERSION_V15 &&
-			value.recovery_version !== RECOVERY_VERSION_V10 &&
-			value.recovery_version !== RECOVERY_VERSION_V11
-		) {
+		if (!recovery) {
 			throw new StorageError("Unsupported recovery_version");
 		}
 		if (value.collection_protocol !== COLLECTION_PROTOCOL_V2)
@@ -443,13 +430,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 		throw new StorageError("Invalid protocol_hash");
 	}
 	const protocol = value as unknown as TextProtocol;
-	if (
-		protocol.recovery_version === RECOVERY_VERSION_V2 ||
-		protocol.recovery_version === RECOVERY_VERSION_V15 ||
-		protocol.recovery_version === RECOVERY_VERSION_V14 ||
-		protocol.recovery_version === RECOVERY_VERSION_V13 ||
-		protocol.recovery_version === RECOVERY_VERSION_V12
-	) {
+	if (recovery?.inference) {
 		if (protocol.inference?.backend === "openai-compatible" && (decoding.top_k !== 0 || decoding.min_p !== 0))
 			throw new StorageError("Portable OpenAI protocol cannot claim top_k or min_p controls");
 		if (protocol.timeout_ms > 2147483647 || protocol.retry_backoff_ms > 2147483647)
@@ -1363,6 +1344,7 @@ function verifyRecoveredTerminal(
 		protocol.phase_b_mode === "active" &&
 		b?.response &&
 		!b.partial &&
+		!(isPlainObject(b.stream_meta) && Number(b.stream_meta.protocol_errors ?? 0)) &&
 		!b.response.toolCalls.length &&
 		thinkingObservation(b.response) === "no_visible_reasoning" &&
 		terminal.source === "v2_phase_b_verified" &&
@@ -1510,7 +1492,8 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 			const rawResponse = response.raw ?? null;
 			validator.rawResponsesHash.update(`${canonicalJson(rawResponse)}\n`);
 		} else if (event.status === "fatal_error") {
-			if (!isV2Protocol(protocol) || !contextRefusal(event.http_status, event.raw_text)) meta.fatalError = true;
+			if (!isV2Protocol(protocol) || !contextRefusal(event.http_status, event.raw_text, protocol))
+				meta.fatalError = true;
 		}
 		meta.resultCount++;
 		meta.openIntentCount--;
@@ -1540,13 +1523,22 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 		}
 		if (
 			meta.fatalError &&
-			protocol.inference &&
+			protocol.recovery_version === RECOVERY_VERSION_V2 &&
 			event.terminal.outcome === "anomaly" &&
-			event.terminal.source === "v2_provider_rejections_exhausted" &&
 			meta.intentCount === protocol.max_requests_per_question
 		) {
 			const last = validator.activeByQuestion.get(event.question_id)?.findLast((e) => e.type === "request_result");
-			if (last && providerRejection(last)) meta.fatalError = false;
+			const shadow =
+				last?.base_phase === "b_submit" &&
+				protocol.phase_b_mode === "shadow" &&
+				event.terminal.stage === "D" &&
+				event.terminal.source.endsWith("_shadow");
+			if (
+				last &&
+				providerRejection(last) &&
+				(shadow || event.terminal.source === "v2_provider_rejections_exhausted")
+			)
+				meta.fatalError = false;
 		}
 		if (event.terminal.outcome === "valid") {
 			if (meta.responseCount === 0) throw new StorageError("Valid terminal has no response result");
@@ -2240,10 +2232,7 @@ export async function readStreamRecords(runDir: string, attemptId: string): Prom
 		const event = entry.record;
 		if (
 			done ||
-			(event.kind === "interruption" &&
-				!["transport_error", "idle_timeout", "total_timeout", "queue_timeout", "first_token_timeout"].includes(
-					String(event.reason),
-				)) ||
+			(event.kind === "interruption" && !isStreamInterruption(event.reason)) ||
 			(event.kind === "sse_chunk" && typeof event.text !== "string") ||
 			(event.kind === "finish" && typeof event.finish_reason !== "string") ||
 			(event.kind === "token" &&

@@ -6,6 +6,7 @@ import { parseBlindDataset } from "../src/text-eval/blind.ts";
 import { sha256Hex } from "../src/text-eval/normalization.ts";
 import { deriveSeed, requestSha256 } from "../src/text-eval/prompts.ts";
 import { buildV2RequestForValidation } from "../src/text-eval/prompts-v2.ts";
+import { contextRefusal, retryPlan } from "../src/text-eval/request-policy.ts";
 import { runTextBatch } from "../src/text-eval/run.ts";
 import { buildProtocol, createTextRun, RunStore, sealTextRun, verifyTextRunSeal } from "../src/text-eval/storage.ts";
 import {
@@ -32,6 +33,7 @@ async function fixture(
 	handler: (request: MockHttpRequest) => MockReply,
 	questions = [singleQuestion("q")],
 	concurrency = 1,
+	mode: "active" | "shadow" = "active",
 ) {
 	const server = await startMockServer(handler);
 	cleanup.push(server.close);
@@ -63,7 +65,7 @@ async function fixture(
 		timeoutMs: 3000,
 		idleTimeoutMs: 500,
 		collectionProtocol: "text-collect-v2",
-		phaseBMode: "active",
+		phaseBMode: mode,
 		codeCommit: null,
 	});
 	const runDir = await createTextRun({ outputRoot: root, protocol, blind });
@@ -154,23 +156,88 @@ describe("single-question failures, retry and crash recovery", () => {
 		expect(f.server.requests).toHaveLength(questions.length + 3);
 		await f.seal();
 	}, 10_000);
-	test("a paused B submission resumes only its constrained transcription", async () => {
-		let outage = true;
+	for (const status of [401, 503])
+		test(`a paused B submission resumes only its constrained transcription ${status}`, async () => {
+			let outage = true;
+			const f = await fixture(
+				({ body }) => {
+					if (!body.response_format) return reply("最终两个空分别是 30 和 42。");
+					return outage ? { status } : reply('{"status":"answered","answers":["30","42"]}');
+				},
+				[fillQuestion("pair", { question: "填 ____，再填 ____。" })],
+			);
+			await expect(runTextBatch(f.store, f.options)).rejects.toThrow(/paused/i);
+			expect(f.store.terminals.size).toBe(0);
+			expect(f.server.requests).toHaveLength(2);
+			outage = false;
+			const resumed = await f.resume();
+			expect(f.server.requests).toHaveLength(3);
+			expect(f.server.requests[1].rawBody).toBe(f.server.requests[2].rawBody);
+			expect(resumed.terminals.get("pair")).toMatchObject({
+				stage: "V",
+				prediction: ["30", "42"],
+				attempts_used: 3,
+			});
+			await f.seal();
+		});
+	test("an exhausted shadow B preserves the D decision and seals without re-solving", async () => {
 		const f = await fixture(
-			({ body }) => {
-				if (!body.response_format) return reply("最终两个空分别是 30 和 42。");
-				return outage ? { status: 401 } : reply('{"status":"answered","answers":["30","42"]}');
-			},
+			({ body }) => (body.response_format ? { status: 401 } : reply("最终两个空分别是 30 和 42。")),
 			[fillQuestion("pair", { question: "填 ____，再填 ____。" })],
+			1,
+			"shadow",
 		);
 		await expect(runTextBatch(f.store, f.options)).rejects.toThrow(/paused/i);
-		expect(f.store.terminals.size).toBe(0);
-		outage = false;
+		await expect(f.resume()).rejects.toThrow(/paused/i);
 		const resumed = await f.resume();
-		expect(f.server.requests).toHaveLength(3);
-		expect(f.server.requests[1].rawBody).toBe(f.server.requests[2].rawBody);
-		expect(resumed.terminals.get("pair")).toMatchObject({ stage: "V", prediction: ["30", "42"], attempts_used: 3 });
+		expect(resumed.terminals.get("pair")).toMatchObject({
+			outcome: "anomaly",
+			stage: "D",
+			attempts_used: 3,
+			source: "v2_d_needs_reformat_shadow",
+		});
+		expect(f.server.requests.filter((r) => !r.body.response_format)).toHaveLength(1);
 		await f.seal();
+	});
+	test("a gateway limit is not a question-specific context refusal", async () => {
+		const message = "Request exceeds the server's current throughput limit. Please retry later.";
+		const f = await fixture(
+			() => ({ status: 503, body: { error: { message } } }),
+			[singleQuestion("1"), singleQuestion("2")],
+		);
+		await expect(runTextBatch(f.store, f.options)).rejects.toThrow(/paused/i);
+		expect(f.server.requests).toHaveLength(2);
+		expect(f.store.terminals.size).toBe(0);
+	});
+	test("honor explicit context counts on 5xx and preserve the pre-v16 replay policy", async () => {
+		const f = await fixture(({ index }) =>
+			index === 0
+				? {
+						status: 500,
+						body: {
+							error: {
+								message: "Cannot generate requested tokens: context length exceeded",
+								n_ctx: 1024,
+								n_prompt_tokens: 633,
+							},
+						},
+					}
+				: reply("A"),
+		);
+		await runTextBatch(f.store, f.options);
+		expect(f.server.requests[1].body.max_tokens).toBe(391);
+		await f.seal();
+		const previous = f.store.events.find((e) => e.type === "request_intent");
+		const result = f.store.events.find((e) => e.type === "request_result");
+		if (!previous || !result) throw new Error("missing attempt");
+		const old = { ...f.store.protocol, recovery_version: "text-recover-v15" as const };
+		expect(retryPlan(old, previous, result)?.budget?.prompt_tokens).toBe(633);
+		const ambiguous = JSON.stringify({
+			error: { message: "request exceeds limit", n_ctx: 1024, n_prompt_tokens: 633 },
+		});
+		expect(retryPlan(old, previous, { ...result, raw_text: ambiguous })?.budget?.prompt_tokens).toBe(633);
+		expect(contextRefusal(503, ambiguous)).toBe(false);
+		expect(contextRefusal(503, '{"error":{"code":"context_length_exceeded","message":"slot capacity"}}')).toBe(true);
 	});
 	test("an abstention, wrong answer, and length limit are not service outages", async () => {
 		const responses = [reply("我不知道。"), reply("A"), reply("推理未完成", "length"), reply("D")];
@@ -355,6 +422,23 @@ describe("single-question failures, retry and crash recovery", () => {
 		await bad.store.flush();
 		await appendFile(join(bad.runDir, "streams", `${badId}.jsonl`), "broken\n");
 		await expect(bad.resume()).rejects.toThrow(/stream/i);
+	});
+	test("a damaged first frame followed by socket loss is not an empty intent and is not rerolled", async () => {
+		const f = await fixture(() => reply("D"));
+		const id = f.start().attempt_id;
+		const text = 'data: {"choices":[{"delta":{"content":"答案：A。';
+		f.store.appendStreamRecord(id, { kind: "sse_chunk", text, at_ms: 1 });
+		f.store.appendStreamRecord(id, { kind: "interruption", reason: "transport_error", at_ms: 5 });
+		await f.store.flush();
+		const resumed = await f.resume();
+		expect(f.server.requests).toHaveLength(0);
+		expect(resumed.terminals.get("q")).toMatchObject({ outcome: "anomaly", attempts_used: 1 });
+		expect(resumed.events.find((e) => e.type === "request_result")).toMatchObject({
+			status: "bad_response",
+			raw_text: text,
+			stream_meta: { protocol_errors: 1, stop_reason: "transport_error" },
+		});
+		await f.seal();
 	});
 	test("simultaneous event and index edits cannot promote a different answer at seal time", async () => {
 		const f = await fixture(() => reply("最终答案：D。"));
