@@ -28,18 +28,20 @@
 
 ```sh
 # Thinking Off 正式盲评（先冻结模型、提示词、预算、评分规则；不得缩小范围）
+# 模型路径通过环境变量 MODEL 传入（放在仓库外；不要把本机绝对路径写进脚本/文档）
 packages/edubench/bin/edubench text-run \
   --blind ../data/blind/test_blind.json --no-shuffle --split test \
   --expected-dataset-sha256 3a2ff50eb1b8de82c2a52da4b919bbf0009293a3c77ba8e06ea15c7d198221a8 \
   --model qwen3.5-2b --model-version "Qwen3.5-2B-Q4_K_M:<gguf-sha256>" \
-  --model-file "E:/YNU3_1/shixun/work/models/qwen3.5-2b/Qwen3.5-2B-Q4_K_M.gguf" \
+  --model-file "$MODEL" \
   --expected-model-sha256 <gguf-sha256> \
   --base-url http://127.0.0.1:19101/v1 --thinking off \
-  --max-tokens 12288 --temperature 0.2 --top-p 0.95 --top-k 40 --min-p 0.05 \
-  --presence-penalty 0 \
+  --max-tokens 12288 --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0 \
+  --presence-penalty 1.5 \
   --output-dir ../runs --concurrency 1 --timeout-ms 600000 --retry-backoff-ms 200 \
   --server-props ../runs/server-props.json --backend-build b11669-620d2225c
-# 防复读候选档（Phase 2F 有限 Dev 对照冻结后进入正式协议）：--temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 1.5
+# 上例采样为冻结 Sampling B（防复读）：--temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 1.5。
+# 历史采样 A（--temperature 0.2 --top-p 0.95 --top-k 40 --min-p 0.05 --presence-penalty 0）仅作历史示例保留，不得与冻结采样 B 的结果混比。
 
 # Thinking High（仅 thinking 切换；其余冻结参数与 Off 一致）
 packages/edubench/bin/edubench text-run ... --thinking high --output-dir ../runs
