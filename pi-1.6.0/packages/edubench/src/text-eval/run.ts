@@ -36,6 +36,14 @@ import type {
 
 export { TextRunFatalError } from "./errors.ts";
 
+function isUncertainTransientFailure(result: RequestResultEvent): boolean {
+	if (result.status === "response" || result.status === "fatal_error") return false;
+	if (result.status === "interrupted") return true;
+	if (result.http_status === null || result.http_status === 408 || result.http_status === 200) return true;
+	const error = result.error ?? "";
+	return /timed out|timeout|transport error|connection|socket|fetch failed|aborted|response read error/i.test(error);
+}
+
 export type RunBatchOptions = {
 	readonly baseUrl: string;
 	readonly apiKey: string | null;
@@ -412,15 +420,20 @@ export async function runQuestion(
 		if (attempt.result.status !== "response") {
 			transientFailuresOnAction++;
 			const failedPhase = pendingAction;
+			const retryBlockedByNoReinference = noReinference && isUncertainTransientFailure(attempt.result);
 			decision(
 				attempt.intent.attempt_id,
 				failedPhase === "r0" ? "R1" : failedPhase === "r2_repair" ? "R2" : "R3",
 				"transient_failure",
 				attempt.result.status,
 				null,
-				{ error: attempt.result.error ?? null, http_status: attempt.result.http_status },
+				{
+					error: attempt.result.error ?? null,
+					http_status: attempt.result.http_status,
+					...(retryBlockedByNoReinference ? { retry_suppressed: true, disabled_by: "no_reinference" } : {}),
+				},
 			);
-			if (attemptsUsed < maxRequests) {
+			if (!retryBlockedByNoReinference && attemptsUsed < maxRequests) {
 				isRetry = true;
 				retryOf = attempt.intent.attempt_id;
 				continue;

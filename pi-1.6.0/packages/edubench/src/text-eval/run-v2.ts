@@ -770,7 +770,7 @@ export async function runQuestionV2(
 		if (pendingAction === "a_solve") {
 			aCompletion = completion;
 			aPartial = isPartialResponse;
-			aOutcome = analyzeCompletionV8(question, completion);
+			aOutcome = analyzeCompletionV8(question, completion, { partial: isPartialResponse });
 			decision({
 				attemptId: attempt.intent.attempt_id,
 				stage: "D",

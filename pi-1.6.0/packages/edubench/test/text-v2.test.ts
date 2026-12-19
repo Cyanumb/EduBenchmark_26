@@ -513,6 +513,57 @@ describe("text-recover-v8 deterministic D patterns (8 external blind sample shap
 			prediction: ["B"],
 		});
 	});
+
+	test("length/partial completeness and post-declaration overturn gates run before legacy/strong lock", () => {
+		const single = makeRecoveryQuestion("single");
+		const fill = makeRecoveryQuestion("fill");
+		expect(
+			analyzeCompletionV8(single, parsedCompletion({ content: 'FINAL_ANSWER: ["B"]', finish_reason: "length" })),
+		).toMatchObject({ status: "truncated" });
+		expect(
+			analyzeCompletionV8(single, parsedCompletion({ content: 'FINAL_ANSWER: ["B"]', finish_reason: "unknown" })),
+		).toMatchObject({ status: "truncated" });
+		expect(
+			analyzeCompletionV8(single, parsedCompletion({ content: 'FINAL_ANSWER: ["B"]' }), {
+				partial: true,
+			}),
+		).toMatchObject({ status: "truncated" });
+		expect(
+			analyzeCompletionV8(
+				single,
+				parsedCompletion({
+					content: "最终答案：B\n\nWait, maybe this is wrong.\nCorrection: I am not sure.\nMaybe A?",
+				}),
+			),
+		).toMatchObject({ status: "parse_error", detail: expect.stringMatching(/overturn|question/i) });
+		const truncatedInterval = [
+			"分析：先讨论集合与区间的各种情况。",
+			"**Final Answer:**",
+			"Let's assume the intended answer is **[0, 1]**.",
+			"Final Answer: [0, 1]",
+			"",
+			"Wait, I need to output the answer in the specified format.",
+			"If I can't be 100% sure, I will state the most logical range.",
+			"**Correction**: I found a similar problem where the answer was [0, 1].",
+			"Maybe the question asks for a such that (a, 2a) is contained in A? No.",
+		].join("\n");
+		expect(
+			analyzeCompletionV8(fill, parsedCompletion({ content: truncatedInterval, finish_reason: "length" })),
+		).toMatchObject({ status: "truncated" });
+		expect(analyzeCompletionV8(fill, parsedCompletion({ content: truncatedInterval }))).toMatchObject({
+			status: "parse_error",
+		});
+		const commaCandidate = analyzeCompletionV8(fill, parsedCompletion({ content: "最终答案分别是 30, 42" }));
+		expect(commaCandidate).toMatchObject({ status: "needs_reformat" });
+		if (commaCandidate.status === "needs_reformat") {
+			expect(commaCandidate.candidate.candidateValues).toEqual(["30, 42"]);
+		}
+		const connectorCandidate = analyzeCompletionV8(fill, parsedCompletion({ content: "最终答案分别是 30 和 42" }));
+		expect(connectorCandidate).toMatchObject({ status: "needs_reformat" });
+		if (connectorCandidate.status === "needs_reformat") {
+			expect(connectorCandidate.candidate.candidateValues).toEqual(["30", "42"]);
+		}
+	});
 });
 
 describe("Phase B / V verification gate", () => {
@@ -1332,6 +1383,33 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 		expect(fixture.store.events.some((e) => e.type === "recovery_decision" && e.stage === "R3")).toBe(false);
 	});
 
+	test("partial stream missing DONE cannot lock a valid Phase A answer even when a final marker arrived", async () => {
+		const server = await startSseReplyServer({
+			reply: () => sseBody({ content: 'FINAL_ANSWER: ["B"]', includeDone: false }),
+		});
+		const q = makeRecoveryQuestion("single");
+		const fixture = await makeV2Run({ questions: [q], baseUrl: server.baseUrl });
+		const terminal = await runQuestionV2(q, fixture.store, {
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(terminal).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "request_failed",
+			source: "v2_stream_partial_interrupted",
+			attempts_used: 1,
+			stage: "D",
+		});
+		expect(server.requests).toHaveLength(1);
+		const result = fixture.store.events.find((e): e is RequestResultEvent => e.type === "request_result");
+		expect(result?.partial).toBe(true);
+		const decision = fixture.store.events.find((e) => e.type === "recovery_decision" && e.stage === "D") as
+			| { detail?: { partial?: boolean; status?: string } }
+			| undefined;
+		expect(decision?.detail).toMatchObject({ partial: true, status: "truncated" });
+	});
+
 	test("shadow Phase B sends the transcription request but never changes the D anomaly terminal", async () => {
 		const server = await startSseReplyServer({
 			reply: (_body, index) =>
@@ -1502,8 +1580,9 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 			concurrency: 1,
 		});
 		expect(terminal).toMatchObject({
-			outcome: "valid",
-			prediction: ["B"],
+			outcome: "anomaly",
+			anomaly_reason: "request_failed",
+			source: "v2_stream_partial_interrupted",
 			attempts_used: 1,
 			stage: "D",
 		});
@@ -1514,6 +1593,7 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 			partial: true,
 			stream_meta: { recovered_from_stream: true },
 		});
+		expect(result?.response?.content).toBe('FINAL_ANSWER: ["B"]');
 		expect(result?.response?.raw).toMatchObject({ _stream: { recovered_from_stream: true } });
 		expect(
 			reopened.events.some(
@@ -1523,6 +1603,14 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 					e.outcome === "recovered_partial",
 			),
 		).toBe(true);
+		const dDecision = reopened.events.find((e) => e.type === "recovery_decision" && e.stage === "D") as
+			| { detail?: { status?: string; partial?: boolean; detail?: string } }
+			| undefined;
+		expect(dDecision?.detail).toMatchObject({
+			status: "truncated",
+			partial: true,
+			detail: expect.stringMatching(/partial/i),
+		});
 		expect(reopened.events.filter((e) => e.type === "request_intent")).toHaveLength(1);
 	});
 
@@ -1912,5 +2000,68 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 		) as { detail?: { disabled_by?: string; detail?: string } } | undefined;
 		expect(wouldReinfer?.detail).toMatchObject({ disabled_by: "no_reinference" });
 		expect(lines.filter((event) => event.type === "request_intent")).toHaveLength(1);
+	});
+
+	test("v1 --no-reinference suppresses uncertain timeout T retries and records request_failed", async () => {
+		const server = await startMockServer(() => ({
+			status: 200,
+			body: completionOf({ content: "late response after client timeout" }),
+			delayMs: 160,
+		}));
+		cleanup.push(() => server.close());
+		const q = makeRecoveryQuestion("single");
+		const blind = parseBlindDataset(JSON.stringify([q]), { split: "dev" });
+		const protocol = buildProtocol({
+			runId: "20261219T000000Z-noreinfer-timeout",
+			split: "dev",
+			modelId: "test-model",
+			modelVersion: "test-v1",
+			datasetVersion: "blind-v1-timeout",
+			datasetSha256: blind.sha256,
+			datasetCount: 1,
+			thinking: "off",
+			decoding: {
+				temperature: 0.2,
+				top_p: 0.95,
+				top_k: 40,
+				min_p: 0.05,
+				presence_penalty: 0,
+				max_tokens: 512,
+				seed_mode: "sha256-id-v1",
+			},
+			concurrency: 1,
+			backendBuild: null,
+			baseUrl: server.baseUrl,
+			retryBackoffMs: 0,
+			timeoutMs: 30,
+			codeCommit: null,
+			noReinference: true,
+		});
+		const root = await mkdtemp(join(tmpdir(), "edubench-v1-timeout-"));
+		cleanup.push(() => rm(root, { recursive: true, force: true }));
+		const runDir = await createTextRun({ outputRoot: root, protocol, blind });
+		const store = await RunStore.open(runDir, { repairTail: true });
+		await runTextBatch(store, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(server.requests).toHaveLength(1);
+		const events = store.events;
+		expect(
+			events
+				.filter((event): event is RequestIntentEvent => event.type === "request_intent")
+				.map((event) => event.phase),
+		).toEqual(["r0"]);
+		expect(store.terminals.get(q.id)).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "request_failed",
+			source: "request_failed_no_response",
+			attempts_used: 1,
+		});
+		const decision = events.find(
+			(event) => event.type === "recovery_decision" && event.action === "transient_failure",
+		) as { detail?: { retry_suppressed?: boolean; disabled_by?: string; error?: string } } | undefined;
+		expect(decision?.detail).toMatchObject({
+			retry_suppressed: true,
+			disabled_by: "no_reinference",
+		});
+		expect(decision?.detail?.error).toMatch(/timed out/i);
 	});
 });

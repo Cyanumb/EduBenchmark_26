@@ -1615,8 +1615,10 @@ function findFillCandidate(reasoning: string | null, content: string): PhaseBCan
 		);
 		payload = stripTrailingSentencePunctuation(payload);
 		if (payload.length === 0 || payload.length > 160 || isDecorativeFillFragment(payload)) continue;
+		// Do not split on punctuation commas/semicolons or enumeration marks: a single blank value
+		// may itself contain them. Only explicit multi-blank connectors can separate candidate values.
 		const roughParts = payload
-			.split(/\s*(?:、|,|，|;；|和|与|及|以及)\s*/u)
+			.split(/\s*(?:和|与|及|以及)\s*/u)
 			.map((part) => part.trim())
 			.filter((part) => part.length > 0);
 		if (roughParts.length === 0) continue;
@@ -1713,13 +1715,139 @@ function legacyEvidence(outcome: RecoveryOutcome): V8Evidence[] {
 	}));
 }
 
+const POST_DECLARATION_EXPLICIT_DOUBT =
+	/(?:can't be (?:100% )?sure|cannot be (?:100% )?sure|not sure|unsure|不确定|无法确定|不能确定|无法判断|难以确定)/iu;
+const POST_DECLARATION_DOUBT_LINE =
+	/^(?:(?:[-*+>]+|\d+[.)]|#{1,6})\s*)*(?:wait\b|maybe\b|perhaps\b|correction\b|actually\b|however\b|hmm\b|re-?evaluat|re-?check|reconsider|let(?:'s| us)\s+(?:guess|think|check|re-?evaluat)|if i can't|i(?:'m| am) not sure|等等|修正|重新(?:审题|评估|检查|考虑|思考|判断)|不对|可能|也许|猜测|质疑|假设|如果|但是|然而|反过来|值得怀疑|要不再)/iu;
+const POST_DECLARATION_DOUBT_WORD =
+	/(?:can't be (?:100% )?sure|cannot be (?:100% )?sure|not sure|unsure|不确定|无法确定|不能确定|无法判断|wait\b|maybe\b|perhaps\b|correction\b|actually\b|however\b|guess|猜测|质疑|反复|re-?evaluat|re-?check|重新|修正|不对|但是|然而|假设|如果)/giu;
+
+type PostDeclarationOverturn = {
+	readonly detail: string;
+	readonly span: { readonly start: number; readonly end: number };
+	readonly line: number | null;
+	readonly excerpt: string;
+};
+
+/**
+ * Rejects a valid declaration when the remaining response text repeatedly questions or overturns
+ * it (e.g. truncated thought loops that keep saying Wait/Maybe/Correction after an intermediate
+ * marker). Runs before legacy-valid fast return and before any strong/weak lock.
+ */
+function detectPostDeclarationOverturn(text: string, declarationEnd: number): PostDeclarationOverturn | null {
+	if (text.length === 0 || declarationEnd <= 0 || declarationEnd >= text.length) return null;
+	const tail = text.slice(declarationEnd);
+	const lines = tail
+		.split(/\r?\n/u)
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0);
+	if (lines.length === 0) return null;
+	const explicitDoubt = POST_DECLARATION_EXPLICIT_DOUBT.test(tail);
+	const doubtLines = lines.filter((line) => POST_DECLARATION_DOUBT_LINE.test(line));
+	const wordHits = (tail.match(POST_DECLARATION_DOUBT_WORD) ?? []).length;
+	if (!explicitDoubt && doubtLines.length < 3 && !(doubtLines.length >= 2 && wordHits >= 3)) return null;
+	const span = { start: declarationEnd, end: text.length };
+	const firstLine = splitLinesWithOffsets(text).find((li) => li.end > declarationEnd && li.line.trim().length > 0);
+	return {
+		detail: "post-declaration text overturns or repeatedly questions the declared answer",
+		span,
+		line: firstLine ? firstLine.index + 1 : null,
+		excerpt: excerptOf(text, { start: span.start, end: Math.min(span.end, span.start + 280) }) ?? "",
+	};
+}
+
+function overturnEvidence(overturn: PostDeclarationOverturn, channel: "content" | "reasoning_conclusion"): V8Evidence {
+	return {
+		channel,
+		source: "v8_post_declaration_overturn",
+		span: overturn.span,
+		line: overturn.line,
+		rules: ["v8_post_declaration_overturn"],
+		excerpt: overturn.excerpt,
+	};
+}
+
+function incompleteCompletionOutcome(
+	completion: ParsedCompletion,
+	gate?: { readonly partial?: boolean },
+): RecoveryOutcomeV8 | null {
+	if (gate?.partial === true) {
+		return {
+			status: "truncated",
+			detail: "partial stream response cannot lock an answer",
+			evidence: [],
+			truncated: true,
+		};
+	}
+	if (completion.finishReason === "length") {
+		return {
+			status: "truncated",
+			detail: "output hit the length limit; incomplete response cannot lock an answer",
+			evidence: [],
+			truncated: true,
+		};
+	}
+	if (completion.finishReason !== "stop" && completion.finishReason !== "tool_calls") {
+		return {
+			status: "truncated",
+			detail: `incomplete finish_reason=${completion.finishReason || "missing"} cannot lock an answer`,
+			evidence: [],
+			truncated: true,
+		};
+	}
+	if (completion.finishReason === "tool_calls" && completion.toolCalls.length === 0) {
+		return {
+			status: "protocol_loss",
+			detail: "finish_reason tool_calls without tool calls",
+			evidence: [],
+		};
+	}
+	return null;
+}
+
+function legacyDeclarationOverturn(
+	legacy: RecoveryOutcome,
+	content: string,
+	reasoning: string,
+): RecoveryOutcomeV8 | null {
+	if (legacy.status !== "valid") return null;
+	const evidence =
+		"declarationEvidence" in legacy && Array.isArray(legacy.declarationEvidence) ? legacy.declarationEvidence : [];
+	const spanEnds = evidence
+		.filter((item) => item.channel !== "tool" && item.span !== null && item.span !== undefined)
+		.map((item) => item.span?.end ?? 0);
+	if (spanEnds.length === 0) return null;
+	const declarationEnd = Math.max(...spanEnds);
+	const text = legacy.recoveredFromReasoning ? reasoning : content;
+	const overturn = detectPostDeclarationOverturn(text, declarationEnd);
+	if (!overturn) return null;
+	const channel = legacy.recoveredFromReasoning ? "reasoning_conclusion" : "content";
+	return {
+		status: "parse_error",
+		detail: overturn.detail,
+		evidence: [...legacyEvidence(legacy), overturnEvidence(overturn, channel)],
+	};
+}
+
 /**
  * Runs the deterministic D-stage collector with text-recover-v8. If v7 already yields a valid result,
  * that result is preserved verbatim (zero regression for historical valid rows).
  */
-export function analyzeCompletionV8(question: BlindQuestion, completion: ParsedCompletion): RecoveryOutcomeV8 {
+export function analyzeCompletionV8(
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: { readonly partial?: boolean },
+): RecoveryOutcomeV8 {
+	const incomplete = incompleteCompletionOutcome(completion, gate);
+	if (incomplete) return incomplete;
+	const content = completion.content ?? "";
+	const reasoning = completion.reasoningContent ?? "";
 	const legacy = analyzeCompletion(question, completion);
 	if (legacy.status === "valid") {
+		if (completion.finishReason === "stop") {
+			const legacyOverturn = legacyDeclarationOverturn(legacy, content, reasoning);
+			if (legacyOverturn) return legacyOverturn;
+		}
 		return {
 			status: "valid",
 			prediction: legacy.prediction,
@@ -1732,7 +1860,6 @@ export function analyzeCompletionV8(question: BlindQuestion, completion: ParsedC
 			legacyPreserved: true,
 		};
 	}
-	const content = completion.content ?? "";
 	const declarations: Declaration[] = [];
 	const toolDeclarations = parseToolDeclarations(question, completion.toolCalls);
 	declarations.push(...toolDeclarations);
@@ -1746,6 +1873,23 @@ export function analyzeCompletionV8(question: BlindQuestion, completion: ParsedC
 		rules: d.rules,
 		excerpt: d.channel === "content" ? excerptOf(content, d.span) : d.raw,
 	});
+	const declarationOverturn = (
+		items: readonly Declaration[],
+		outcome: RecoveryOutcomeV8,
+	): RecoveryOutcomeV8 | null => {
+		if (outcome.status !== "valid") return null;
+		const spanEnds = items
+			.filter((item) => item.channel === "content" && item.span !== null)
+			.map((item) => item.span?.end ?? 0);
+		if (spanEnds.length === 0) return null;
+		const overturn = detectPostDeclarationOverturn(content, Math.max(...spanEnds));
+		if (!overturn) return null;
+		return {
+			status: "parse_error",
+			detail: overturn.detail,
+			evidence: [...items.map(toEvidence), overturnEvidence(overturn, "content")],
+		};
+	};
 	const strong = declarations.filter((d) => d.strength === "strong" && d.result.kind === "valid");
 	const globalSignal = scanGlobalConflictSignals(question, content, strong);
 	if (globalSignal) {
@@ -1799,11 +1943,17 @@ export function analyzeCompletionV8(question: BlindQuestion, completion: ParsedC
 		};
 	};
 	const strongOutcome = ifValid(strong);
-	if (strongOutcome) return strongOutcome;
+	if (strongOutcome) {
+		const overturned = completion.finishReason === "stop" ? declarationOverturn(strong, strongOutcome) : null;
+		return overturned ?? strongOutcome;
+	}
 	const weakValid = declarations.filter((d) => d.strength === "weak" && d.result.kind === "valid");
 	if (weakValid.length > 0) {
 		const weakOutcome = ifValid(weakValid);
-		if (weakOutcome) return weakOutcome;
+		if (weakOutcome) {
+			const overturned = completion.finishReason === "stop" ? declarationOverturn(weakValid, weakOutcome) : null;
+			return overturned ?? weakOutcome;
+		}
 	}
 	const malformed = declarations.filter((d) => d.strength === "malformed" && d.result.kind !== "not_answer");
 	// Visible abstention wins if there is no valid declaration and it is explicit as a whole line/value.
@@ -1850,17 +2000,6 @@ export function analyzeCompletionV8(question: BlindQuestion, completion: ParsedC
 	}
 	// Thinking High with empty visible content: recover only a clear unique conclusion in the terminal reasoning zone.
 	if (content.trim().length === 0) {
-		if (completion.finishReason === "length") {
-			return {
-				status: "truncated",
-				detail: "empty content and output hit length limit with no complete answer",
-				evidence: [],
-				truncated: true,
-			};
-		}
-		if (completion.finishReason === "tool_calls" && completion.toolCalls.length === 0) {
-			return { status: "protocol_loss", detail: "finish_reason tool_calls without tool calls", evidence: [] };
-		}
 		const reasoning = extractReasoningConclusion(question, completion.reasoningContent ?? "");
 		if (reasoning.outcome) return reasoning.outcome;
 		if (reasoning.candidate) {
@@ -1875,21 +2014,6 @@ export function analyzeCompletionV8(question: BlindQuestion, completion: ParsedC
 			status: "missing_prediction",
 			detail: "empty response content with no conclusive reasoning terminal statement",
 			evidence: [],
-		};
-	}
-	if (completion.finishReason === "length") {
-		return {
-			status: "truncated",
-			detail: "output truncated with no complete answer declaration",
-			evidence: declarations.map(toEvidence),
-			truncated: true,
-		};
-	}
-	if (completion.finishReason === "tool_calls" && completion.toolCalls.length === 0) {
-		return {
-			status: "protocol_loss",
-			detail: "finish_reason tool_calls without tool calls",
-			evidence: declarations.map(toEvidence),
 		};
 	}
 	// Candidate conclusion evidence for Phase B (not a locked answer; no real conflict).
