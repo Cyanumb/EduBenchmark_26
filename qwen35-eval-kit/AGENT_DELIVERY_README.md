@@ -24,7 +24,7 @@
 set -euo pipefail
 pkg=$(echo edubench-qwen35-eval-kit-*.tar.gz)
 shasum -a 256 -c "$pkg.sha256"   # Linux 也可用 sha256sum -c
-tar -xzf "$pkg"
+tar --no-same-owner -xzf "$pkg"
 cd "${pkg%.tar.gz}"
 ```
 
@@ -278,6 +278,7 @@ node "$S/run-qwen35-eval.mjs" run "${EXT[@]}" --parallel 4 --concurrency 1 --run
 | `Evaluation paused`、401 / 403、429 / 5xx | 检查服务权限、负载和日志，修复后先做合成预检，再用原 ID 续跑。HTTP 400 若缺少明确的上下文证据，先检查模板、接口与服务配置。 |
 | `budget_exhausted` 或三次请求均失败 | 不再自动重发。保留原异常并单列数量，若基础设施失败影响评测有效性，报告负责人决定整轮是否可用。 |
 | 旧锁、端口占用 | 先运行 `status`。确认客户端已退出，才使用 `stop-server --runs-dir ... --run-id ...` 停止该轮自有进程。 |
+| Git 报 `dubious ownership` | 用实际运行账户在新的本机目录执行 `tar --no-same-owner -xzf 包名.tar.gz`，核对包哈希和快照提交号。不要放宽全局信任设置，已有运行目录保持原样。 |
 | 模型、模板、计划或封卷校验失败 | 对比原始部署、哈希与 Git 快照。恢复原配置，缺证据或配置已改变则另开新轮。不要篡改旧答卷。 |
 
 维护者从干净的开发分支执行 `node qwen35-eval-kit/scripts/package-env-kit.mjs --out-dir ../dist`。分发生成的归档、校验文件和本指南。归档内 `MANIFEST.json` 分别列出源提交和最小 Git 快照提交。正式日志、评分键和模型权重单独受控保管。
