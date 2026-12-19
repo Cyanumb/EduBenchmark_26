@@ -1020,6 +1020,63 @@ describe("text-recover-v10 terminal answers, equation matching and open Phase B 
 		).toMatchObject({ status: "rejected" });
 	});
 
+	test("v10 cleans generic display-layer fill notation without changing exact scoring semantics", () => {
+		const rangeQ = fillQuestion("v10-display-range", {
+			question: "已知关于 x 的方程没有实数根，那么 a 的取值范围是______．",
+		});
+		const blockquote = analyzeCompletionV10(
+			rangeQ,
+			parsedCompletion({ content: "推导略。\n\n### 最终答案\n\n> a > 9" }),
+		);
+		expect(blockquote).toMatchObject({ status: "valid", prediction: ["a > 9"] });
+		if (blockquote.status === "valid") expect(blockquote.rules).toContain("v9_wrapper_md_blockquote");
+		const relational = analyzeCompletionV10(rangeQ, parsedCompletion({ content: "推导略。\n\n### 最终答案\n\n> 3" }));
+		expect(relational).toMatchObject({ status: "valid", prediction: ["> 3"] });
+
+		const polygonQ = fillQuestion("v10-display-sentence", {
+			question: "如果一个正多边形的中心角是 20°，那么这个正多边形的边数为______．",
+		});
+		const wholeSentence = analyzeCompletionV10(
+			polygonQ,
+			parsedCompletion({ content: "推导略。\n\n### 最终答案\n\n这个正多边形的边数为 **18**．" }),
+		);
+		expect(wholeSentence).toMatchObject({ status: "valid", prediction: ["18"] });
+		if (wholeSentence.status === "valid") {
+			expect(wholeSentence.rules).toContain("v10_sentence_terminal_value");
+			expect(wholeSentence.rules).toContain("v9_wrapper_bold_whole");
+		}
+		const mismatchedSentence = analyzeCompletionV10(
+			rangeQ,
+			parsedCompletion({ content: "推导略。\n\n### 最终答案\n\n这个正多边形的边数为 **18**．" }),
+		);
+		expect(mismatchedSentence.status).not.toBe("valid");
+
+		const rationalQ = fillQuestion("v10-display-alt", {
+			question: "请写出一个小于 π 的有理数______．",
+		});
+		const alternative = analyzeCompletionV10(
+			rationalQ,
+			parsedCompletion({ content: "推导略。\n\n答案：$\\frac{1}{2}$ (或 0.5)" }),
+		);
+		expect(alternative.status).not.toBe("valid");
+
+		const htmlFormatted = analyzeCompletionV10(
+			fillQuestion("v10-display-html", { question: "计算：______．" }),
+			parsedCompletion({ content: "推导略。\n\n答案：<b>18</b>" }),
+		);
+		expect(htmlFormatted).toMatchObject({ status: "valid", prediction: ["18"] });
+		const superscript = analyzeCompletionV10(
+			fillQuestion("v10-display-sup", { question: "用科学记数法表示，可以表示为______元．" }),
+			parsedCompletion({ content: "推导略。\n\n答案：1.1×10<sup>16</sup>" }),
+		);
+		expect(superscript).toMatchObject({ status: "valid", prediction: ["1.1×10<sup>16</sup>"] });
+		const displayMath = analyzeCompletionV10(
+			factorFill,
+			parsedCompletion({ content: "### 最终答案\n\n$$ a(a - 7) $$" }),
+		);
+		expect(displayMath).toMatchObject({ status: "valid", prediction: ["a(a - 7)"] });
+	});
+
 	test("v10 open Phase B V rejects fragmented fill values and incomplete open choice key sets", () => {
 		const standaloneContent = "推导结束。\n\n135";
 		const standalone = analyzeCompletionV10(arithFill, parsedCompletion({ content: standaloneContent }));

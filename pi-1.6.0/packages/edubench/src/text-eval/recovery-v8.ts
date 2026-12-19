@@ -2858,42 +2858,156 @@ function extractQuestionMatchedEquationRhsV10(question: BlindQuestion, rawValue:
 	if (template && rhs.length > template.suffix.length && rhs.endsWith(template.suffix)) {
 		const withoutSuffix = rhs.slice(0, rhs.length - template.suffix.length).trim();
 		const suffixStripped = stripFillOuterWrappersV9(withoutSuffix).text.trim();
-		if (suffixStripped.length > 0 && isCleanFillValueV9(suffixStripped)) rhs = suffixStripped;
+		if (suffixStripped.length > 0 && isCleanFillValueV10(suffixStripped)) rhs = suffixStripped;
 	}
-	if (rhs.length === 0 || !isCleanFillValueV9(rhs)) return null;
+	if (rhs.length === 0 || !isCleanFillValueV10(rhs)) return null;
 	return rhs;
 }
 
+const V10_HTML_FORMAT_TAG = /<\/?(?:b|strong|em|i|u|code|mark|small)\s*>/giu;
+const V10_SENTENCE_TRAILING_VALUE =
+	/^([\s\S]{2,100}?)(为|是|等于|＝|=)\s*((?:\*\*|__)[^*\n]+(?:\*\*|__)|`[^`\n]+`|\$\$[^$\n]+\$\$|\$[^$\n]+\$|\\\([^)\n]+\\\)|\\\[[^\]\n]+\\\]|[^\s。．.!！?？，,;；:：]+)\s*[。．.!！?？]$/u;
+
+type V10SentenceValue = {
+	readonly prefixBase: string;
+	readonly copula: string;
+	readonly valueRaw: string;
+};
+
+function hasAlternativeFillAnnotationV10(value: string): boolean {
+	return /或/u.test(value) || /[（(]\s*(?:or|and\/or)\b/iu.test(value);
+}
+
+function isCleanFillValueV10(value: string): boolean {
+	const text = value.trim();
+	if (!isCleanFillValueV9(text)) return false;
+	// Fullwidth sentence period and alternative annotations are display/prose, never a single value.
+	if (/[．]/u.test(text)) return false;
+	if (hasAlternativeFillAnnotationV10(text)) return false;
+	return true;
+}
+
+function stripDisplayLayerFillV10(raw: string): { readonly text: string; readonly wrappers: readonly string[] } {
+	let text = raw.trim();
+	const wrappers: string[] = [];
+	let changed = true;
+	while (changed) {
+		changed = false;
+		const quote = /^>[ \t]*([\s\S]+)$/u.exec(text);
+		if (quote) {
+			const remainder = (quote[1] ?? "").trim();
+			// Strip a Markdown blockquote marker only when a comparison/value remains; a bare "> 3"
+			// answer keeps its relational sign.
+			if (remainder.length > 0 && /[<>=≤≥≠]/u.test(remainder)) {
+				text = remainder;
+				wrappers.push("md_blockquote");
+				changed = true;
+			}
+		}
+	}
+	const withoutHtml = text.replace(V10_HTML_FORMAT_TAG, "").trim();
+	if (withoutHtml !== text) {
+		text = withoutHtml;
+		wrappers.push("html_format_tag");
+	}
+	return { text, wrappers: [...new Set(wrappers)] };
+}
+
+function parseSentenceTrailingValueV10(text: string): V10SentenceValue | null {
+	const match = V10_SENTENCE_TRAILING_VALUE.exec(text.trim());
+	if (!match) return null;
+	return {
+		prefixBase: (match[1] ?? "").trim(),
+		copula: (match[2] ?? "").trim(),
+		valueRaw: (match[3] ?? "").trim(),
+	};
+}
+
+function normalizeSentenceClauseV10(text: string): string {
+	return text
+		.replace(/\*\*|__|`|\$|\\\(|\\\)|\\\[|\\\]/gu, "")
+		.replace(/[，,。．；;：:、\s]+/gu, "")
+		.replace(/是|等于|＝|=/gu, "为");
+}
+
+function sentenceValueAllowedV10(question: BlindQuestion, fullText: string, sentence: V10SentenceValue): boolean {
+	if (!/[\u4e00-\u9fff]/u.test(sentence.prefixBase)) return false;
+	if (/[\p{N}<>=≤≥≠]/u.test(sentence.prefixBase)) return false;
+	if (/[\r\n]/u.test(fullText)) return false;
+	if (
+		isExampleIntroLine(fullText) ||
+		isRetractionLine(fullText) ||
+		isNegativeOrHypotheticalLine(fullText) ||
+		V10_UNCERTAIN_OR_NEGATED.test(fullText) ||
+		hasProcessListCueV10(fullText)
+	) {
+		return false;
+	}
+	const matches = [...question.question.matchAll(new RegExp(V9_FILL_BLANK_PATTERN.source, "gu"))];
+	if (matches.length !== 1 || matches[0].index === undefined) return false;
+	const questionPrefix = normalizeSentenceClauseV10(question.question.slice(0, matches[0].index));
+	if (questionPrefix.length === 0) return false;
+	const prefix = normalizeSentenceClauseV10(`${sentence.prefixBase}${sentence.copula}`);
+	const strippedLead = prefix.replace(/^(?:因此|所以|故|综上(?:所述)?|那么|则|即|由此(?:可得|可知)?|可得|于是)+/u, "");
+	return [prefix, strippedLead].some((candidate) => candidate.length > 0 && questionPrefix.endsWith(candidate));
+}
+
 function normalizeFillValueV10(question: BlindQuestion, rawValue: string): V9FillNormalization {
-	const stripped = stripFillOuterWrappersV9(rawValue);
-	const wrappers = [...stripped.wrappers];
+	const display = stripDisplayLayerFillV10(rawValue);
+	const wrappers: string[] = [...display.wrappers];
+	let working = display.text;
+	let sentenceExtracted = false;
+	const sentence = parseSentenceTrailingValueV10(working);
+	if (sentence) {
+		if (!sentenceValueAllowedV10(question, working, sentence)) {
+			return {
+				ok: false,
+				detail: "fill value is a whole-sentence explanation, not an unambiguous single answer",
+				wrappers: [...new Set(wrappers)],
+			};
+		}
+		const extracted = stripFillOuterWrappersV9(sentence.valueRaw);
+		const extractedText = extracted.text.trim();
+		if (extractedText.length === 0 || !isCleanFillValueV10(extractedText)) {
+			return {
+				ok: false,
+				detail: "fill value is a whole-sentence explanation, not an unambiguous single answer",
+				wrappers: [...new Set(wrappers)],
+			};
+		}
+		working = sentence.valueRaw;
+		wrappers.push(...extracted.wrappers);
+		sentenceExtracted = true;
+	}
+	const stripped = stripFillOuterWrappersV9(working);
+	wrappers.push(...stripped.wrappers);
 	const direct = stripped.text.trim();
 	const equation = findEquationV10(direct);
 	if (equation === "multiple") {
 		return {
 			ok: false,
 			detail: "fill equation has multiple equals signs and cannot be locked as a single value",
-			wrappers,
+			wrappers: [...new Set(wrappers)],
 		};
 	}
 	if (equation) {
 		const rhs = extractQuestionMatchedEquationRhsV10(question, direct);
 		if (rhs !== null) {
-			return { ok: true, value: rhs, wrappers, rule: "v10_question_matched_rhs" };
+			return { ok: true, value: rhs, wrappers: [...new Set(wrappers)], rule: "v10_question_matched_rhs" };
 		}
 		return {
 			ok: false,
 			detail:
 				"fill equation left-hand side does not match the question blank or its right-hand side is not a clean value",
-			wrappers,
+			wrappers: [...new Set(wrappers)],
 		};
 	}
 	const template = fillBlankTemplateV9(question);
-	if (direct.length > 0 && isCleanFillValueV9(direct)) {
-		if (template && direct.endsWith(template.suffix)) {
+	if (direct.length > 0 && isCleanFillValueV10(direct)) {
+		if (!sentenceExtracted && template && direct.endsWith(template.suffix)) {
 			const withoutSuffix = direct.slice(0, direct.length - template.suffix.length).trim();
 			const suffixStripped = stripFillOuterWrappersV9(withoutSuffix);
-			if (suffixStripped.text.length > 0 && isCleanFillValueV9(suffixStripped.text)) {
+			if (suffixStripped.text.length > 0 && isCleanFillValueV10(suffixStripped.text)) {
 				return {
 					ok: true,
 					value: suffixStripped.text,
@@ -2905,12 +3019,23 @@ function normalizeFillValueV10(question: BlindQuestion, rawValue: string): V9Fil
 		return {
 			ok: true,
 			value: direct,
-			wrappers,
-			rule: wrappers.length > 0 ? "v9_fill_display_wrapper" : "v9_fill_clean_value",
+			wrappers: [...new Set(wrappers)],
+			rule: sentenceExtracted
+				? "v10_sentence_terminal_value"
+				: wrappers.length > 0
+					? "v9_fill_display_wrapper"
+					: "v9_fill_clean_value",
+		};
+	}
+	if (hasAlternativeFillAnnotationV10(direct)) {
+		return {
+			ok: false,
+			detail: "fill value contains an alternative annotation and is not an unambiguous single answer",
+			wrappers: [...new Set(wrappers)],
 		};
 	}
 	if (template) {
-		const sentence = extractFillSentenceTemplateV9(rawValue, template.suffix);
+		const sentence = extractFillSentenceTemplateV9(working, template.suffix);
 		if (sentence) {
 			return {
 				ok: true,
@@ -2923,7 +3048,7 @@ function normalizeFillValueV10(question: BlindQuestion, rawValue: string): V9Fil
 	return {
 		ok: false,
 		detail: "fill value is a full sentence, process list, or explanation, not an unambiguous single answer",
-		wrappers,
+		wrappers: [...new Set(wrappers)],
 	};
 }
 
@@ -3077,7 +3202,7 @@ function extractDerivedIndependentFillV10(
 				rhs = rhs.slice(0, -2).trim();
 			}
 		}
-		if (rhs.length === 0 || !isCleanFillValueV9(rhs)) return null;
+		if (rhs.length === 0 || !isCleanFillValueV10(rhs)) return null;
 		let compareRhs = normalizeDerivedComparableV10(rhs);
 		if (template && template.suffix.length > 0 && compareRhs.endsWith(template.suffix)) {
 			compareRhs = compareRhs.slice(0, compareRhs.length - template.suffix.length);
@@ -3612,6 +3737,9 @@ export function analyzeCompletionV10(
 		if (blocking) return blocking;
 		const terminal = extractTerminalAnswerFillV10(question, content);
 		if (terminal) return terminal;
+		if (/alternative annotation|whole-sentence explanation/u.test(revalidated.detail)) {
+			return { status: "parse_error", detail: revalidated.detail, evidence: revalidated.evidence };
+		}
 		const candidate = findFillCandidateV9(question, reasoning, content);
 		if (candidate) {
 			return {
