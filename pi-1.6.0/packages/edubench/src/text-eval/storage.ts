@@ -64,7 +64,13 @@ import {
 	typeLabelV2,
 } from "./prompts-v2.ts";
 import { parsePhaseBSubmission, phaseBCandidateOf, RECOVERY_VERSION_V10, RECOVERY_VERSION_V11 } from "./recovery-v8.ts";
-import { collectorFor, RECOVERY_VERSION_V12, RECOVERY_VERSION_V13, verifyTranscription } from "./recovery-v12.ts";
+import {
+	collectorFor,
+	RECOVERY_VERSION_V12,
+	RECOVERY_VERSION_V13,
+	RECOVERY_VERSION_V14,
+	verifyTranscription,
+} from "./recovery-v12.ts";
 import { contextRefusal, outputBudget, retryPlan } from "./request-policy.ts";
 import {
 	ANOMALY_REASONS,
@@ -330,6 +336,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 			value.recovery_version !== RECOVERY_VERSION_V2 &&
 			value.recovery_version !== RECOVERY_VERSION_V12 &&
 			value.recovery_version !== RECOVERY_VERSION_V13 &&
+			value.recovery_version !== RECOVERY_VERSION_V14 &&
 			value.recovery_version !== RECOVERY_VERSION_V10 &&
 			value.recovery_version !== RECOVERY_VERSION_V11
 		) {
@@ -436,6 +443,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 	const protocol = value as unknown as TextProtocol;
 	if (
 		protocol.recovery_version === RECOVERY_VERSION_V2 ||
+		protocol.recovery_version === RECOVERY_VERSION_V14 ||
 		protocol.recovery_version === RECOVERY_VERSION_V13 ||
 		protocol.recovery_version === RECOVERY_VERSION_V12
 	) {

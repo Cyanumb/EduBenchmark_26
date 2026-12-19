@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recovery-v8.ts";
 import {
 	analyzeCompletionV12,
-	analyzeCompletionV14,
+	analyzeCompletionV15,
 	collectorFor,
 	verifyTranscription,
 } from "../src/text-eval/recovery-v12.ts";
@@ -26,10 +26,17 @@ test("only explicitly declared numeric slots can have template parentheses remov
 	const completion = parsedCompletion({ content: "最终两个空分别是（-5.00）和（+12）。" });
 	const v13 = collectorFor({ recovery_version: "text-recover-v13" })(formatted, completion);
 	expect(v13.status).not.toBe("valid");
-	expect(analyzeCompletionV14(formatted, completion)).toMatchObject({ status: "valid", prediction: ["-5.00", "+12"] });
-	expect(analyzeCompletionV14(pair, completion)).not.toMatchObject({ status: "valid", prediction: ["-5.00", "+12"] });
+	expect(analyzeCompletionV15(formatted, completion)).toMatchObject({ status: "valid", prediction: ["-5.00", "+12"] });
+	expect(analyzeCompletionV15(pair, completion)).not.toMatchObject({ status: "valid", prediction: ["-5.00", "+12"] });
 });
 const uncertain: readonly [BlindQuestion, string][] = [
+	[pair, "两个空分别是 12 和 5。\n最终两个空分别是 5 和 12。"],
+	[pair, "两个空分别是 4 和 9。\n最终两个空分别是 4 和 10。"],
+	[pair, "两个空分别是 4 和 9。\n我撤回答案。\n最终两个空分别是 4 和 9。"],
+	[pair, "题目要求“两个空分别是 a 和 b”。\n因此，a = 3，b = 10。\n最终两个空分别是 -3 和 10。"],
+	[pair, "题目要求“两个空分别是 a 和 b”。\n示例：a = 6，b = 7。\n最终两个空分别是 6 和 7。"],
+	[pair, "第一空填 $2$。\n第二空填 $4$。\n提交格式：\n4, 2"],
+	[pair, "答案：2、7\n两个空分别为 4 和 8。\n最终两个空分别为 4 和 8。"],
 	[m, "所选选项的字母是 A 或 D。"],
 	[m, "所选选项的字母是 A、B。最后答案是 C、D。"],
 	[formatted, "最终两个空分别是（-2）和（4）。最终两个空分别是（-2）和（5）。"],
@@ -150,7 +157,7 @@ test("declarations, correction and refusal remain stable across A through Z (624
 			[f, `答案：${number}。更正：仍要继续计算。`, null],
 		];
 		for (const [question, content, label, gate] of variants) {
-			const res = analyzeCompletionV14(
+			const res = analyzeCompletionV15(
 				question,
 				parsedCompletion({ content, finish_reason: gate ? "unknown" : "stop" }),
 				{ partial: !!gate },
@@ -163,7 +170,7 @@ test("declarations, correction and refusal remain stable across A through Z (624
 describe("independent ambiguity and negative probes", () => {
 	for (const [question, content] of uncertain)
 		test(content, () => {
-			const answer = analyzeCompletionV14(question, parsedCompletion({ content }));
+			const answer = analyzeCompletionV15(question, parsedCompletion({ content }));
 			if (answer.status === "valid") throw new Error(`unexpectedly recovered ${JSON.stringify(answer.prediction)}`);
 			const candidate = phaseBCandidateOf(answer);
 			if (candidate) {
@@ -180,6 +187,17 @@ describe("independent ambiguity and negative probes", () => {
 		});
 });
 const clear: readonly [BlindQuestion, string, string[]][] = [
+	[pair, "结果如下，两个空分别是 12 和 5。\n最终两个空分别是 12 和 5。", ["12", "5"]],
+	[
+		pair,
+		"题目要求“两个空分别是 a 和 b”。\n因此，a = -2.00，b = 11。\n - 第三行（填空）：最终两个空分别是 -2.00 和 11。",
+		["-2.00", "11"],
+	],
+	[
+		pair,
+		"题目要求“两个空分别是 a 和 b”。\n第一空填 $2$。\n第二空填 $4$。\n**最终结论：**\n提交格式：\n2, 4",
+		["2", "4"],
+	],
 	[m, "### 最终答案\n根据分析，找到了指定的两个值。\n所选选项的字母为：**A C**", ["A", "C"]],
 	[m, "选项字母：C 和 D", ["C", "D"]],
 	[s, "所选择的选项字母为 B。", ["B"]],
@@ -245,7 +263,7 @@ const clear: readonly [BlindQuestion, string, string[]][] = [
 describe("independent explicit declarations", () => {
 	for (const [question, content, prediction] of clear)
 		test(content, () => {
-			const answer = analyzeCompletionV14(question, parsedCompletion({ content }));
+			const answer = analyzeCompletionV15(question, parsedCompletion({ content }));
 			expect(answer).toMatchObject({ status: "valid", prediction });
 		});
 });
@@ -273,7 +291,7 @@ describe("active Phase B and independent V", () => {
 	for (const [q, content, values] of positives)
 		test(content, () => {
 			const phaseA = parsedCompletion({ content });
-			const dOutcome = analyzeCompletionV14(q, phaseA);
+			const dOutcome = analyzeCompletionV15(q, phaseA);
 			expect(phaseBCandidateOf(dOutcome)).not.toBeNull();
 			const verify = (answers: string[]) =>
 				verifyTranscription({

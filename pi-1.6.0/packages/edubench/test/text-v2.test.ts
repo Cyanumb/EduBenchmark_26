@@ -737,7 +737,7 @@ describe("text-recover-v9 fill revalidation and terminal independent value extra
 		);
 		expect(messages[0]?.content).not.toMatch(/JSON|FINAL_ANSWER|submit_answer|最后一行/);
 		expect(PROMPT_VERSION_V2).toBe("text-free-v3");
-		expect(RECOVERY_VERSION_V2).toBe("text-recover-v14");
+		expect(RECOVERY_VERSION_V2).toBe("text-recover-v15");
 	});
 });
 
@@ -1630,7 +1630,7 @@ describe("text-run-v3 protocol isolation, runner, sealing and receipt", () => {
 			protocol_version: "text-predictions-v1",
 			run_protocol_version: "text-run-v3",
 			prompt_version: "text-free-v3",
-			recovery_version: "text-recover-v14",
+			recovery_version: "text-recover-v15",
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: true,
@@ -2479,7 +2479,7 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 		expect(protocol).toMatchObject({
 			run_protocol_version: "text-run-v3",
 			prompt_version: "text-free-v3",
-			recovery_version: "text-recover-v14",
+			recovery_version: "text-recover-v15",
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: false,
@@ -2626,7 +2626,7 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 			base_prompt_version: "text-prompt-v3",
 			target_prompt_version: "text-free-v3",
 			base_recovery_version: "text-recover-v7",
-			target_recovery_version: "text-recover-v14",
+			target_recovery_version: "text-recover-v15",
 			cross_protocol_identity: true,
 		});
 		expect(comparison.common_size).toBe(2);

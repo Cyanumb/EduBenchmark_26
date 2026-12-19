@@ -5,7 +5,7 @@ import { isPlainObject } from "./normalization.ts";
 import { deriveSeed, requestSha256 } from "./prompts.ts";
 import { buildAPromptMessages, buildPhaseBMessages, buildV2ARequestBody, buildV2BRequestBody } from "./prompts-v2.ts";
 import { parsePhaseBSubmission, phaseBCandidateOf } from "./recovery-v8.ts";
-import { analyzeCompletionV14, verifyTranscription } from "./recovery-v12.ts";
+import { analyzeCompletionV15, verifyTranscription } from "./recovery-v12.ts";
 import { budgetFromError, contextRefusal, measurePrompt, outputBudget } from "./request-policy.ts";
 import type {
 	BlindQuestion,
@@ -135,7 +135,7 @@ export async function preflight(options: ProbeOptions) {
 		attempts.push({
 			...evidence,
 			question_type: q.question_type,
-			recovery: analyzeCompletionV14(q, completion).status,
+			recovery: analyzeCompletionV15(q, completion).status,
 		});
 	}
 	const thinkingSeen = attempts.some((item) => item.thinking_observation === "reasoning");
@@ -163,7 +163,7 @@ export async function preflight(options: ProbeOptions) {
 			finishReason: "stop",
 			raw: null,
 		};
-		const dOutcome = analyzeCompletionV14(q, phaseA);
+		const dOutcome = analyzeCompletionV15(q, phaseA);
 		const candidate = phaseBCandidateOf(dOutcome);
 		if (!candidate) throw new Error("Internal transcription fixture lost its candidate");
 		const body = buildV2BRequestBody({

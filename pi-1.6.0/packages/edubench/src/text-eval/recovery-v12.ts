@@ -24,6 +24,7 @@ import type { BlindQuestion, ParsedCompletion, TextProtocol } from "./types.ts";
 export const RECOVERY_VERSION_V12 = "text-recover-v12";
 export const RECOVERY_VERSION_V13 = "text-recover-v13";
 export const RECOVERY_VERSION_V14 = "text-recover-v14";
+export const RECOVERY_VERSION_V15 = "text-recover-v15";
 type Revision = "v12" | "v13" | "v14";
 type CompletionGate = { readonly partial?: boolean; readonly protocolErrors?: number };
 
@@ -252,6 +253,8 @@ function literalClaim(q: BlindQuestion, claim: Claim): readonly string[] | null 
 	return q.question_type === "fill_blank" ? literalFillValues(q, raw) : literalChoiceKeys(q, raw);
 }
 
+const PRIOR_CONCLUSION = "another conclusion precedes the transcription candidate";
+
 function safeLegacyCandidate(
 	question: BlindQuestion,
 	completion: ParsedCompletion,
@@ -266,7 +269,7 @@ function safeLegacyCandidate(
 			(line) =>
 				markerAt(line, question.question_type)?.payload || /(?:答案|各空|个空)(?:分别|依次)(?:是|为)/u.test(line),
 		);
-	if (prior) return blocked("another conclusion precedes the transcription candidate", outcome.evidence);
+	if (prior) return blocked(PRIOR_CONCLUSION, outcome.evidence);
 	const span = completion.content.slice(candidate.span.start, candidate.span.end);
 	const after = completion.content.slice(candidate.span.end).trim();
 	const before = completion.content.slice(0, candidate.span.start).trimEnd().split("\n").at(-1) ?? "";
@@ -632,6 +635,138 @@ export function analyzeCompletionV14(
 	return analyzeDeclarations("v14", question, completion, gate);
 }
 
+const ORDERED_LIST =
+	/(?:最终|最后)?(?:[一二两三四五六七八九十\d]+个空|各空|答案)(?:分别|依次)(?:是|为)\s*[:：]?\s*(.+)$/u;
+const NUMBER_TOKEN = /^[+\-−]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/u;
+
+function explicitNumbers(text: string, count: number): string[] | null {
+	const parts = text.split(/\s*(?:、|和|与|以及|,|，|;|；)\s*/u);
+	return parts.length === count && parts.every((p) => NUMBER_TOKEN.test(p)) ? parts : null;
+}
+
+/** Repeated declarations must reproduce the entire ordered list. A quoted format is not an earlier submission. */
+function corroboratedList(question: BlindQuestion, content: string): RecoveryOutcomeV8 | null {
+	const count = blankCount(question);
+	if (
+		count < 2 ||
+		count > 16 ||
+		[EXAMPLE, DOUBT, NEGATED, RETRACTION, AFTERTHOUGHT, ALTERNATIVE, /[?？]|更正|改为|修正|```/u].some((r) =>
+			r.test(content),
+		)
+	)
+		return null;
+	const lines = Array.from(content.matchAll(/[^\r\n]+/gu)).filter((m) => m[0].trim());
+	const last = lines.at(-1);
+	if (!last) return null;
+	const raw = last[0]
+		.trim()
+		.replace(/[。．.]$/u, "")
+		.trim();
+	const line = raw.replace(/^(?:[-*]\s+)?第[一二三四五六七八九十\d]+行(?:（填空）|\(填空\))?[:：]\s*/u, "");
+	const marker = ORDERED_LIST.exec(line);
+	const heading = lines.at(-2)?.[0].trim() ?? "";
+	const bare = /^(?:提交格式|最终答案|最终提交)[:：]$/u.test(heading);
+	if (!(marker?.index === 0 || bare)) return null;
+	const values = explicitNumbers(marker?.[1] ?? line, count);
+	if (!values) return null;
+	const proof: V8Evidence[] = [];
+	const slots = new Set<number>();
+	const same = (other: string[] | null) => other?.every((value, i) => value === values[i]);
+	for (const row of lines.slice(0, -1)) {
+		const full = row[0]
+			.trim()
+			.replace(/[。．.]$/u, "")
+			.trim();
+		// Ignore only quoted, non-numeric instructions. Never skip a quoted competing numeric answer.
+		const text = /(?:题目|要求|格式|语序)/u.test(full) ? full.replace(/[“"「][^“”"「」\d\n]*[”"」]/gu, "") : full;
+		let matches = false;
+		const list = ORDERED_LIST.exec(text);
+		if (list) {
+			if (!same(explicitNumbers(list[1], count))) return null;
+			matches = true;
+		} else if (/(?:最终|正确|最后)?答案\s*(?:[：:]|应?为|是)\s*\S|FINAL_ANSWER\s*:/iu.test(text)) return null;
+		const slot =
+			/第([一二三四五六七八九十\d]+)个?空(?:（[^（）]*）|\([^()]*\))?\s*(?:应?填(?:入)?|为|是)\s*[:：]?\s*(.+)$/u.exec(
+				text,
+			);
+		if (slot) {
+			const index = /^\d+$/u.test(slot[1]) ? Number(slot[1]) - 1 : "一二三四五六七八九十".indexOf(slot[1]);
+			const token = displayValue(slot[2].replace(/^["“]([^"”]+)["”]$/u, "$1"));
+			if (index < 0 || index >= count || token !== values[index]) return null;
+			slots.add(index);
+			matches = true;
+		}
+		// A complete assignment list can confirm an explicit final list, but can never supply one.
+		const assignments = text.replace(/^(?:[-*]\s+)?(?:因此|故|所以|即)[，,\s]*/u, "").split(/[，,；;]/u);
+		if (assignments.length === count && assignments.every((part) => /^\s*[a-z]\s*=\s*\S+$/iu.test(part))) {
+			if (!same(assignments.map((part) => part.slice(part.indexOf("=") + 1).trim()))) return null;
+			matches = true;
+		}
+		if (matches) proof.push(evidence(content, row.index, row.index + row[0].length, "v15_prior_values"));
+	}
+	if (!proof.length || (slots.size && slots.size !== count)) return null;
+	const source = "v15_repeated_ordered_values";
+	proof.push(evidence(content, last.index, last.index + last[0].length, source));
+	return {
+		status: "valid",
+		source,
+		channel: "content",
+		prediction: values,
+		rawPrediction: raw,
+		recoveredFromReasoning: false,
+		rules: [source, "v15_prior_values"],
+		evidence: proof,
+		legacyPreserved: false,
+	};
+}
+
+/** Restrict the fallback to normal, visible, previously blocked multi-blank conclusions. */
+export function analyzeCompletionV15(
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: CompletionGate,
+): RecoveryOutcomeV8 {
+	const prior = analyzeCompletionV14(question, completion, gate);
+	if (
+		question.question_type !== "fill_blank" ||
+		blankCount(question) < 2 ||
+		completion.finishReason !== "stop" ||
+		completion.toolCalls.length ||
+		gate?.partial ||
+		gate?.protocolErrors ||
+		/<\/?think>/iu.test(completion.content)
+	)
+		return prior;
+	if (prior.status === "valid") {
+		const last =
+			completion.content
+				.trim()
+				.split(/\r?\n/u)
+				.at(-1)
+				?.trim()
+				.replace(/[。．.]$/u, "") ?? "";
+		const ordered = ORDERED_LIST.exec(last);
+		if (ordered?.index === 0) {
+			const declared = explicitNumbers(ordered[1], blankCount(question));
+			if (declared && JSON.stringify(declared) !== JSON.stringify(prior.prediction))
+				return blocked("conflicting ordered list after submission", prior.evidence);
+		}
+		if (prior.prediction.length === 1 && /^提交格式[:：]$/u.test(prior.prediction[0]))
+			return (
+				corroboratedList(question, completion.content) ??
+				blocked("format heading without a corroborated submission")
+			);
+		return prior;
+	}
+	if (
+		prior.status !== "parse_error" ||
+		![PRIOR_CONCLUSION, "candidate is not a unique, unretracted visible conclusion"].includes(prior.detail) ||
+		EXAMPLE_HEADING.test(completion.content)
+	)
+		return prior;
+	return corroboratedList(question, completion.content) ?? prior;
+}
+
 /** Use the same collector when validating the persisted B request and making the live decision. */
 export function collectorFor(protocol: Pick<TextProtocol, "recovery_version">): typeof analyzeCompletionV12 {
 	switch (protocol.recovery_version) {
@@ -645,6 +780,8 @@ export function collectorFor(protocol: Pick<TextProtocol, "recovery_version">): 
 			return analyzeCompletionV13;
 		case RECOVERY_VERSION_V14:
 			return analyzeCompletionV14;
+		case RECOVERY_VERSION_V15:
+			return analyzeCompletionV15;
 		default:
 			throw new Error("Unknown streaming recovery version");
 	}
