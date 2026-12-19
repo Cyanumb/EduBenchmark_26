@@ -15,10 +15,18 @@ import {
 	buildPhaseBMessages,
 	buildV2ARequestBody,
 	PHASE_B_SYSTEM,
+	PROMPT_VERSION_V2,
 	phaseBModeOf,
 	phaseBResponseSchema,
+	RECOVERY_VERSION_V2,
 } from "../src/text-eval/prompts-v2.ts";
-import { analyzeCompletionV8, parsePhaseBSubmission, verifyPhaseBSubmission } from "../src/text-eval/recovery-v8.ts";
+import { analyzeCompletion } from "../src/text-eval/recovery.ts";
+import {
+	analyzeCompletionV8,
+	analyzeCompletionV9,
+	parsePhaseBSubmission,
+	verifyPhaseBSubmission,
+} from "../src/text-eval/recovery-v8.ts";
 import { runTextBatch } from "../src/text-eval/run.ts";
 import { runQuestionV2 } from "../src/text-eval/run-v2.ts";
 import { scoreTextRun } from "../src/text-eval/score.ts";
@@ -566,6 +574,137 @@ describe("text-recover-v8 deterministic D patterns (8 external blind sample shap
 	});
 });
 
+describe("text-recover-v9 fill revalidation and terminal independent value extraction", () => {
+	const arithFill: BlindQuestion = {
+		...makeRecoveryQuestion("fill"),
+		id: "v9-arith-fill",
+		question: "计算：3×(-1)+|-3| = ______．",
+	};
+	const factorFill: BlindQuestion = {
+		...makeRecoveryQuestion("fill"),
+		id: "v9-factor-fill",
+		question: "因式分解：m²-3m = ______．",
+	};
+	const circumferenceFill: BlindQuestion = {
+		...makeRecoveryQuestion("fill"),
+		id: "v9-circumference-fill",
+		question:
+			"把地球赤道看成一个圆，这个圆的周长大约为“八万里”．火星半径大约是地球半径的 1/2，则该圆的周长大约为______万里．",
+	};
+
+	test("rejects a legacy-valid whole sentence or process list instead of locking it as a fill answer", () => {
+		const content =
+			"### 分析与解答过程\n\n我们需要计算原式的值。\n\n### 最终结论\n\n计算结果依次为：**-3**、**3**、**0**。";
+		expect(analyzeCompletion(arithFill, parsedCompletion({ content }))).toMatchObject({ status: "valid" });
+		const v9 = analyzeCompletionV9(arithFill, parsedCompletion({ content }));
+		expect(v9).toMatchObject({ status: "parse_error" });
+		if (v9.status === "parse_error") {
+			expect(v9.detail).toMatch(/full sentence|process list|single answer/);
+			expect(v9.evidence.some((item) => item.rules.includes("v9_fill_rejected_whole_sentence"))).toBe(true);
+		}
+	});
+
+	test("strips paired outer TeX/Markdown wrappers while preserving the inner expression and spaces", () => {
+		const v9 = analyzeCompletionV9(factorFill, parsedCompletion({ content: "**最终答案**\n\n$m(m - 3)$" }));
+		expect(v9).toMatchObject({
+			status: "valid",
+			prediction: ["m(m - 3)"],
+			rawPrediction: ["$m(m - 3)$"],
+			legacyPreserved: false,
+		});
+		if (v9.status === "valid") {
+			expect(v9.rules).toContain("v9_fill_revalidated_legacy");
+			expect(v9.rules).toContain("v9_wrapper_tex_inline_math");
+			expect(v9.evidence[0]?.span).toEqual({ start: 10, end: 20 });
+		}
+		const bold = analyzeCompletionV9(factorFill, parsedCompletion({ content: "**最终答案**\n\n**m(m-3)**" }));
+		expect(bold).toMatchObject({ status: "valid", prediction: ["m(m-3)"] });
+		if (bold.status === "valid") expect(bold.rules).toContain("v9_wrapper_bold_whole");
+		const code = analyzeCompletionV9(factorFill, parsedCompletion({ content: "**最终答案**\n\n`m(m-3)`" }));
+		expect(code).toMatchObject({ status: "valid", prediction: ["m(m-3)"] });
+		const bracket = analyzeCompletionV9(factorFill, parsedCompletion({ content: "**最终答案**\n\n\\[m(m-3)\\]" }));
+		expect(bracket).toMatchObject({ status: "valid", prediction: ["m(m-3)"] });
+	});
+
+	test("removes only the question blank suffix unit repeated in a sentence and extracts the unique value", () => {
+		const sentence = analyzeCompletionV9(
+			circumferenceFill,
+			parsedCompletion({ content: "### 最终答案\n\n该圆的周长大约为 **4** 万里。" }),
+		);
+		expect(sentence).toMatchObject({ status: "valid", prediction: ["4"] });
+		if (sentence.status === "valid") {
+			expect(sentence.rules).toContain("v9_fill_revalidated_legacy");
+			expect(sentence.rules).toContain("v9_fill_blank_suffix_sentence");
+		}
+		const bareUnit = analyzeCompletionV9(factorFill, parsedCompletion({ content: "**最终答案**\n\n4 万里" }));
+		expect(bareUnit).toMatchObject({ status: "valid" });
+		const suffixUnit = analyzeCompletionV9(
+			circumferenceFill,
+			parsedCompletion({ content: "**最终答案**\n\n4 万里" }),
+		);
+		expect(suffixUnit).toMatchObject({ status: "valid", prediction: ["4"] });
+		if (suffixUnit.status === "valid") expect(suffixUnit.rules).toContain("v9_fill_blank_suffix_unit");
+	});
+
+	test("accepts a terminal conclusion header followed by brief explanation and a trailing independent expression", () => {
+		const content = [
+			"**分析过程：**",
+			"题目要求因式分解 $m^2 - 3m$。",
+			"**最终选择：**",
+			"",
+			"本题是一道填空题，需要填写多项式 $m^2 - 3m$ 的因式分解结果。根据提公因式法，将 $m$ 提取出来，得到：",
+			"$m(m-3)$",
+		].join("\n");
+		const v9 = analyzeCompletionV9(factorFill, parsedCompletion({ content }));
+		expect(v9).toMatchObject({
+			status: "valid",
+			prediction: ["m(m-3)"],
+			source: "v9_terminal_conclusion_value",
+			rawPrediction: "$m(m-3)$",
+			legacyPreserved: false,
+		});
+		if (v9.status === "valid") {
+			expect(v9.rules).toContain("v9_terminal_conclusion_header");
+			expect(v9.rules).toContain("v9_terminal_independent_value");
+			expect(v9.rules).toContain("v9_wrapper_tex_inline_math");
+			expect(v9.evidence).toHaveLength(2);
+			expect(v9.evidence[0]).toMatchObject({ source: "v9_terminal_conclusion_header", line: 3 });
+			expect(v9.evidence[1]).toMatchObject({ source: "v9_terminal_independent_value", line: 6 });
+		}
+		const proseOnly = analyzeCompletionV9(
+			factorFill,
+			parsedCompletion({ content: "**最终答案**：\n按照要求，直接给出最后一行提交方式之一。" }),
+		);
+		expect(proseOnly).toMatchObject({ status: "parse_error" });
+		const clean = analyzeCompletionV9(factorFill, parsedCompletion({ content: 'FINAL_ANSWER: ["(a+3)(a-3)"]' }));
+		expect(clean).toMatchObject({ status: "valid", prediction: ["(a+3)(a-3)"] });
+	});
+
+	test("length limit with partial=false remains truncated before any fill candidate or Phase B decision", () => {
+		const content = "**最终选择：**\n说明\n$m(m-3)$";
+		const v9 = analyzeCompletionV9(factorFill, parsedCompletion({ content, finish_reason: "length" }), {
+			partial: false,
+		});
+		expect(v9).toMatchObject({ status: "truncated", truncated: true });
+		const candidateLike = analyzeCompletionV9(
+			{ ...factorFill, question: "计算：第一个空是 ______，第二个空是 ______。" },
+			parsedCompletion({ content: "最终答案分别是 30 和 42", finish_reason: "length" }),
+			{ partial: false },
+		);
+		expect(candidateLike).toMatchObject({ status: "truncated" });
+	});
+
+	test("text-free-v2 prompt keeps natural guidance only and version constants are bumped", () => {
+		const messages = buildAPromptMessages(makeRecoveryQuestion("single"));
+		expect(messages[0]?.content).toContain(
+			"请独立解题，必要时简要说明。确定答案后直接给出结论，不必重复分析。选择题写出所选字母；填空题按空位顺序给出实际填入的值，题目已给出的单位无需重复。",
+		);
+		expect(messages[0]?.content).not.toMatch(/JSON|FINAL_ANSWER|submit_answer|最后一行/);
+		expect(PROMPT_VERSION_V2).toBe("text-free-v2");
+		expect(RECOVERY_VERSION_V2).toBe("text-recover-v9");
+	});
+});
+
 describe("Phase B / V verification gate", () => {
 	test("fill prose candidate requires constrained B transcription; V accepts only anchored values in order", () => {
 		const q: BlindQuestion = {
@@ -1019,8 +1158,8 @@ describe("text-run-v3 protocol isolation, runner, sealing and receipt", () => {
 		expect(v2).toMatchObject({
 			protocol_version: "text-predictions-v1",
 			run_protocol_version: "text-run-v3",
-			prompt_version: "text-free-v1",
-			recovery_version: "text-recover-v8",
+			prompt_version: "text-free-v2",
+			recovery_version: "text-recover-v9",
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: true,
@@ -1450,6 +1589,38 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 		expect(events.some((e) => e.type === "terminal" && e.terminal?.outcome === "valid")).toBe(false);
 	});
 
+	test("length completion with partial=false never schedules Phase B in the v2 runner", async () => {
+		const server = await startSseReplyServer({
+			reply: () => sseBody({ content: "最终答案分别是 30 和 42", finishReason: "length" }),
+		});
+		const q: BlindQuestion = {
+			...fillQuestion("v2-length-no-b"),
+			question: "计算：第一个空是 ______，第二个空是 ______。",
+			choices: {},
+		};
+		const fixture = await makeV2Run({ questions: [q], baseUrl: server.baseUrl, phaseBMode: "shadow" });
+		const terminal = await runQuestionV2(q, fixture.store, {
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(server.requests).toHaveLength(1);
+		expect(terminal).toMatchObject({
+			outcome: "anomaly",
+			source: "v2_d_truncated",
+			stage: "D",
+			attempts_used: 1,
+		});
+		expect(
+			fixture.store.events.some((event) => event.type === "request_intent" && event.base_phase === "b_submit"),
+		).toBe(false);
+		expect(
+			fixture.store.events.some(
+				(event) => event.type === "recovery_decision" && event.action === "schedule_phase_b",
+			),
+		).toBe(false);
+	});
+
 	test("active Phase B strictly rejects truncated, fenced, duplicate-key and extra-thinking responses", async () => {
 		const q: BlindQuestion = {
 			...fillQuestion("v2-b-reject"),
@@ -1748,8 +1919,8 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 		const protocol = JSON.parse(await readFile(join(runDir, "protocol.json"), "utf8")) as Record<string, unknown>;
 		expect(protocol).toMatchObject({
 			run_protocol_version: "text-run-v3",
-			prompt_version: "text-free-v1",
-			recovery_version: "text-recover-v8",
+			prompt_version: "text-free-v2",
+			recovery_version: "text-recover-v9",
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: false,
@@ -1856,9 +2027,9 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 			different_prompt_version: true,
 			different_recovery_version: true,
 			base_prompt_version: "text-prompt-v3",
-			target_prompt_version: "text-free-v1",
+			target_prompt_version: "text-free-v2",
 			base_recovery_version: "text-recover-v7",
-			target_recovery_version: "text-recover-v8",
+			target_recovery_version: "text-recover-v9",
 			cross_protocol_identity: true,
 		});
 		expect(comparison.common_size).toBe(2);

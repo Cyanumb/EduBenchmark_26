@@ -52,7 +52,7 @@ import {
 	RUN_PROTOCOL_VERSION_V2,
 	typeLabelV2,
 } from "./prompts-v2.ts";
-import { analyzeCompletionV8 } from "./recovery-v8.ts";
+import { analyzeCompletionV9 } from "./recovery-v8.ts";
 import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
@@ -538,8 +538,8 @@ export function buildSnapshotFields(
 			? {
 					version: protocol.prompt_version,
 					implementation: "literal-interpolation-v2",
-					aSystemPrompt: "text-free-v1:solve-then-state-final",
-					phaseBSystemPrompt: "text-free-v1:strict-transcription",
+					aSystemPrompt: `${protocol.prompt_version}:solve-then-state-final`,
+					phaseBSystemPrompt: `${protocol.prompt_version}:strict-transcription`,
 					phaseBEnabled: protocol.phase_b_enabled,
 					phaseBMaxTokens: protocol.phase_b_max_tokens,
 					collectionProtocol: protocol.collection_protocol,
@@ -1122,7 +1122,7 @@ function validateV2IntentRequest(
 			seed,
 		});
 		if (canonicalJson(request) !== canonicalJson(expected)) {
-			throw new StorageError("v2 A request does not match the frozen text-free-v1 prompt or decoding settings");
+			throw new StorageError("v2 A request does not match the frozen text-free-v2 prompt or decoding settings");
 		}
 		if (event.seed !== seed || event.enable_thinking !== (protocol.thinking === "high")) {
 			throw new StorageError("v2 A intent seed or enable_thinking does not match the frozen protocol");
@@ -1143,11 +1143,14 @@ function validateV2IntentRequest(
 				candidate.status === "response" &&
 				candidate.response !== undefined,
 		);
-		if (!aResult || !aResult.response || aResult.partial === true) {
+		if (!aResult || !aResult.response) {
 			throw new StorageError("v2 B request requires a complete saved Phase A response");
 		}
 		const aCompletion = aResult.response as ParsedCompletion;
-		const dOutcome = analyzeCompletionV8(question, aCompletion);
+		if (aResult.partial === true || aCompletion.finishReason !== "stop") {
+			throw new StorageError("v2 B request requires a complete normal-stop Phase A response");
+		}
+		const dOutcome = analyzeCompletionV9(question, aCompletion);
 		if (dOutcome.status !== "needs_reformat") {
 			throw new StorageError("v2 B request requires a D needs_reformat candidate from the saved Phase A response");
 		}

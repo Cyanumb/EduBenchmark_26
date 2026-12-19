@@ -17,7 +17,7 @@ import {
 	phaseBModeOf,
 } from "./prompts-v2.ts";
 import {
-	analyzeCompletionV8,
+	analyzeCompletionV9,
 	parsePhaseBSubmission,
 	type RecoveryOutcomeV8,
 	verifyPhaseBSubmission,
@@ -770,7 +770,7 @@ export async function runQuestionV2(
 		if (pendingAction === "a_solve") {
 			aCompletion = completion;
 			aPartial = isPartialResponse;
-			aOutcome = analyzeCompletionV8(question, completion, { partial: isPartialResponse });
+			aOutcome = analyzeCompletionV9(question, completion, { partial: isPartialResponse });
 			decision({
 				attemptId: attempt.intent.attempt_id,
 				stage: "D",
@@ -802,7 +802,8 @@ export async function runQuestionV2(
 				phaseBMode !== "off" &&
 				!bAttempted &&
 				attemptsUsed < maxRequests &&
-				!isPartialResponse;
+				!isPartialResponse &&
+				completion.finishReason === "stop";
 			if (canPhaseB && aOutcome.status === "needs_reformat") {
 				decision({
 					attemptId: attempt.intent.attempt_id,
