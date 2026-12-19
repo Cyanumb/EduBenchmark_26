@@ -67,7 +67,7 @@ export type DecodingConfig = {
 
 export type TextProtocol = {
 	readonly protocol_version: "text-predictions-v1";
-	readonly run_protocol_version: "text-run-v2";
+	readonly run_protocol_version: "text-run-v2" | "text-run-v3";
 	readonly run_id: string;
 	readonly split: PredictionSplit;
 	readonly model_id: string;
@@ -79,7 +79,12 @@ export type TextProtocol = {
 	readonly prompt_version: string;
 	readonly prompt_sha256: string;
 	readonly tool_schema_sha256: string;
-	readonly recovery_version: "text-recover-v7";
+	readonly recovery_version: "text-recover-v7" | "text-recover-v8";
+	readonly collection_protocol?: "text-collect-v2";
+	readonly event_version?: "text-stream-v1";
+	readonly phase_b_enabled?: boolean;
+	readonly phase_b_max_tokens?: number;
+	readonly idle_timeout_ms?: number;
 	readonly max_requests_per_question: 3;
 	readonly retry_backoff_ms: number;
 	readonly timeout_ms: number;
@@ -96,8 +101,16 @@ export type TextProtocol = {
 
 export type ImmutableProtocolFields = Omit<TextProtocol, "protocol_hash">;
 
-export type BasePhase = "r0" | "r2_repair" | "r3_reinference";
+export type BasePhase = "r0" | "r2_repair" | "r3_reinference" | "a_solve" | "b_submit" | "c_continue";
 export type AttemptPhase = BasePhase | "t_retry";
+export type CollectionStage = "A" | "D" | "B" | "V" | "C" | "FINAL";
+export type RecoveryKind =
+	| "none"
+	| "deterministic"
+	| "format_only"
+	| "constrained_submit"
+	| "continuation"
+	| "transport_retry";
 
 export type ChatMessage = {
 	readonly role: "system" | "user" | "assistant";
@@ -122,11 +135,15 @@ export type CompletionRequestBody = {
 	readonly min_p: number;
 	readonly presence_penalty: number;
 	readonly max_tokens: number;
-	readonly stream: false;
+	readonly stream: boolean;
 	readonly seed: number;
 	readonly chat_template_kwargs: { readonly enable_thinking: boolean };
 	readonly tools?: readonly RequestToolSchema[];
 	readonly tool_choice?: "auto";
+	readonly response_format?: {
+		readonly type: "json_schema";
+		readonly json_schema: Record<string, unknown>;
+	};
 };
 
 export type ParsedCompletion = {
@@ -148,8 +165,10 @@ export type TerminalState = {
 	readonly anomaly_reason: AnomalyReason | null;
 	readonly attempted: boolean;
 	readonly source: string;
-	readonly stage: "R0" | "R1" | "R2" | "R3" | "none";
+	readonly stage: "R0" | "R1" | "R2" | "R3" | "A" | "D" | "B" | "V" | "C" | "FINAL" | "none";
 	readonly attempts_used: number;
+	readonly collection_stage?: CollectionStage;
+	readonly recovery_kind?: RecoveryKind;
 };
 
 export type EventBase = {
@@ -157,6 +176,8 @@ export type EventBase = {
 	readonly run_id: string;
 	readonly ts: string;
 	readonly question_id: string;
+	readonly collection_stage?: CollectionStage;
+	readonly recovery_kind?: RecoveryKind;
 };
 
 export type RequestIntentEvent = EventBase & {
@@ -191,12 +212,14 @@ export type RequestResultEvent = EventBase & {
 	readonly response?: ParsedCompletion;
 	readonly raw_text?: string;
 	readonly error?: string;
+	readonly partial?: boolean;
+	readonly stream_meta?: unknown;
 };
 
 export type RecoveryDecisionEvent = EventBase & {
 	readonly type: "recovery_decision";
 	readonly attempt_id: string | null;
-	readonly stage: "R0" | "R1" | "R2" | "R3" | "FINAL";
+	readonly stage: "R0" | "R1" | "R2" | "R3" | "A" | "D" | "B" | "V" | "C" | "FINAL";
 	readonly action: string;
 	readonly outcome: string | null;
 	readonly source: string | null;

@@ -1,0 +1,1872 @@
+/**
+ * text-recover-v8 deterministic D-stage collector, Phase B evidence builder and V verification.
+ * It preserves every v7-valid result verbatim and applies v8 rules only to non-valid v7 outcomes.
+ */
+
+import { isPlainObject, normalizeChoiceLabel, normalizeWidthTrim, toAsciiWidth } from "./normalization.ts";
+import { SUBMIT_ANSWER_TOOL_NAME } from "./prompts.ts";
+import { analyzeCompletion, type RecoveryOutcome } from "./recovery.ts";
+import type { BlindQuestion, ParsedCompletion } from "./types.ts";
+
+export const RECOVERY_VERSION_V8 = "text-recover-v8" as const;
+
+export type V8Evidence = {
+	readonly channel: "content" | "tool" | "reasoning_content" | "reasoning_conclusion" | "phase_b";
+	readonly source: string;
+	readonly span: { readonly start: number; readonly end: number } | null;
+	readonly line: number | null;
+	readonly rules: readonly string[];
+	readonly excerpt: string | null;
+};
+
+export type PhaseBCandidate = {
+	readonly kind: "choice" | "fill";
+	readonly channel: "content" | "reasoning_content";
+	readonly span: { readonly start: number; readonly end: number };
+	readonly line: number | null;
+	readonly fragment: string;
+	readonly candidateKeys: readonly string[] | null;
+	readonly candidateValues: readonly string[] | null;
+};
+
+export type RecoveryOutcomeV8 =
+	| {
+			readonly status: "valid";
+			readonly prediction: readonly string[];
+			readonly source: string;
+			readonly rawPrediction: unknown;
+			readonly recoveredFromReasoning: boolean;
+			readonly channel: "content" | "tool" | "reasoning_content" | "reasoning_conclusion";
+			readonly rules: readonly string[];
+			readonly evidence: readonly V8Evidence[];
+			readonly legacyPreserved: boolean;
+	  }
+	| {
+			readonly status: "needs_reformat";
+			readonly detail: string;
+			readonly candidate: PhaseBCandidate;
+			readonly evidence: readonly V8Evidence[];
+	  }
+	| {
+			readonly status:
+				| "invalid_format"
+				| "parse_error"
+				| "missing_prediction"
+				| "conflict"
+				| "truncated"
+				| "protocol_loss";
+			readonly detail: string;
+			readonly evidence: readonly V8Evidence[];
+			readonly truncated?: boolean;
+	  };
+
+type CandidateResultV8 =
+	| {
+			readonly kind: "valid";
+			readonly prediction: readonly string[];
+			readonly raw: unknown;
+			readonly rule: string;
+			readonly clean: boolean;
+	  }
+	| { readonly kind: "invalid_format"; readonly detail: string; readonly raw?: unknown }
+	| { readonly kind: "missing_prediction"; readonly detail: string }
+	| { readonly kind: "parse_error"; readonly detail: string; readonly truncated?: boolean }
+	| { readonly kind: "not_answer" };
+
+type LineInfo = {
+	readonly index: number;
+	readonly line: string;
+	readonly start: number;
+	readonly end: number;
+};
+
+type Declaration = {
+	readonly channel: "content" | "tool";
+	readonly source: string;
+	readonly span: { readonly start: number; readonly end: number } | null;
+	readonly line: number | null;
+	readonly rules: readonly string[];
+	readonly raw: string | null;
+	readonly result: CandidateResultV8;
+	readonly strength: "strong" | "weak" | "malformed";
+};
+
+function splitLinesWithOffsets(text: string): readonly LineInfo[] {
+	const lines: LineInfo[] = [];
+	let start = 0;
+	let index = 0;
+	while (index <= text.length) {
+		if (index === text.length || text[index] === "\n") {
+			const end = index === text.length ? index : index;
+			const rawLine = text.slice(start, end).replace(/\r$/u, "");
+			lines.push({ index: lines.length, line: rawLine, start, end });
+			if (index === text.length) break;
+			start = index + 1;
+		}
+		index++;
+	}
+	return lines;
+}
+
+function lineSpan(li: LineInfo): { readonly start: number; readonly end: number } {
+	return { start: li.start, end: li.end };
+}
+
+function excerptOf(text: string, span: { readonly start: number; readonly end: number } | null): string | null {
+	if (span === null) return null;
+	return text.slice(span.start, span.end).slice(0, 280);
+}
+
+function stripPairedWrappers(value: string): { readonly text: string; readonly wrappers: readonly string[] } {
+	let text = value.trim();
+	const wrappers: string[] = [];
+	let changed = true;
+	while (changed) {
+		changed = false;
+		if (text.length >= 4 && text.startsWith("**") && text.endsWith("**")) {
+			text = text.slice(2, -2).trim();
+			wrappers.push("bold_whole");
+			changed = true;
+			continue;
+		}
+		if (text.length >= 4 && text.startsWith("__") && text.endsWith("__")) {
+			text = text.slice(2, -2).trim();
+			wrappers.push("bold_whole");
+			changed = true;
+			continue;
+		}
+		if (text.length >= 2 && text.startsWith("`") && text.endsWith("`") && !text.startsWith("```")) {
+			text = text.slice(1, -1).trim();
+			wrappers.push("inline_code");
+			changed = true;
+			continue;
+		}
+		if (text.startsWith("```") && text.endsWith("```") && text.length > 6) {
+			let inner = text.slice(3, -3).trim();
+			inner = inner.replace(/^[A-Za-z0-9_-]+\s*\n/u, "");
+			text = inner.trim();
+			wrappers.push("code_fence");
+			changed = true;
+		}
+	}
+	return { text, wrappers };
+}
+
+function stripTrailingSentencePunctuation(value: string): string {
+	let text = value.trim();
+	let previous = "";
+	while (text !== previous) {
+		previous = text;
+		text = text.replace(/[。．.!！?？;；]+$/u, "").trim();
+		const bold = /^(\*\*[\s\S]*\*\*)[。．.!！?？;；]+$/u.exec(text);
+		if (bold) text = bold[1].trim();
+	}
+	return text;
+}
+
+function unwrapWholeDecorations(value: string): { readonly text: string; readonly wrappers: readonly string[] } {
+	let result = stripTrailingSentencePunctuation(value);
+	const wrappers: string[] = [];
+	let previous = "";
+	while (result !== previous) {
+		previous = result;
+		const stripped = stripPairedWrappers(result);
+		if (stripped.text !== result) {
+			result = stripTrailingSentencePunctuation(stripped.text);
+			wrappers.push(...stripped.wrappers);
+		}
+	}
+	return { text: result, wrappers };
+}
+
+const SUBSCRIPT_MAP: Readonly<Record<string, string>> = {
+	"₀": "_0",
+	"₁": "_1",
+	"₂": "_2",
+	"₃": "_3",
+	"₄": "_4",
+	"₅": "_5",
+	"₆": "_6",
+	"₇": "_7",
+	"₈": "_8",
+	"₉": "_9",
+	"₊": "_+",
+	"₋": "_-",
+	"₌": "_=",
+	"₍": "_(",
+	"₎": "_)",
+};
+
+const SUPERSCRIPT_MAP: Readonly<Record<string, string>> = {
+	"⁰": "^0",
+	"¹": "^1",
+	"²": "^2",
+	"³": "^3",
+	"⁴": "^4",
+	"⁵": "^5",
+	"⁶": "^6",
+	"⁷": "^7",
+	"⁸": "^8",
+	"⁹": "^9",
+	"⁺": "^+",
+	"⁻": "^-",
+	"⁼": "^=",
+	"⁽": "^(",
+	"⁾": "^)",
+};
+
+/**
+ * Display-only lossless notation normalization for option full-text matching. It maps a frozen,
+ * explicit whitelist of markdown/TeX/Unicode display spellings to one canonical spelling while
+ * keeping every significant symbol and digit. It is never applied to stored predictions or fill values.
+ */
+export function normalizeChoiceDisplayText(value: string): string {
+	let text = toAsciiWidth(value).trim();
+	text = stripTrailingSentencePunctuation(text);
+	text = stripPairedWrappers(text).text;
+	text = stripTrailingSentencePunctuation(text);
+	text = text.replace(/\$([^$]*)\$/gu, "$1");
+	// Unwrap only transparent text/font commands; leave unknown TeX commands untouched.
+	let previous = "";
+	while (text !== previous) {
+		previous = text;
+		text = text.replace(/\\(?:mathrm|mathbf|mathit|text|operatorname)\{([^{}]*)\}/gu, "$1");
+	}
+	text = text.replace(/\^\{([^{}]*)\}/gu, "^$1");
+	text = text.replace(/_\{([^{}]*)\}/gu, "_$1");
+	let mapped = "";
+	for (const ch of text) {
+		mapped += SUBSCRIPT_MAP[ch] ?? SUPERSCRIPT_MAP[ch] ?? ch;
+	}
+	text = mapped.replace(/\s+/gu, " ").trim();
+	// A single trailing math period/space is layout only; keep internal punctuation intact.
+	text = stripTrailingSentencePunctuation(text);
+	return text;
+}
+
+function choiceInfo(question: BlindQuestion): {
+	readonly keys: readonly string[];
+	readonly normalizedToKey: ReadonlyMap<string, string>;
+	readonly textToKeys: ReadonlyMap<string, readonly string[]>;
+} {
+	const normalizedToKey = new Map<string, string>();
+	const textToKeys = new Map<string, string[]>();
+	for (const [key, text] of Object.entries(question.choices)) {
+		normalizedToKey.set(normalizeChoiceLabel(key), key);
+		const normalizedText = normalizeChoiceDisplayText(text);
+		const existing = textToKeys.get(normalizedText) ?? [];
+		existing.push(key);
+		textToKeys.set(normalizedText, existing);
+	}
+	return { keys: Object.keys(question.choices), normalizedToKey, textToKeys };
+}
+
+type JsonNode =
+	| { readonly kind: "string"; readonly value: string }
+	| { readonly kind: "number"; readonly lexeme: string }
+	| { readonly kind: "boolean"; readonly value: boolean }
+	| { readonly kind: "null" }
+	| { readonly kind: "array"; readonly items: readonly JsonNode[] }
+	| { readonly kind: "object"; readonly entries: readonly (readonly [string, JsonNode])[] };
+
+function parseLenientJson(
+	text: string,
+):
+	| { readonly ok: true; readonly node: JsonNode; readonly end: number }
+	| { readonly ok: false; readonly detail: string } {
+	let index = 0;
+	const length = text.length;
+	const ws = (): void => {
+		while (index < length && /[ \t\r\n]/u.test(text[index])) index++;
+	};
+	const parseString = (): string | null => {
+		if (text[index] !== '"') return null;
+		index++;
+		let out = "";
+		while (index < length) {
+			const ch = text[index];
+			if (ch === '"') {
+				index++;
+				return out;
+			}
+			if (ch === "\\") {
+				const next = text[index + 1];
+				if (next === undefined) return null;
+				if (next === "u") {
+					const hex = text.slice(index + 2, index + 6);
+					if (!/^[0-9a-fA-F]{4}$/u.test(hex)) return null;
+					out += String.fromCharCode(Number.parseInt(hex, 16));
+					index += 6;
+					continue;
+				}
+				const escapes: Record<string, string> = {
+					'"': '"',
+					"\\": "\\",
+					"/": "/",
+					b: "\b",
+					f: "\f",
+					n: "\n",
+					r: "\r",
+					t: "\t",
+				};
+				if (next in escapes) {
+					out += escapes[next];
+					index += 2;
+					continue;
+				}
+				// TeX control words inside model JSON strings: preserve the backslash and word verbatim.
+				if (/[A-Za-z]/u.test(next)) {
+					out += `\\${next}`;
+					index += 2;
+					continue;
+				}
+				return null;
+			}
+			out += ch;
+			index++;
+		}
+		return null;
+	};
+	const parseValue = (depth: number): JsonNode | null => {
+		if (depth > 24) return null;
+		ws();
+		if (index >= length) return null;
+		const ch = text[index];
+		if (ch === '"') {
+			const value = parseString();
+			return value === null ? null : { kind: "string", value };
+		}
+		if (ch === "[") {
+			index++;
+			ws();
+			const items: JsonNode[] = [];
+			if (text[index] === "]") {
+				index++;
+				return { kind: "array", items };
+			}
+			while (index < length) {
+				const item = parseValue(depth + 1);
+				if (!item) return null;
+				items.push(item);
+				ws();
+				if (text[index] === ",") {
+					index++;
+					ws();
+					continue;
+				}
+				if (text[index] === "]") {
+					index++;
+					return { kind: "array", items };
+				}
+				return null;
+			}
+			return null;
+		}
+		if (ch === "{") {
+			index++;
+			ws();
+			const entries: [string, JsonNode][] = [];
+			if (text[index] === "}") {
+				index++;
+				return { kind: "object", entries };
+			}
+			while (index < length) {
+				ws();
+				const key = parseString();
+				if (key === null) return null;
+				ws();
+				if (text[index] !== ":") return null;
+				index++;
+				const value = parseValue(depth + 1);
+				if (!value) return null;
+				entries.push([key, value]);
+				ws();
+				if (text[index] === ",") {
+					index++;
+					continue;
+				}
+				if (text[index] === "}") {
+					index++;
+					return { kind: "object", entries };
+				}
+				return null;
+			}
+			return null;
+		}
+		if (text.startsWith("true", index)) {
+			index += 4;
+			return { kind: "boolean", value: true };
+		}
+		if (text.startsWith("false", index)) {
+			index += 5;
+			return { kind: "boolean", value: false };
+		}
+		if (text.startsWith("null", index)) {
+			index += 4;
+			return { kind: "null" };
+		}
+		const numberMatch = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u.exec(text.slice(index));
+		if (numberMatch) {
+			index += numberMatch[0].length;
+			return { kind: "number", lexeme: numberMatch[0] };
+		}
+		return null;
+	};
+	const node = parseValue(0);
+	if (!node) return { ok: false, detail: "malformed JSON prediction payload" };
+	ws();
+	return { ok: true, node, end: index };
+}
+
+function nodeToScalarString(
+	node: JsonNode,
+): { readonly ok: true; readonly value: string } | { readonly ok: false; readonly detail: string } {
+	if (node.kind === "string") return { ok: true, value: node.value };
+	if (node.kind === "number") return { ok: true, value: node.lexeme };
+	return { ok: false, detail: "prediction entries must be strings or numeric lexemes" };
+}
+
+function extractNodeArrays(
+	node: JsonNode,
+):
+	| { readonly ok: true; readonly arrays: readonly (readonly string[])[] }
+	| { readonly ok: false; readonly detail: string } {
+	if (node.kind === "array") {
+		const values: string[] = [];
+		for (const item of node.items) {
+			const scalar = nodeToScalarString(item);
+			if (!scalar.ok) return scalar;
+			values.push(scalar.value);
+		}
+		return { ok: true, arrays: [values] };
+	}
+	if (node.kind === "object") {
+		const wanted = node.entries.filter(([key]) => key === "prediction" || key === "answers");
+		if (wanted.length !== 1)
+			return { ok: false, detail: "JSON object must contain exactly one prediction/answers array" };
+		const value = wanted[0][1];
+		if (value.kind !== "array") return { ok: false, detail: "prediction/answers must be an array" };
+		const values: string[] = [];
+		for (const item of value.items) {
+			const scalar = nodeToScalarString(item);
+			if (!scalar.ok) return scalar;
+			values.push(scalar.value);
+		}
+		return { ok: true, arrays: [values] };
+	}
+	return { ok: false, detail: "JSON prediction must be an array or wrapper object" };
+}
+
+function isAbstentionText(value: string): boolean {
+	const normalized = normalizeWidthTrim(value);
+	return /^(?:(?:我\s*)?(?:无法确定(?:答案)?|不能确定(?:答案)?|不知道(?:答案)?|不确定(?:答案)?|无法给出(?:答案)?|不能给出(?:答案)?|无法作答|无法判断|不会做|不能作答)|i\s*(?:don['’]?t|do not)\s*know(?:\s+the\s+answer)?|i\s*(?:can["’']?t|cannot)\s*(?:determine|answer)(?:\s+it)?|unable\s+to\s+(?:determine|answer)|UNDETERMINED)[。.!！?？\s]*$/iu.test(
+		normalized,
+	);
+}
+
+function splitKeysFromTokens(
+	question: BlindQuestion,
+	payload: string,
+	allowConnectors: boolean,
+): readonly string[] | null {
+	const info = choiceInfo(question);
+	let cleaned = unwrapWholeDecorations(payload).text;
+	cleaned = cleaned.replace(/^(?:选项|option|choice)\s*/iu, "").trim();
+	if (cleaned.length === 0) return null;
+	const compact = cleaned.replace(/[\s、,，;；/|&]+/gu, "");
+	const compactLabel = normalizeChoiceLabel(compact);
+	if (/^[A-Z]+$/u.test(compactLabel) && compactLabel.length >= 1) {
+		const keys: string[] = [];
+		let all = true;
+		for (const ch of compactLabel) {
+			const key = info.normalizedToKey.get(ch);
+			if (!key) {
+				all = false;
+				break;
+			}
+			keys.push(key);
+		}
+		if (all) return [...new Set(keys)];
+	}
+	const directText = info.textToKeys.get(normalizeChoiceDisplayText(cleaned));
+	if (directText && directText.length === 1) return [...directText];
+	if (!allowConnectors) return null;
+	const tokens = cleaned
+		.split(/\s*(?:、|,|，|;|；|\/|\||&|\s+(?:和|与|及|以及|and)\s+|\s*(?:和|与|及|以及)\s*)\s*/iu)
+		.map((token) => token.trim())
+		.filter((token) => token.length > 0);
+	if (tokens.length <= 1) return null;
+	const keys: string[] = [];
+	for (const token of tokens) {
+		const resolved = splitKeysFromTokens(question, token, false);
+		if (!resolved || resolved.length !== 1) return null;
+		keys.push(resolved[0]);
+	}
+	return [...new Set(keys)];
+}
+
+function parseDisplayOptionPrefix(
+	question: BlindQuestion,
+	payload: string,
+): { readonly key: string; readonly clean: boolean } | { readonly invalid: string } | null {
+	const info = choiceInfo(question);
+	const normalizedPayload = normalizeChoiceDisplayText(payload);
+	if (normalizedPayload.length === 0) return null;
+	const exact = info.textToKeys.get(normalizedPayload);
+	if (exact && exact.length === 1) return { key: exact[0], clean: true };
+	if (exact && exact.length > 1) return { invalid: "option text maps to multiple keys" };
+	// Only accept a strict full-option-text prefix when what follows is clearly an explanation tail.
+	for (const [key, text] of Object.entries(question.choices)) {
+		const normalizedText = normalizeChoiceDisplayText(text);
+		if (normalizedText.length < 2 || !normalizedPayload.startsWith(normalizedText)) continue;
+		const rest = normalizedPayload.slice(normalizedText.length);
+		if (rest.length > 0 && /^[\s:：,，。.;；、)）]/u.test(rest)) return { key, clean: false };
+	}
+	return null;
+}
+
+function parseChoicePayload(question: BlindQuestion, rawPayload: string): CandidateResultV8 {
+	const unwrapped = unwrapWholeDecorations(rawPayload);
+	const payload = unwrapped.text;
+	if (payload.length === 0) return { kind: "missing_prediction", detail: "empty declaration payload" };
+	if (isAbstentionText(payload)) return { kind: "missing_prediction", detail: "explicit abstention" };
+	const info = choiceInfo(question);
+	const prefixed = /^(?:选项|Option|choice|answer)?\s*([A-Za-z])\s*[)）]?\s*$/iu.exec(toAsciiWidth(payload));
+	if (prefixed) {
+		const key = info.normalizedToKey.get(normalizeChoiceLabel(prefixed[1]));
+		if (key) return { kind: "valid", prediction: [key], raw: rawPayload, rule: "direct_label", clean: true };
+	}
+	if (payload.startsWith("[") || payload.startsWith("{")) {
+		const parsed = parseLenientJson(payload);
+		if (!parsed.ok) {
+			const truncated = /\[|\{/u.test(payload) && !/\]|\}/u.test(payload);
+			return {
+				kind: parsed.detail.includes("malformed")
+					? truncated
+						? "parse_error"
+						: "invalid_format"
+					: "invalid_format",
+				detail: parsed.detail,
+				truncated,
+			} as CandidateResultV8;
+		}
+		const remainder = payload.slice(parsed.end).trim();
+		if (remainder.length > 0 && !/^[。.!！\s]*$/u.test(remainder)) {
+			return { kind: "invalid_format", detail: "trailing text after JSON prediction", raw: rawPayload };
+		}
+		const arrays = extractNodeArrays(parsed.node);
+		if (!arrays.ok) return { kind: "invalid_format", detail: arrays.detail, raw: rawPayload };
+		let combined: string[] = [];
+		for (const values of arrays.arrays) {
+			if (values.length === 0) return { kind: "missing_prediction", detail: "empty prediction array" };
+			for (const value of values) {
+				if (isAbstentionText(value)) return { kind: "missing_prediction", detail: "explicit abstention" };
+				const entry = parseChoicePayload(question, value);
+				if (entry.kind !== "valid") return entry;
+				combined.push(...entry.prediction);
+			}
+		}
+		if (combined.length === 0) return { kind: "missing_prediction", detail: "empty prediction array" };
+		combined = [...new Set(combined)];
+		if (question.question_type === "single_choice" && combined.length !== 1) {
+			return { kind: "invalid_format", detail: "single_choice requires exactly one option key", raw: rawPayload };
+		}
+		return {
+			kind: "valid",
+			prediction: question.question_type === "multiple_choice" ? combined.sort() : combined,
+			raw: rawPayload,
+			rule: "json_prediction",
+			clean: true,
+		};
+	}
+	// Direct key label and compact multi-key syntax.
+	const directLabel = info.normalizedToKey.get(normalizeChoiceLabel(payload));
+	if (directLabel)
+		return { kind: "valid", prediction: [directLabel], raw: rawPayload, rule: "direct_label", clean: true };
+	// Explicit labelled option full-text "C. MgCl2" / "D、..." / "C: ...".
+	const labelled = /^([A-Za-z0-9０-９Ａ-Ｚａ-ｚ]{1,8})\s*[.、．:：)）]\s*(.+)$/su.exec(toAsciiWidth(payload).trim());
+	if (labelled) {
+		const key = info.normalizedToKey.get(normalizeChoiceLabel(labelled[1]));
+		if (key) {
+			const actual = normalizeChoiceDisplayText(labelled[2]);
+			const expected = normalizeChoiceDisplayText(question.choices[key]);
+			if (actual === expected) {
+				return {
+					kind: "valid",
+					prediction: [key],
+					raw: rawPayload,
+					rule: "labelled_option_text_match",
+					clean: true,
+				};
+			}
+			if (expected.length >= 2 && actual.startsWith(expected)) {
+				const rest = actual.slice(expected.length);
+				if (rest.length > 0 && /^[\s:：,，。.;；、)）]/u.test(rest)) {
+					return {
+						kind: "valid",
+						prediction: [key],
+						raw: rawPayload,
+						rule: "labelled_option_text_explanation_mention",
+						clean: false,
+					};
+				}
+			}
+			return { kind: "invalid_format", detail: `option text does not match label ${key}`, raw: rawPayload };
+		}
+	}
+	const prefix = parseDisplayOptionPrefix(question, payload);
+	if (prefix && "key" in prefix) {
+		return {
+			kind: "valid",
+			prediction: [prefix.key],
+			raw: rawPayload,
+			rule: prefix.clean ? "option_text_match" : "option_text_explanation_mention",
+			clean: prefix.clean,
+		};
+	}
+	if (prefix && "invalid" in prefix) return { kind: "invalid_format", detail: prefix.invalid, raw: rawPayload };
+	const keys = splitKeysFromTokens(question, payload, true);
+	if (keys && keys.length > 0) {
+		if (question.question_type === "single_choice" && keys.length !== 1) {
+			return { kind: "invalid_format", detail: "single_choice requires exactly one option key", raw: rawPayload };
+		}
+		return {
+			kind: "valid",
+			prediction: question.question_type === "multiple_choice" ? [...new Set(keys)].sort() : keys,
+			raw: rawPayload,
+			rule: "choice_key_tokens",
+			clean: true,
+		};
+	}
+	// Prose answer phrase embedded directly in a marker payload, e.g. "答案：应选 B".
+	const prose = /^(?:应选|选择|选|本题选(?:择)?|正确选项(?:是|为)?|答案为|答案是)\s*[:：]?\s*(.+)$/u.exec(payload);
+	if (prose) {
+		const inner = parseChoicePayload(question, prose[1] ?? "");
+		if (inner.kind === "valid" || inner.kind === "invalid_format" || inner.kind === "missing_prediction")
+			return inner;
+	}
+	return { kind: "not_answer" };
+}
+
+function classifyChoiceArrayV8(question: BlindQuestion, values: readonly unknown[]): CandidateResultV8 {
+	if (values.length === 0) return { kind: "invalid_format", detail: "empty prediction array", raw: values };
+	const keys: string[] = [];
+	let blankCount = 0;
+	for (const value of values) {
+		if (typeof value !== "string" && !(typeof value === "number" && Number.isFinite(value))) {
+			return {
+				kind: "invalid_format",
+				detail: "prediction entries must be strings or numeric lexemes",
+				raw: values,
+			};
+		}
+		const entry = typeof value === "number" ? String(value) : value;
+		if (normalizeWidthTrim(entry).length === 0) {
+			blankCount++;
+			continue;
+		}
+		if (isAbstentionText(entry)) return { kind: "missing_prediction", detail: "explicit abstention" };
+		const parsed = parseChoicePayload(question, entry);
+		if (parsed.kind === "valid") {
+			if (!parsed.clean) {
+				// Tool/array entries require exact values, not option explanations.
+				return { kind: "invalid_format", detail: "prediction entry contains explanatory text", raw: values };
+			}
+			keys.push(...parsed.prediction);
+		} else if (
+			parsed.kind === "invalid_format" ||
+			parsed.kind === "missing_prediction" ||
+			parsed.kind === "parse_error"
+		) {
+			return parsed;
+		} else {
+			return { kind: "invalid_format", detail: "unknown option key", raw: values };
+		}
+	}
+	if (blankCount === values.length) return { kind: "missing_prediction", detail: "all prediction entries are blank" };
+	if (blankCount > 0) return { kind: "invalid_format", detail: "blank entry mixed with answer values", raw: values };
+	const unique = [...new Set(keys)];
+	if (question.question_type === "single_choice") {
+		if (unique.length !== 1)
+			return { kind: "invalid_format", detail: "single_choice requires exactly one option key", raw: values };
+		return { kind: "valid", prediction: [unique[0]], raw: values, rule: "tool_or_array_key", clean: true };
+	}
+	if (unique.length === 0) return { kind: "invalid_format", detail: "empty prediction", raw: values };
+	return { kind: "valid", prediction: unique.sort(), raw: values, rule: "tool_or_array_key", clean: true };
+}
+
+function classifyFillValuesV8(values: readonly unknown[]): CandidateResultV8 {
+	if (values.length === 0) return { kind: "invalid_format", detail: "empty fill prediction array", raw: values };
+	const normalized: string[] = [];
+	let blankCount = 0;
+	for (const value of values) {
+		if (typeof value !== "string" && !(typeof value === "number" && Number.isFinite(value))) {
+			return {
+				kind: "invalid_format",
+				detail: "prediction entries must be strings or numeric lexemes",
+				raw: values,
+			};
+		}
+		const text = typeof value === "number" ? String(value) : value;
+		if (isAbstentionText(text)) return { kind: "missing_prediction", detail: "explicit abstention" };
+		if (normalizeWidthTrim(text).length === 0) blankCount++;
+		normalized.push(text);
+	}
+	if (blankCount === normalized.length)
+		return { kind: "missing_prediction", detail: "all prediction entries are blank" };
+	if (blankCount > 0) return { kind: "invalid_format", detail: "blank entry mixed with answer values", raw: values };
+	return { kind: "valid", prediction: normalized, raw: values, rule: "fill_values", clean: true };
+}
+
+function parseFillPayload(rawPayload: string): CandidateResultV8 {
+	const unwrapped = unwrapWholeDecorations(rawPayload);
+	const payload = unwrapped.text;
+	if (payload.length === 0) return { kind: "missing_prediction", detail: "empty declaration payload" };
+	if (isAbstentionText(payload)) return { kind: "missing_prediction", detail: "explicit abstention" };
+	if (payload.startsWith("[")) {
+		const parsed = parseLenientJson(payload);
+		if (!parsed.ok) {
+			const closed = payload.includes("]");
+			return {
+				kind: closed ? "invalid_format" : "parse_error",
+				detail: parsed.detail,
+				...(closed ? {} : { truncated: true }),
+			} as CandidateResultV8;
+		}
+		const remainder = payload.slice(parsed.end).trim();
+		if (remainder.length > 0 && !/^[。.!！\s]*$/u.test(remainder)) {
+			return { kind: "invalid_format", detail: "trailing text after JSON fill prediction", raw: rawPayload };
+		}
+		if (parsed.node.kind !== "array")
+			return { kind: "invalid_format", detail: "fill prediction must be a JSON array", raw: rawPayload };
+		const values: unknown[] = [];
+		for (const item of parsed.node.items) {
+			const scalar = nodeToScalarString(item);
+			if (!scalar.ok) return { kind: "invalid_format", detail: scalar.detail, raw: rawPayload };
+			values.push(scalar.value);
+		}
+		return classifyFillValuesV8(values);
+	}
+	if (payload.startsWith("{")) {
+		const parsed = parseLenientJson(payload);
+		if (parsed.ok) {
+			const arrays = extractNodeArrays(parsed.node);
+			if (!arrays.ok) return { kind: "invalid_format", detail: arrays.detail, raw: rawPayload };
+			return classifyFillValuesV8(arrays.arrays[0] ?? []);
+		}
+		return { kind: "parse_error", detail: parsed.detail, truncated: true };
+	}
+	// A single clean short value is a visible final fill conclusion (no arithmetic or rewriting).
+	// Sentence-like prose with conclusion/derivation cues is left to candidate/B extraction instead.
+	const looksProse =
+		/(?:因此|所以|综上|最终|答案|结论|分别|依次|第一个空|第二个空|因为|推导|解析|说明|理由|分别是|分别为)/u.test(
+			payload,
+		) || /[。.!！?？]\s*$/u.test(payload);
+	if (!looksProse && payload.length <= 200 && !/\n/u.test(payload) && !/[？?]/u.test(payload)) {
+		const cleaned = payload.replace(/^["'“”]+|["'“”]+$/gu, "").trim();
+		if (cleaned.length > 0) {
+			const values = cleaned
+				.split(/\s*(?:、|,|，|;；|\s+和\s+|\s+与\s+)\s*/u)
+				.map((part) => part.trim())
+				.filter((part) => part.length > 0);
+			if (values.length > 0 && payload.length <= 80) {
+				return classifyFillValuesV8(values);
+			}
+		}
+	}
+	return { kind: "not_answer" };
+}
+
+function parseToolDeclarations(question: BlindQuestion, toolCalls: readonly unknown[]): Declaration[] {
+	const declarations: Declaration[] = [];
+	for (const rawCall of toolCalls) {
+		if (!isPlainObject(rawCall)) continue;
+		const fn = isPlainObject(rawCall.function) ? rawCall.function : undefined;
+		const name = fn?.name ?? rawCall.name;
+		if (name !== SUBMIT_ANSWER_TOOL_NAME) continue;
+		const argsRaw = fn?.arguments ?? rawCall.arguments;
+		let args: unknown = argsRaw;
+		if (typeof argsRaw === "string") {
+			const parsed = parseLenientJson(argsRaw);
+			if (!parsed.ok || parsed.node.kind !== "object") {
+				declarations.push({
+					channel: "tool",
+					source: "v8_tool_call",
+					span: null,
+					line: null,
+					rules: ["v8_tool_call", "v8_tool_parse_error"],
+					raw: typeof argsRaw === "string" ? argsRaw.slice(0, 280) : null,
+					result: { kind: "parse_error", detail: "submit_answer arguments are not a valid JSON object" },
+					strength: "malformed",
+				});
+				continue;
+			}
+			args = parsed.node;
+		}
+		const node = args as JsonNode;
+		if (!isPlainObject(args) && node.kind !== "object") {
+			declarations.push({
+				channel: "tool",
+				source: "v8_tool_call",
+				span: null,
+				line: null,
+				rules: ["v8_tool_call", "v8_tool_shape"],
+				raw: null,
+				result: { kind: "invalid_format", detail: "submit_answer arguments must be an object" },
+				strength: "malformed",
+			});
+			continue;
+		}
+		let valueNode: JsonNode | null = null;
+		let usedSelected = false;
+		if (node.kind === "object") {
+			const entries = node.entries;
+			const predictionEntries = entries.filter(([key]) => key === "prediction");
+			const selectedEntries = entries.filter(([key]) => key === "selected_choices");
+			if (predictionEntries.length > 1 || selectedEntries.length > 1) {
+				declarations.push({
+					channel: "tool",
+					source: "v8_tool_call",
+					span: null,
+					line: null,
+					rules: ["v8_tool_call", "v8_tool_duplicate_key"],
+					raw: null,
+					result: { kind: "invalid_format", detail: "duplicate submit_answer fields" },
+					strength: "malformed",
+				});
+				continue;
+			}
+			if (predictionEntries.length === 1 && selectedEntries.length === 1) {
+				declarations.push({
+					channel: "tool",
+					source: "v8_tool_call",
+					span: null,
+					line: null,
+					rules: ["v8_tool_call", "v8_tool_conflict_fields"],
+					raw: null,
+					result: { kind: "invalid_format", detail: "submit_answer mixes prediction and selected_choices" },
+					strength: "malformed",
+				});
+				continue;
+			}
+			if (predictionEntries.length === 1) valueNode = predictionEntries[0][1];
+			else if (selectedEntries.length === 1) {
+				valueNode = selectedEntries[0][1];
+				usedSelected = true;
+			}
+		}
+		if (valueNode === null) {
+			declarations.push({
+				channel: "tool",
+				source: "v8_tool_call",
+				span: null,
+				line: null,
+				rules: ["v8_tool_call", "v8_tool_shape"],
+				raw: null,
+				result: { kind: "invalid_format", detail: "submit_answer missing prediction array" },
+				strength: "malformed",
+			});
+			continue;
+		}
+		if (valueNode.kind !== "array") {
+			declarations.push({
+				channel: "tool",
+				source: "v8_tool_call",
+				span: null,
+				line: null,
+				rules: ["v8_tool_call", "v8_tool_shape"],
+				raw: null,
+				result: { kind: "invalid_format", detail: "submit_answer prediction must be an array" },
+				strength: "malformed",
+			});
+			continue;
+		}
+		const rawValues: unknown[] = [];
+		let conversionError: CandidateResultV8 | null = null;
+		for (const item of valueNode.items) {
+			if (item.kind === "string") rawValues.push(item.value);
+			else if (item.kind === "number") rawValues.push(item.lexeme);
+			else {
+				conversionError = {
+					kind: "invalid_format",
+					detail: "submit_answer entries must be strings or numeric lexemes",
+				};
+				break;
+			}
+		}
+		const result =
+			conversionError ??
+			(question.question_type === "fill_blank"
+				? classifyFillValuesV8(rawValues)
+				: classifyChoiceArrayV8(question, rawValues));
+		declarations.push({
+			channel: "tool",
+			source: "v8_tool_call",
+			span: null,
+			line: null,
+			rules: ["v8_tool_call", ...(usedSelected ? ["v8_tool_selected_choices"] : [])],
+			raw: JSON.stringify(rawValues),
+			result,
+			strength: "strong",
+		});
+	}
+	return declarations;
+}
+
+function stripMarkdownHeadingPrefix(line: string): {
+	readonly text: string;
+	readonly heading: boolean;
+	readonly singleHash: boolean;
+} {
+	const trimmed = line.trim();
+	const match = /^(#{1,6})[ \t]+(.*)$/u.exec(trimmed);
+	if (!match) return { text: trimmed, heading: false, singleHash: false };
+	if (match[1].length === 1) return { text: trimmed, heading: true, singleHash: true };
+	return { text: match[2].trim(), heading: true, singleHash: false };
+}
+
+type MarkerParse = {
+	readonly kind: "marker" | "sentence" | "header" | "cross_cue";
+	readonly payload: string;
+	readonly wrapper: string | null;
+	readonly rule: string;
+};
+
+const MARKER_LABEL =
+	"(?:FINAL_ANSWER|Final[ \\t]+Answer|Correct[ \\t]+Answer|Final[ \\t]+Decision|最终答案|最终结论|正确答案|正确选项|题目答案|参考答案|答案选择|答案|Answer)";
+const CONJUNCTION_PREFIX = "(?:(?:因此|所以|故|综上(?:所述)?|最后|最终)[，,、：:\\s]*)*";
+
+function parseMarkerLine(rawLine: string): MarkerParse | null {
+	const head = stripMarkdownHeadingPrefix(rawLine);
+	if (head.singleHash && /[:：]/u.test(head.text)) return null;
+	let text = head.text.trim();
+	if (text.length === 0) return null;
+	const decorations: string[] = [];
+	if (head.heading) decorations.push("markdown_heading");
+	// Remove leading bold/backtick shell around label only; payload bold handled later.
+	const outer = stripPairedWrappers(text);
+	if (outer.wrappers.length > 0 && outer.text.length > 0) {
+		decorations.push(...outer.wrappers);
+		text = outer.text;
+	}
+	const conjunction = new RegExp(`^${CONJUNCTION_PREFIX}`, "u").exec(text)?.[0] ?? "";
+	const afterConj = text.slice(conjunction.length);
+	if (conjunction.length > 0) decorations.push("leading_conjunction");
+	const markerNoColon = new RegExp(
+		`^(?:\\*\\*)?${MARKER_LABEL}(?:\\*\\*)?\\s*(?:(?:[:：])|(?:为|是)\\s*[:：]?)\\s*(?:\\*\\*)?\\s*(.*)$`,
+		"iu",
+	);
+	const m = markerNoColon.exec(afterConj);
+	if (m) {
+		const payload = m[1] ?? "";
+		const labelOnly =
+			/^(?:FINAL_ANSWER|Final[ \t]+Answer|Correct[ \t]+Answer|Final[ \t]+Decision|最终答案|最终结论|正确答案|正确选项|题目答案|参考答案|答案选择|答案|Answer)[ \t]*[:：]?[ \t]*$/iu.test(
+				afterConj,
+			);
+		const wrapper = decorations.length > 0 ? decorations.join("+") : null;
+		return {
+			kind: payload.trim().length === 0 ? "header" : "marker",
+			payload: payload.trim(),
+			wrapper,
+			rule: labelOnly ? "v8_empty_marker_header" : "v8_visible_marker",
+		};
+	}
+	const headerOnly = new RegExp(
+		`^${CONJUNCTION_PREFIX}(?:\\*\\*)?${MARKER_LABEL}(?:\\*\\*)?[ \\t]*[:：]?[ \\t]*$`,
+		"iu",
+	).exec(text);
+	if (headerOnly) {
+		return {
+			kind: "header",
+			payload: "",
+			wrapper: decorations.length > 0 ? decorations.join("+") : null,
+			rule: "v8_marker_header",
+		};
+	}
+	const crossCue = new RegExp(
+		`^${CONJUNCTION_PREFIX}(?:\\*\\*)?${MARKER_LABEL}(?:\\*\\*)?(?:\\s*(?:是|为|选))?\\s*[:：]\\s*$`,
+		"iu",
+	).exec(text);
+	if (crossCue) {
+		return {
+			kind: "cross_cue",
+			payload: "",
+			wrapper: decorations.length > 0 ? decorations.join("+") : null,
+			rule: "v8_cross_line_cue",
+		};
+	}
+	const sentencePatterns: readonly [RegExp, string][] = [
+		[/^本题选(?:择)?\s*(?:[:：]\s*)?(.*)$/u, "v8_choice_sentence_ben_ti"],
+		[/^(?:最终选择|最终选|因此选|所以选|故选|应选|答案选)\s*(?:[:：]\s*)?(.*)$/u, "v8_choice_sentence"],
+		[/^正确(?:选项|答案)\s*(?:是|为|选|选择)\s*[:：]?\s*(.*)$/u, "v8_correct_sentence"],
+		[/^最终答案(?:应该|应当)?(?:是|为|选|选择)\s*[:：]?\s*(.*)$/u, "v8_final_sentence"],
+	];
+	for (const [pattern, rule] of sentencePatterns) {
+		const match = pattern.exec(afterConj);
+		if (match) {
+			return {
+				kind: "sentence",
+				payload: (match[1] ?? "").trim(),
+				wrapper: decorations.length > 0 ? decorations.join("+") : null,
+				rule,
+			};
+		}
+	}
+	return null;
+}
+
+function isExampleIntroLine(line: string): boolean {
+	const t = line.trim();
+	if (t.length === 0) return false;
+	if (/(?:以下|如下|下面|这只是|这仅仅是|仅为|只是|仅供)[^。.!！?？\n]{0,24}(?:示例|样例|例子|示范)/u.test(t))
+		return true;
+	if (/(?:示例|样例|例子|示范|举例|例如|比如|for\s+example|e\.g\.?|example)[^。.!！?？\n]{0,16}[：:]\s*$/iu.test(t))
+		return true;
+	if (/^(?:例如|比如|示例|样例|举例|for\s+example|e\.g\.|example)\s*[:：]/iu.test(t)) return true;
+	return false;
+}
+
+function isRetractionLine(line: string): boolean {
+	const t = line.trim();
+	if (t.length === 0) return false;
+	return /(?:撤回|撤销|作废|忽略|丢弃|取消)[^。.!！?？\n]{0,16}(?:答案|回答|以下|上述|上面|提交)|(?:以下|上述|上面)[^。.!！?？\n]{0,8}(?:撤回|撤销|作废|忽略|取消)/u.test(
+		t,
+	);
+}
+
+function isNegativeOrHypotheticalLine(line: string): boolean {
+	const t = line.trim();
+	if (/^(?:如果|假如|假设|倘若|若选|要是)/u.test(t)) return true;
+	if (/(?:不是我的答案|并非最终|不是最终答案|不能选|不要选|不应选|排除选项|排除\s*[A-Z]\b)/u.test(t)) return true;
+	const hasTentative =
+		/(?:最可能|可能|也许|大概|或许|暂猜|暂时猜|猜测|倾向|我猜|猜是|maybe|probably|possibly|guess)/iu.test(t);
+	const hasExplicitFinalCue =
+		/^(?:FINAL_ANSWER|最终答案|正确答案|最终结论|答案)[:：]|(?:因此|所以|故|综上(?:所述)?)[，,：:\s]*(?:答案|结论|选择)|(?:final\s+answer|therefore)/iu.test(
+			t,
+		);
+	return hasTentative && !hasExplicitFinalCue;
+}
+
+function classifyVisiblePayload(question: BlindQuestion, rawPayload: string): CandidateResultV8 {
+	return question.question_type === "fill_blank"
+		? parseFillPayload(rawPayload)
+		: parseChoicePayload(question, rawPayload);
+}
+
+function addContentDeclaration(
+	declarations: Declaration[],
+	question: BlindQuestion,
+	li: LineInfo,
+	payload: string,
+	rule: string,
+	wrapper: string | null,
+	strengthOverride?: Declaration["strength"],
+): CandidateResultV8 {
+	const result = classifyVisiblePayload(question, payload);
+	const strength: Declaration["strength"] =
+		strengthOverride ??
+		(result.kind === "valid"
+			? result.clean
+				? "strong"
+				: "weak"
+			: result.kind === "not_answer"
+				? "weak"
+				: "malformed");
+	const rules = [
+		rule,
+		...(wrapper ? [`v8_wrapper_${wrapper}`] : []),
+		...(result.kind === "valid" ? [`v8_rule_${result.rule}`] : []),
+	];
+	declarations.push({
+		channel: "content",
+		source: rule,
+		span: lineSpan(li),
+		line: li.index + 1,
+		rules,
+		raw: payload,
+		result,
+		strength,
+	});
+	return result;
+}
+
+function parseStandaloneContent(
+	question: BlindQuestion,
+	content: string,
+): {
+	readonly declarations: Declaration[];
+	readonly consumedByHeader: ReadonlySet<number>;
+} {
+	const lines = splitLinesWithOffsets(content);
+	const declarations: Declaration[] = [];
+	const nonEmpty = lines.filter((li) => li.line.trim().length > 0);
+	const lastNonEmptyIndex = nonEmpty.length > 0 ? nonEmpty[nonEmpty.length - 1].index : -1;
+	let inFence = false;
+	let fenceStart = -1;
+	const fenceClosed = new Set<number>();
+	for (const li of lines) {
+		if (/^\s*```/u.test(li.line)) {
+			if (!inFence) {
+				inFence = true;
+				fenceStart = li.index;
+			} else {
+				fenceClosed.add(fenceStart);
+				fenceClosed.add(li.index);
+				inFence = false;
+			}
+		}
+	}
+	const unclosedFenceStart = inFence ? fenceStart : -1;
+	const consumed = new Set<number>();
+	const plainLines = lines.map((li) => li.line);
+	const previousMeaningfulLine = (index: number): string | null => {
+		for (let cursor = index - 1; cursor >= 0; cursor--) {
+			const t = plainLines[cursor].trim();
+			if (t.length === 0) continue;
+			if (/^```/u.test(t)) continue;
+			return t;
+		}
+		return null;
+	};
+	for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+		if (consumed.has(lineIndex)) continue;
+		const li = lines[lineIndex];
+		const rawLine = li.line;
+		const trimmed = rawLine.trim();
+		if (trimmed.length === 0) continue;
+		// Skip unclosed code fences entirely: the response ended mid-fence, not a complete submission.
+		if (unclosedFenceStart >= 0 && lineIndex >= unclosedFenceStart) continue;
+		if (/^\s*```/u.test(rawLine)) {
+			// Inline single-line fenced content: ```json\n[...]\n``` collapsed to ```...
+			const fused = /^\s*```(?:json|JSON)?\s*([\s\S]*?)\s*```\s*$/u.exec(rawLine);
+			if (!fused) continue;
+			const inner = fused[1].trim();
+			if (inner.length === 0) continue;
+			const prev = previousMeaningfulLine(lineIndex);
+			if ((prev && isExampleIntroLine(prev)) || (prev && isRetractionLine(prev))) continue;
+			if (inner.startsWith("[") || inner.startsWith("{")) {
+				addContentDeclaration(declarations, question, li, inner, "v8_fenced_json_prediction", "code_fence");
+			}
+			continue;
+		}
+		const prev = previousMeaningfulLine(lineIndex);
+		if (prev && (isExampleIntroLine(prev) || isRetractionLine(prev))) {
+			// The immediately preceding non-fence line explicitly marks this block as example/retracted.
+			continue;
+		}
+		if (isNegativeOrHypotheticalLine(rawLine)) continue;
+		// Single-hash lines are code comments in model output, not visible marker declarations.
+		if (/^#(?!#)\s/u.test(trimmed)) continue;
+		const marker = parseMarkerLine(rawLine);
+		if (marker) {
+			if (marker.payload.length > 0) {
+				const result = addContentDeclaration(
+					declarations,
+					question,
+					li,
+					marker.payload,
+					marker.rule,
+					marker.wrapper,
+				);
+				if (result.kind === "valid" && result.clean) consumed.add(lineIndex);
+				continue;
+			}
+			// Empty marker/header/cross-line cue: combine with the next non-empty line if it is not itself a marker.
+			let nextIndex = lineIndex + 1;
+			while (nextIndex < lines.length && lines[nextIndex].line.trim().length === 0) nextIndex++;
+			if (nextIndex >= lines.length) continue;
+			const nextLi = lines[nextIndex];
+			if (/^\s*```/u.test(nextLi.line)) continue;
+			const nextMarker = parseMarkerLine(nextLi.line);
+			if (nextMarker && nextMarker.payload.length > 0) {
+				// The next line is itself an explicit marker; parse it normally in the next iteration.
+				continue;
+			}
+			const nextTrimmed = nextLi.line.trim();
+			if (nextTrimmed.length === 0) continue;
+			if (nextMarker && nextMarker.kind === "header") continue;
+			// Only consume the next line if it is a clean answer value/key/label/JSON; otherwise leave it for normal scanning.
+			const candidateResult = classifyVisiblePayload(question, nextTrimmed);
+			if (candidateResult.kind === "valid" && candidateResult.clean) {
+				addContentDeclaration(declarations, question, nextLi, nextTrimmed, "v8_cross_line_payload", marker.wrapper);
+				consumed.add(nextIndex);
+				continue;
+			}
+			// A header/cue with no parseable line may still be truncated malformed marker.
+			if (candidateResult.kind === "invalid_format" || candidateResult.kind === "parse_error") {
+				addContentDeclaration(
+					declarations,
+					question,
+					nextLi,
+					nextTrimmed,
+					"v8_cross_line_invalid_payload",
+					marker.wrapper,
+				);
+				consumed.add(nextIndex);
+			}
+			continue;
+		}
+		// Standalone JSON array/object on a terminal/short line (or inside a closed fence).
+		if ((trimmed.startsWith("[") || trimmed.startsWith("{")) && /[\]}]$/u.test(trimmed)) {
+			const isInsideFence = fenceClosed.has(lineIndex);
+			if (isInsideFence || lineIndex === lastNonEmptyIndex || /^[\s[{]/.test(rawLine)) {
+				const parsed =
+					question.question_type === "fill_blank"
+						? parseFillPayload(trimmed)
+						: parseChoicePayload(question, trimmed);
+				if (
+					parsed.kind === "valid" ||
+					parsed.kind === "invalid_format" ||
+					parsed.kind === "parse_error" ||
+					parsed.kind === "missing_prediction"
+				) {
+					addContentDeclaration(declarations, question, li, trimmed, "v8_standalone_json_prediction", null);
+					continue;
+				}
+			}
+		}
+		// Terminal bare key / bold key / labelled option full-text line.
+		if (lineIndex === lastNonEmptyIndex) {
+			const candidate =
+				question.question_type === "fill_blank" ? parseFillPayload(trimmed) : parseChoicePayload(question, trimmed);
+			if (candidate.kind === "valid" && candidate.clean) {
+				addContentDeclaration(declarations, question, li, trimmed, "v8_standalone_last_line", null);
+				continue;
+			}
+			if (question.question_type !== "fill_blank" && candidate.kind === "invalid_format") {
+				const looksLikeOptionLine = /^[A-Za-z][.、．:：]/u.test(unwrapWholeDecorations(trimmed).text);
+				if (looksLikeOptionLine) {
+					addContentDeclaration(declarations, question, li, trimmed, "v8_standalone_option_mismatch", null);
+				}
+			}
+		}
+	}
+	return { declarations, consumedByHeader: consumed };
+}
+
+function extractReasoningConclusion(
+	question: BlindQuestion,
+	reasoning: string,
+): {
+	readonly outcome: RecoveryOutcomeV8 | null;
+	readonly candidate: PhaseBCandidate | null;
+} {
+	if (reasoning.trim().length === 0) return { outcome: null, candidate: null };
+	const lines = splitLinesWithOffsets(reasoning);
+	const nonEmpty = lines.filter((li) => li.line.trim().length > 0);
+	const terminalWindow = Math.min(nonEmpty.length, 80);
+	const terminalStartOffset = nonEmpty.length > terminalWindow ? nonEmpty[nonEmpty.length - terminalWindow].start : 0;
+	const terminalLines = lines.filter((li) => li.end > terminalStartOffset && li.line.trim().length > 0);
+	const declarations: Declaration[] = [];
+	const conclusions: {
+		readonly key: string;
+		readonly span: { start: number; end: number };
+		readonly line: number;
+		readonly rule: string;
+	}[] = [];
+	const addReasoningConclusion = (li: LineInfo, payload: string, rule: string): void => {
+		const result = classifyVisiblePayload(question, payload);
+		if (result.kind === "valid" && result.clean) {
+			const key = JSON.stringify(result.prediction);
+			conclusions.push({ key, span: lineSpan(li), line: li.index + 1, rule });
+			declarations.push({
+				channel: "content",
+				source: rule,
+				span: lineSpan(li),
+				line: li.index + 1,
+				rules: [rule, ...(result.kind === "valid" ? [`v8_rule_${result.rule}`] : [])],
+				raw: payload,
+				result: { ...result, source: "reasoning_conclusion" } as CandidateResultV8,
+				strength: "strong",
+			});
+		}
+	};
+	const skipLine = (line: string): boolean => {
+		const t = line.trim();
+		if (t.length === 0) return true;
+		if (
+			/[`"“”]|FINAL_ANSWER|submit_answer|instruction|prompt|协议|格式|要求|示例|例如|样例|for example|tool|schema|JSON|最后一行|两种提交/i.test(
+				t,
+			)
+		)
+			return true;
+		if (isExampleIntroLine(t) || isRetractionLine(t) || isNegativeOrHypotheticalLine(t)) return true;
+		return false;
+	};
+	for (const li of terminalLines) {
+		const t = li.line.trim();
+		if (skipLine(t) || /^#(?!#)\s/u.test(t)) continue;
+		// Do not treat option-analysis bullets or numbered reasoning plans as final conclusions.
+		if (/^[-*•]\s/u.test(t)) continue;
+		const stripped = t.replace(/^\d+[.)、]\s*/u, "");
+		const marker = parseMarkerLine(stripped);
+		if (marker && (marker.kind === "marker" || marker.kind === "sentence") && marker.payload.length > 0) {
+			addReasoningConclusion(li, marker.payload, "v8_reasoning_marker");
+			continue;
+		}
+		const english: readonly [RegExp, string][] = [
+			[
+				/^(?:Therefore|Thus|Hence|So|In conclusion)[,:\s]+(?:the\s+)?(?:correct\s+)?(?:final\s+)?(?:answer|choice|option)\s+(?:is|=)\s*(?:option\s+)?([A-Z])\b/iu,
+				"v8_reasoning_english_conclusion",
+			],
+			[
+				/^(?:Therefore|Thus|Hence|So|In conclusion)[,:\s]+(?:option\s+)?([A-Z])\s+is\s+the\s+(?:correct|final|best)\s+(?:answer|choice|option)\b/iu,
+				"v8_reasoning_english_conclusion",
+			],
+			[
+				/^(?:Final\s+answer|Final\s+choice|Final\s+decision|Answer|Correct\s+answer)\s*[:：]\s*(.+)$/iu,
+				"v8_reasoning_english_marker",
+			],
+		];
+		for (const [pattern, rule] of english) {
+			const match = pattern.exec(stripped);
+			if (match) {
+				const payload = match[1] ?? "";
+				addReasoningConclusion(li, payload, rule);
+				break;
+			}
+		}
+	}
+	if (declarations.length === 0) return { outcome: null, candidate: null };
+	const unique = [...new Set(conclusions.map((c) => c.key))];
+	if (unique.length > 1) {
+		// A real conflict inside the terminal reasoning zone is never resolved by choosing a side.
+		return {
+			outcome: {
+				status: "conflict",
+				detail: "conflicting final conclusions in reasoning terminal zone",
+				evidence: declarations.map((d) => ({
+					channel: "reasoning_content",
+					source: d.source,
+					span: d.span,
+					line: d.line,
+					rules: d.rules,
+					excerpt: excerptOf(reasoning, d.span),
+				})),
+			},
+			candidate: null,
+		};
+	}
+	// Ensure no later retraction/abandonment overturns the conclusion.
+	const lastConclusion = conclusions[conclusions.length - 1];
+	const afterText = reasoning.slice(lastConclusion.span.end);
+	if (/(?:撤回|撤销|改选|改答|不再选|不是最终|无法确定|不确定答案|retract|withdraw|disregard)/iu.test(afterText)) {
+		return { outcome: null, candidate: null };
+	}
+	const result = declarations[declarations.length - 1].result;
+	if (result.kind !== "valid") return { outcome: null, candidate: null };
+	return {
+		outcome: {
+			status: "valid",
+			prediction: result.prediction,
+			source: "v8_reasoning_conclusion",
+			rawPrediction: result.raw,
+			recoveredFromReasoning: true,
+			channel: "reasoning_conclusion",
+			rules: ["v8_reasoning_terminal_zone", ...declarations[declarations.length - 1].rules],
+			evidence: [
+				{
+					channel: "reasoning_conclusion",
+					source: lastConclusion.rule,
+					span: lastConclusion.span,
+					line: lastConclusion.line,
+					rules: ["v8_reasoning_terminal_zone", lastConclusion.rule],
+					excerpt: excerptOf(reasoning, lastConclusion.span),
+				},
+			],
+			legacyPreserved: false,
+		},
+		candidate: null,
+	};
+}
+
+function findFillCandidate(reasoning: string | null, content: string): PhaseBCandidate | null {
+	const source = content.trim().length > 0 ? content : (reasoning ?? "");
+	const channel: PhaseBCandidate["channel"] = content.trim().length > 0 ? "content" : "reasoning_content";
+	if (source.trim().length === 0) return null;
+	const lines = splitLinesWithOffsets(source);
+	const nonEmpty = lines.filter((li) => li.line.trim().length > 0);
+	const tail = nonEmpty.slice(-12);
+	for (let i = tail.length - 1; i >= 0; i--) {
+		const li = tail[i];
+		const t = li.line.trim();
+		if (isExampleIntroLine(t) || isRetractionLine(t) || isNegativeOrHypotheticalLine(t)) continue;
+		if (/^#(?!#)\s/u.test(t) || /[`]/u.test(t)) continue;
+		const cue =
+			/(?:最终|最后|正确)?(?:答案|结论)(?:应该|应当)?(?:是|为|选)?\s*[:：]\s*([^。.!！?？\n]+)(?:[。.!！?？]\s*)?$/u.exec(
+				t,
+			) ??
+			/(?:最终|最后|正确)?(?:答案|结论)(?:应该|应当)?(?:是|为)\s*([^。.!！?？\n]+)(?:[。.!！?？]\s*)?$/u.exec(t) ??
+			/(?:两个空|各空|答案)?\s*(?:分别是|分别为|依次为|依次是|分别为：)\s*([^。.!！?？\n]+)(?:[。.!！?？]\s*)?$/u.exec(
+				t,
+			);
+		if (!cue) continue;
+		let payload = (cue[1] ?? "").trim();
+		payload = payload.replace(
+			/^(?:依次|分别|依次为|分别为|第一(?:个)?空|第二(?:个)?空|第一个是|第二个是|[一二三四五六七八九十]+空)\s*[:：]?\s*/u,
+			"",
+		);
+		payload = stripTrailingSentencePunctuation(payload);
+		if (payload.length === 0 || payload.length > 160) continue;
+		const roughParts = payload
+			.split(/\s*(?:、|,|，|;；|和|与|及|以及)\s*/u)
+			.map((part) => part.trim())
+			.filter((part) => part.length > 0);
+		if (roughParts.length === 0) continue;
+		const candidate = addCandidateValues(source, channel, li, roughParts, "fill_conclusion_prose_candidate");
+		if (candidate) return candidate;
+	}
+	return null;
+}
+
+function findChoiceCandidate(
+	question: BlindQuestion,
+	reasoning: string | null,
+	content: string,
+): PhaseBCandidate | null {
+	const source = content.trim().length > 0 ? content : (reasoning ?? "");
+	const channel: PhaseBCandidate["channel"] = content.trim().length > 0 ? "content" : "reasoning_content";
+	if (source.trim().length === 0) return null;
+	const lines = splitLinesWithOffsets(source);
+	const nonEmpty = lines.filter((li) => li.line.trim().length > 0);
+	const tail = nonEmpty.slice(-12);
+	for (let i = tail.length - 1; i >= 0; i--) {
+		const li = tail[i];
+		const t = li.line.trim();
+		if (isExampleIntroLine(t) || isRetractionLine(t) || isNegativeOrHypotheticalLine(t)) continue;
+		if (/^#(?!#)\s/u.test(t) || /[`]/u.test(t)) continue;
+		// Only prose conclusion sentences; clean markers were already locked by D.
+		const match =
+			/^(?:综合(?:上述|分析)?[，,]?\s*)?(?:最终|最后)?(?:应选|选择|选)\s*(?:选项\s*)?([A-Za-z](?:\s*(?:、|,|，|和|与|及|以及)\s*(?:选项\s*)?[A-Za-z])+)[^。.!！?？\n]*(?:[。.!！?？]\s*)?$/u.exec(
+				t,
+			);
+		if (!match) continue;
+		const keys = splitKeysFromTokens(question, match[1] ?? "", true);
+		if (!keys || keys.length === 0) continue;
+		if (question.question_type === "single_choice" && keys.length !== 1) continue;
+		const normalized = question.question_type === "multiple_choice" ? [...new Set(keys)].sort() : [...new Set(keys)];
+		const fragment = source.slice(li.start, li.end);
+		return {
+			kind: "choice",
+			channel,
+			span: { start: li.start, end: li.end },
+			line: li.index + 1,
+			fragment,
+			candidateKeys: normalized,
+			candidateValues: null,
+		};
+	}
+	return null;
+}
+
+function addCandidateValues(
+	source: string,
+	channel: PhaseBCandidate["channel"],
+	li: LineInfo,
+	parts: readonly string[],
+	_rule: string,
+): PhaseBCandidate | null {
+	const values = parts.map((part) => part.trim()).filter((part) => part.length > 0);
+	if (values.length === 0) return null;
+	// Reject values that are themselves explanatory clauses rather than explicit answer values.
+	if (
+		values.some(
+			(value) => value.length > 120 || /[。.!！?？]/u.test(value) || /(?:因为|理由|所以|根据|说明)/u.test(value),
+		)
+	)
+		return null;
+	if (values.some((value) => /^\d+(?:\.\d+)?$/u.test(value) && !source.includes(value))) return null;
+	return {
+		kind: "fill",
+		channel,
+		span: { start: li.start, end: li.end },
+		line: li.index + 1,
+		fragment: source.slice(li.start, li.end),
+		candidateKeys: null,
+		candidateValues: values,
+	};
+}
+
+function legacyEvidence(outcome: RecoveryOutcome): V8Evidence[] {
+	const evidence =
+		"declarationEvidence" in outcome && Array.isArray(outcome.declarationEvidence) ? outcome.declarationEvidence : [];
+	return evidence.map((item) => ({
+		channel:
+			item.channel === "tool"
+				? "tool"
+				: outcome.status === "valid" && outcome.recoveredFromReasoning
+					? "reasoning_conclusion"
+					: "content",
+		source: item.source,
+		span: item.span,
+		line: item.line,
+		rules: [`legacy_v7_${item.source}`, ...item.rules],
+		excerpt: null,
+	}));
+}
+
+/**
+ * Runs the deterministic D-stage collector with text-recover-v8. If v7 already yields a valid result,
+ * that result is preserved verbatim (zero regression for historical valid rows).
+ */
+export function analyzeCompletionV8(question: BlindQuestion, completion: ParsedCompletion): RecoveryOutcomeV8 {
+	const legacy = analyzeCompletion(question, completion);
+	if (legacy.status === "valid") {
+		return {
+			status: "valid",
+			prediction: legacy.prediction,
+			source: legacy.source,
+			rawPrediction: legacy.rawPrediction,
+			recoveredFromReasoning: legacy.recoveredFromReasoning,
+			channel: legacy.recoveredFromReasoning ? "reasoning_conclusion" : "content",
+			rules: ["v8_preserve_v7_valid"],
+			evidence: legacyEvidence(legacy),
+			legacyPreserved: true,
+		};
+	}
+	const content = completion.content ?? "";
+	const declarations: Declaration[] = [];
+	const toolDeclarations = parseToolDeclarations(question, completion.toolCalls);
+	declarations.push(...toolDeclarations);
+	const parsedContent = parseStandaloneContent(question, content);
+	declarations.push(...parsedContent.declarations);
+	const toEvidence = (d: Declaration): V8Evidence => ({
+		channel: d.channel,
+		source: d.source,
+		span: d.span,
+		line: d.line,
+		rules: d.rules,
+		excerpt: d.channel === "content" ? excerptOf(content, d.span) : d.raw,
+	});
+	const strong = declarations.filter((d) => d.strength === "strong" && d.result.kind === "valid");
+	const ifValid = (items: readonly Declaration[]): RecoveryOutcomeV8 | null => {
+		if (items.length === 0) return null;
+		const predictions = new Map<string, readonly string[]>();
+		for (const item of items) {
+			if (item.result.kind !== "valid") continue;
+			predictions.set(JSON.stringify(item.result.prediction), item.result.prediction);
+		}
+		if (predictions.size > 1) {
+			return {
+				status: "conflict",
+				detail: "valid declarations disagree",
+				evidence: items.map(toEvidence),
+			};
+		}
+		const chosen = [...predictions.values()][0];
+		if (!chosen) return null;
+		const channels = new Set(items.map((item) => item.channel));
+		const hasTool = channels.has("tool");
+		const hasContent = channels.has("content");
+		const primary = items[items.length - 1];
+		const raw = primary.result.kind === "valid" ? primary.result.raw : chosen;
+		return {
+			status: "valid",
+			prediction: chosen,
+			source:
+				items
+					.map((item) => item.source)
+					.filter((v, i, a) => a.indexOf(v) === i)
+					.join("+") || "v8_content",
+			rawPrediction: raw,
+			recoveredFromReasoning: false,
+			channel: hasTool && !hasContent ? "tool" : "content",
+			rules: [...new Set(items.flatMap((item) => item.rules))],
+			evidence: items.map(toEvidence),
+			legacyPreserved: false,
+		};
+	};
+	const strongOutcome = ifValid(strong);
+	if (strongOutcome) return strongOutcome;
+	const weakValid = declarations.filter((d) => d.strength === "weak" && d.result.kind === "valid");
+	if (weakValid.length > 0) {
+		const weakOutcome = ifValid(weakValid);
+		if (weakOutcome) return weakOutcome;
+	}
+	const malformed = declarations.filter((d) => d.strength === "malformed" && d.result.kind !== "not_answer");
+	// Visible abstention wins if there is no valid declaration and it is explicit as a whole line/value.
+	const visibleAbstention =
+		content
+			.split(/\r?\n/u)
+			.map((line) => normalizeWidthTrim(line))
+			.filter((line) => line.length > 0)
+			.some((line) => isAbstentionText(line)) ||
+		declarations.some((d) => d.result.kind === "missing_prediction" && /abstention/u.test(d.result.detail));
+	if (visibleAbstention) {
+		return {
+			status: "missing_prediction",
+			detail: "explicit abstention",
+			evidence: declarations.map(toEvidence),
+		};
+	}
+	if (malformed.length > 0) {
+		const parseErr = malformed.find((d) => d.result.kind === "parse_error");
+		if (parseErr && parseErr.result.kind === "parse_error") {
+			return {
+				status: parseErr.result.truncated ? "truncated" : "parse_error",
+				detail: parseErr.result.detail,
+				evidence: malformed.map(toEvidence),
+				...(parseErr.result.truncated ? { truncated: true } : {}),
+			};
+		}
+		const missing = malformed.find((d) => d.result.kind === "missing_prediction");
+		if (missing && missing.result.kind === "missing_prediction") {
+			return {
+				status: "missing_prediction",
+				detail: missing.result.detail,
+				evidence: malformed.map(toEvidence),
+			};
+		}
+		const invalid = malformed.find((d) => d.result.kind === "invalid_format");
+		if (invalid && invalid.result.kind === "invalid_format") {
+			return {
+				status: "invalid_format",
+				detail: invalid.result.detail,
+				evidence: malformed.map(toEvidence),
+			};
+		}
+	}
+	// Thinking High with empty visible content: recover only a clear unique conclusion in the terminal reasoning zone.
+	if (content.trim().length === 0) {
+		if (completion.finishReason === "length") {
+			return {
+				status: "truncated",
+				detail: "empty content and output hit length limit with no complete answer",
+				evidence: [],
+				truncated: true,
+			};
+		}
+		if (completion.finishReason === "tool_calls" && completion.toolCalls.length === 0) {
+			return { status: "protocol_loss", detail: "finish_reason tool_calls without tool calls", evidence: [] };
+		}
+		const reasoning = extractReasoningConclusion(question, completion.reasoningContent ?? "");
+		if (reasoning.outcome) return reasoning.outcome;
+		if (reasoning.candidate) {
+			return {
+				status: "needs_reformat",
+				detail: "clear conclusion candidate in reasoning requires constrained transcription",
+				candidate: reasoning.candidate,
+				evidence: [],
+			};
+		}
+		return {
+			status: "missing_prediction",
+			detail: "empty response content with no conclusive reasoning terminal statement",
+			evidence: [],
+		};
+	}
+	if (completion.finishReason === "length") {
+		return {
+			status: "truncated",
+			detail: "output truncated with no complete answer declaration",
+			evidence: declarations.map(toEvidence),
+			truncated: true,
+		};
+	}
+	if (completion.finishReason === "tool_calls" && completion.toolCalls.length === 0) {
+		return {
+			status: "protocol_loss",
+			detail: "finish_reason tool_calls without tool calls",
+			evidence: declarations.map(toEvidence),
+		};
+	}
+	// Candidate conclusion evidence for Phase B (not a locked answer; no real conflict).
+	const fillCandidate =
+		question.question_type === "fill_blank" ? findFillCandidate(completion.reasoningContent ?? null, content) : null;
+	if (fillCandidate) {
+		return {
+			status: "needs_reformat",
+			detail: "clear fill conclusion fragment requires constrained transcription",
+			candidate: fillCandidate,
+			evidence: declarations.map(toEvidence),
+		};
+	}
+	const choiceCandidate =
+		question.question_type === "fill_blank"
+			? null
+			: findChoiceCandidate(question, completion.reasoningContent ?? null, content);
+	if (choiceCandidate) {
+		return {
+			status: "needs_reformat",
+			detail: "clear choice conclusion candidate requires constrained transcription",
+			candidate: choiceCandidate,
+			evidence: declarations.map(toEvidence),
+		};
+	}
+	if (legacy.status === "truncated") {
+		return { status: "truncated", detail: legacy.detail, evidence: [], truncated: true };
+	}
+	if (legacy.status === "protocol_loss") {
+		return { status: "protocol_loss", detail: legacy.detail, evidence: [] };
+	}
+	if (legacy.status === "missing_prediction") {
+		return { status: "missing_prediction", detail: legacy.detail, evidence: [] };
+	}
+	if (legacy.status === "conflict") {
+		// v7 conflicts that were caused only by malformed/ignored prose do not survive here; remaining
+		// v7 conflicts are real contradictions among parsed declarations.
+		return { status: "conflict", detail: legacy.detail, evidence: legacyEvidence(legacy) };
+	}
+	if (legacy.status === "invalid_format") {
+		return { status: "invalid_format", detail: legacy.detail, evidence: legacyEvidence(legacy) };
+	}
+	return {
+		status: "parse_error",
+		detail: "no unambiguous final answer declaration",
+		evidence: [],
+	};
+}
+
+export type PhaseBResult =
+	| { readonly status: "accepted"; readonly prediction: readonly string[]; readonly gate: "V_verified" }
+	| { readonly status: "undetermined"; readonly detail: string }
+	| { readonly status: "rejected"; readonly detail: string };
+
+export type ParsedPhaseBSubmission =
+	| { readonly kind: "prediction"; readonly prediction: readonly string[] }
+	| { readonly kind: "undetermined"; readonly detail: string }
+	| { readonly kind: "invalid"; readonly detail: string };
+
+/** Parses and schema-checks the small Phase B transcription JSON object. */
+export function parsePhaseBSubmission(question: BlindQuestion, content: string): ParsedPhaseBSubmission {
+	const text = content.trim();
+	if (text.length === 0) return { kind: "invalid", detail: "empty Phase B content" };
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text) as unknown;
+	} catch {
+		return { kind: "invalid", detail: "Phase B content is not valid JSON" };
+	}
+	if (!isPlainObject(raw)) return { kind: "invalid", detail: "Phase B result must be a JSON object" };
+	const keys = new Set(Object.keys(raw));
+	if (question.question_type === "single_choice") {
+		if (keys.size !== 1 || !("answer" in raw))
+			return { kind: "invalid", detail: "single_choice Phase B must contain only answer" };
+		const answer = raw.answer;
+		if (typeof answer !== "string") return { kind: "invalid", detail: "answer must be a string" };
+		if (answer === "UNDETERMINED")
+			return { kind: "undetermined", detail: "single_choice Phase B returned UNDETERMINED" };
+		if (!(answer in question.choices)) return { kind: "invalid", detail: "answer is not a legal option key" };
+		return { kind: "prediction", prediction: [answer] };
+	}
+	if (keys.size !== 1 || !("answers" in raw)) return { kind: "invalid", detail: "Phase B must contain only answers" };
+	const answers = raw.answers;
+	if (!Array.isArray(answers) || answers.length === 0 || !answers.every((v) => typeof v === "string")) {
+		return { kind: "invalid", detail: "answers must be a non-empty string array" };
+	}
+	if (answers.length === 1 && answers[0] === "UNDETERMINED") {
+		return { kind: "undetermined", detail: "multiple/fill Phase B returned UNDETERMINED" };
+	}
+	if (question.question_type === "multiple_choice") {
+		const optionKeys = new Set(Object.keys(question.choices));
+		const unique = [...new Set(answers as string[])];
+		if (unique.length !== answers.length) return { kind: "invalid", detail: "duplicate option keys" };
+		if (!unique.every((key) => optionKeys.has(key)))
+			return { kind: "invalid", detail: "answers contain a non-option key" };
+		return { kind: "prediction", prediction: unique.sort() };
+	}
+	if ((answers as string[]).some((v) => normalizeWidthTrim(v).length === 0))
+		return { kind: "invalid", detail: "blank fill value" };
+	if ((answers as string[]).some((v) => v === "UNDETERMINED"))
+		return { kind: "invalid", detail: "UNDETERMINED cannot be mixed with values" };
+	return { kind: "prediction", prediction: [...(answers as string[])] };
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+	if (needle.length === 0) return 0;
+	let count = 0;
+	let start = 0;
+	while (start <= haystack.length - needle.length) {
+		const index = haystack.indexOf(needle, start);
+		if (index < 0) break;
+		count++;
+		start = index + needle.length;
+	}
+	return count;
+}
+
+/**
+ * Environment-side V gate: independently re-checks that a Phase B transcription is anchored in the
+ * original Phase A evidence span, preserves values/order, and is not a guess or new computation.
+ */
+export function verifyPhaseBSubmission(input: {
+	readonly question: BlindQuestion;
+	readonly phaseA: ParsedCompletion;
+	readonly dOutcome: RecoveryOutcomeV8;
+	readonly submission: ParsedPhaseBSubmission;
+}): PhaseBResult {
+	if (input.submission.kind === "undetermined") {
+		return { status: "undetermined", detail: "Phase B returned UNDETERMINED; keep original Phase A anomaly" };
+	}
+	if (input.submission.kind === "invalid") return { status: "rejected", detail: input.submission.detail };
+	if (input.dOutcome.status !== "needs_reformat") {
+		return { status: "rejected", detail: "Phase B result not preceded by a D candidate" };
+	}
+	const candidate = input.dOutcome.candidate;
+	if (candidate.kind === "choice") {
+		if (input.question.question_type === "fill_blank")
+			return { status: "rejected", detail: "candidate/question type mismatch" };
+		const valid = classifyChoiceArrayV8(input.question, input.submission.prediction);
+		if (valid.kind !== "valid") return { status: "rejected", detail: `Phase B choice result invalid: ${valid.kind}` };
+		if (!candidate.candidateKeys || candidate.candidateKeys.length === 0) {
+			return { status: "rejected", detail: "D candidate has no anchored keys" };
+		}
+		if (input.question.question_type === "single_choice" && valid.prediction.length !== 1) {
+			return { status: "rejected", detail: "single_choice requires exactly one key" };
+		}
+		if (JSON.stringify(valid.prediction) !== JSON.stringify(candidate.candidateKeys)) {
+			return { status: "rejected", detail: "V: Phase B choice result differs from anchored D candidate keys" };
+		}
+		const evidenceChannel = candidate.channel;
+		const original = evidenceChannel === "content" ? input.phaseA.content : (input.phaseA.reasoningContent ?? "");
+		if (
+			candidate.span.start < 0 ||
+			candidate.span.end > original.length ||
+			candidate.span.start >= candidate.span.end
+		) {
+			return { status: "rejected", detail: "V: candidate span is outside original Phase A channel" };
+		}
+		const spanText = normalizeWidthTrim(original.slice(candidate.span.start, candidate.span.end));
+		if (spanText.length === 0) return { status: "rejected", detail: "V: empty Phase A evidence span" };
+		for (const key of valid.prediction) {
+			const keyPattern = new RegExp(`(?:^|[^A-Za-z])${key}(?:$|[^A-Za-z])`, "u");
+			if (!keyPattern.test(spanText)) {
+				return { status: "rejected", detail: `V: option key ${key} is not anchored in Phase A span` };
+			}
+		}
+		return { status: "accepted", prediction: valid.prediction, gate: "V_verified" };
+	}
+	if (candidate.kind === "fill") {
+		if (input.question.question_type !== "fill_blank")
+			return { status: "rejected", detail: "candidate/question type mismatch" };
+		const valid = classifyFillValuesV8(input.submission.prediction);
+		if (valid.kind !== "valid") return { status: "rejected", detail: `Phase B fill result invalid: ${valid.kind}` };
+		if (!candidate.candidateValues || candidate.candidateValues.length === 0) {
+			return { status: "rejected", detail: "D candidate has no anchored fill values" };
+		}
+		if (JSON.stringify(valid.prediction) !== JSON.stringify(candidate.candidateValues)) {
+			return { status: "rejected", detail: "V: Phase B fill values/order differ from anchored D candidate" };
+		}
+		const original = candidate.channel === "content" ? input.phaseA.content : (input.phaseA.reasoningContent ?? "");
+		const spanText = original.slice(candidate.span.start, candidate.span.end);
+		let cursor = 0;
+		for (const value of valid.prediction) {
+			const found = spanText.indexOf(value, cursor);
+			if (found < 0) {
+				return { status: "rejected", detail: `V: fill value "${value}" is not anchored in order in Phase A span` };
+			}
+			if (countOccurrences(spanText, value) === 0) {
+				return { status: "rejected", detail: `V: fill value "${value}" is not present in Phase A span` };
+			}
+			cursor = found + value.length;
+		}
+		return { status: "accepted", prediction: valid.prediction, gate: "V_verified" };
+	}
+	return { status: "rejected", detail: "V: unhandled candidate kind" };
+}
+
+export function isV2RecoveryOutcomeValid(
+	outcome: RecoveryOutcomeV8,
+): outcome is Extract<RecoveryOutcomeV8, { status: "valid" }> {
+	return outcome.status === "valid";
+}

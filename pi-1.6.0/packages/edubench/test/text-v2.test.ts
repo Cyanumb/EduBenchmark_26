@@ -1,0 +1,1302 @@
+import { appendFile, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { afterEach, describe, expect, test } from "vitest";
+import { parseBlindDataset } from "../src/text-eval/blind.ts";
+import { runTextCommand } from "../src/text-eval/cli.ts";
+import { callCompletionStream, type StreamChunkEvent } from "../src/text-eval/client.ts";
+import { comparePredictionFiles } from "../src/text-eval/compare.ts";
+import { PHASE_B_SYSTEM, phaseBResponseSchema } from "../src/text-eval/prompts-v2.ts";
+import { analyzeCompletionV8, parsePhaseBSubmission, verifyPhaseBSubmission } from "../src/text-eval/recovery-v8.ts";
+import { runTextBatch } from "../src/text-eval/run.ts";
+import { runQuestionV2 } from "../src/text-eval/run-v2.ts";
+import { scoreTextRun } from "../src/text-eval/score.ts";
+import {
+	buildProtocol,
+	createTextRun,
+	RunStore,
+	sealTextRun,
+	validateProtocol,
+	verifySealReceipt,
+	verifyTextRunSeal,
+} from "../src/text-eval/storage.ts";
+import type { BlindQuestion, RequestIntentEvent, RequestResultEvent, TextProtocol } from "../src/text-eval/types.ts";
+import {
+	completionOf,
+	fillQuestion,
+	goldRecord,
+	goldText,
+	parsedCompletion,
+	startMockServer,
+} from "./text-fixtures.ts";
+
+const cleanup: (() => Promise<void>)[] = [];
+afterEach(async () => {
+	while (cleanup.length > 0) {
+		const fn = cleanup.pop();
+		if (fn) await fn();
+	}
+});
+
+function sse(obj: unknown): string {
+	return `data: ${JSON.stringify(obj)}\n\n`;
+}
+
+function completionChunk(delta: Record<string, unknown>, finish: string | null = null): Record<string, unknown> {
+	return {
+		id: "chatcmpl-v2",
+		object: "chat.completion.chunk",
+		created: 1,
+		model: "test-model",
+		system_fingerprint: "b11669-fixture",
+		choices: [{ index: 0, delta, finish_reason: finish }],
+	};
+}
+
+function sseBody(input: {
+	readonly content?: string;
+	readonly reasoningContent?: string;
+	readonly finishReason?: string;
+	readonly includeDone?: boolean;
+	readonly includeUsage?: boolean;
+	readonly includeTimings?: boolean;
+	readonly toolCalls?: readonly Record<string, unknown>[];
+	readonly splitContent?: boolean;
+}): string {
+	let body = "";
+	const reasoning = input.reasoningContent ?? "";
+	if (reasoning.length > 0) {
+		const mid = Math.floor(reasoning.length / 2);
+		body += sse(completionChunk({ role: "assistant", reasoning_content: reasoning.slice(0, mid) }));
+		body += sse(completionChunk({ reasoning_content: reasoning.slice(mid) }));
+	} else {
+		body += sse(completionChunk({ role: "assistant" }));
+	}
+	const content = input.content ?? "";
+	if (content.length > 0) {
+		if (input.splitContent) {
+			const mid = Math.floor(content.length / 2);
+			body += sse(completionChunk({ content: content.slice(0, mid) }));
+			body += sse(completionChunk({ content: content.slice(mid) }));
+		} else {
+			body += sse(completionChunk({ content }));
+		}
+	}
+	for (const [index, toolCall] of (input.toolCalls ?? []).entries()) {
+		const fn = (toolCall.function as Record<string, unknown> | undefined) ?? {};
+		body += sse(
+			completionChunk({
+				tool_calls: [
+					{
+						index,
+						id: toolCall.id ?? `call_${index}`,
+						type: "function",
+						function: { name: fn.name ?? "", arguments: fn.arguments ?? "" },
+					},
+				],
+			}),
+		);
+	}
+	const finalChunk = completionChunk({}, input.finishReason ?? "stop") as Record<string, unknown>;
+	if (input.includeUsage !== false) {
+		finalChunk.usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
+	}
+	if (input.includeTimings === true) {
+		finalChunk.timings = { prompt_n: 10, predicted_n: 5, predicted_per_second: 60 };
+	}
+	body += sse(finalChunk);
+	if (input.includeDone !== false) body += "data: [DONE]\n\n";
+	return body;
+}
+
+type Captured = {
+	readonly index: number;
+	readonly body: Record<string, unknown>;
+	readonly rawBody: string;
+};
+
+async function startStreamingServer(
+	handler: (input: {
+		readonly req: IncomingMessage;
+		readonly res: ServerResponse;
+		readonly body: Record<string, unknown>;
+		readonly index: number;
+	}) => Promise<void> | void,
+): Promise<{
+	readonly baseUrl: string;
+	readonly requests: Captured[];
+	readonly close: () => Promise<void>;
+}> {
+	const requests: Captured[] = [];
+	const server = createServer((req, res) => {
+		void (async () => {
+			let raw = "";
+			req.setEncoding("utf8");
+			for await (const chunk of req) raw += chunk;
+			let body: Record<string, unknown> = {};
+			try {
+				body = JSON.parse(raw) as Record<string, unknown>;
+			} catch {
+				body = {};
+			}
+			const captured: Captured = { index: requests.length, body, rawBody: raw };
+			requests.push(captured);
+			try {
+				await handler({ req, res, body, index: captured.index });
+			} catch {
+				if (!res.headersSent) res.writeHead(500, { "content-type": "application/json", connection: "close" });
+				if (!res.writableEnded) res.end(JSON.stringify({ error: "fixture" }));
+			}
+		})();
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", () => {
+			server.removeListener("error", reject);
+			resolve();
+		});
+	});
+	const address = server.address();
+	if (!address || typeof address === "string") throw new Error("no server address");
+	const close = async (): Promise<void> => {
+		server.closeAllConnections();
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+	};
+	cleanup.push(close);
+	return { baseUrl: `http://127.0.0.1:${address.port}/v1`, requests, close };
+}
+
+async function startSseReplyServer(input: {
+	readonly reply: (body: Record<string, unknown>, index: number) => string;
+}): Promise<{ readonly baseUrl: string; readonly requests: Captured[] }> {
+	const server = await startStreamingServer(({ res, body, index }) => {
+		res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+		res.end(input.reply(body, index));
+	});
+	return { baseUrl: server.baseUrl, requests: server.requests };
+}
+
+function v2Protocol(input: {
+	readonly baseUrl: string;
+	readonly thinking?: "off" | "high";
+	readonly split?: "dev" | "test" | "train";
+	readonly blindSha: string;
+	readonly count: number;
+	readonly phaseBEnabled?: boolean;
+	readonly idleTimeoutMs?: number;
+	readonly timeoutMs?: number;
+	readonly modelVersion?: string;
+	readonly modelSha256?: string | null;
+	readonly chatTemplateSha256?: string | null;
+	readonly serverPropsSha256?: string | null;
+	readonly backendBuild?: string | null;
+	readonly runId?: string;
+}): TextProtocol {
+	return buildProtocol({
+		runId: input.runId ?? "20261219T000000Z-v2test01",
+		split: input.split ?? "dev",
+		modelId: "test-model",
+		modelVersion: input.modelVersion ?? "test-v1",
+		datasetVersion: "blind-v2-test",
+		datasetSha256: input.blindSha,
+		datasetCount: input.count,
+		thinking: input.thinking ?? "off",
+		decoding: {
+			temperature: 0.2,
+			top_p: 0.95,
+			top_k: 40,
+			min_p: 0.05,
+			presence_penalty: 0,
+			max_tokens: 512,
+			seed_mode: "sha256-id-v1",
+		},
+		concurrency: 1,
+		backendBuild: input.backendBuild ?? null,
+		baseUrl: input.baseUrl,
+		retryBackoffMs: 0,
+		timeoutMs: input.timeoutMs ?? 5000,
+		codeCommit: null,
+		modelSha256: input.modelSha256 ?? null,
+		chatTemplateSha256: input.chatTemplateSha256 ?? null,
+		serverPropsSha256: input.serverPropsSha256 ?? null,
+		collectionProtocol: "text-collect-v2",
+		phaseBEnabled: input.phaseBEnabled ?? true,
+		phaseBMaxTokens: 128,
+		idleTimeoutMs: input.idleTimeoutMs ?? 1000,
+	});
+}
+
+async function makeV2Run(input: {
+	readonly questions: readonly BlindQuestion[];
+	readonly baseUrl: string;
+	readonly thinking?: "off" | "high";
+	readonly phaseBEnabled?: boolean;
+	readonly idleTimeoutMs?: number;
+	readonly timeoutMs?: number;
+}) {
+	const root = await mkdtemp(join(tmpdir(), "edubench-v2-"));
+	cleanup.push(() => rm(root, { recursive: true, force: true }));
+	const blind = parseBlindDataset(JSON.stringify(input.questions), { split: "dev" });
+	const protocol = v2Protocol({
+		baseUrl: input.baseUrl,
+		thinking: input.thinking ?? "off",
+		blindSha: blind.sha256,
+		count: blind.questions.length,
+		phaseBEnabled: input.phaseBEnabled ?? true,
+		idleTimeoutMs: input.idleTimeoutMs ?? 1000,
+		timeoutMs: input.timeoutMs ?? 5000,
+	});
+	const runDir = await createTextRun({ outputRoot: root, protocol, blind });
+	const store = await RunStore.open(runDir, { repairTail: true });
+	return { root, blind, protocol, runDir, store };
+}
+
+function makeRecoveryQuestion(type: "single" | "multiple" | "fill"): BlindQuestion {
+	if (type === "single") {
+		return {
+			id: "v8-single",
+			question_type: "single_choice",
+			question: "下列关于古代制度变迁的说法，正确的一项是（ ）",
+			choices: { A: "禅让制", B: "王位世袭制", C: "郡县制", D: "中央集权制" },
+			school_stage: "高中",
+			grade: 10,
+			subject: "历史",
+		};
+	}
+	if (type === "multiple") {
+		return {
+			id: "v8-multi",
+			question_type: "multiple_choice",
+			question: "下列各项中，属于正确结论的有（ ）",
+			choices: { A: "甲", B: "乙", C: "丙", D: "丁" },
+			school_stage: "高中",
+			grade: 10,
+			subject: "数学",
+		};
+	}
+	return {
+		id: "v8-fill",
+		question_type: "fill_blank",
+		question: "半径为 R 的球内接正三棱柱侧面积最大值为 ______．",
+		choices: {},
+		school_stage: "高中",
+		grade: 10,
+		subject: "数学",
+	};
+}
+
+describe("text-recover-v8 deterministic D patterns (8 external blind sample shapes)", () => {
+	test("explanation marker + valid FINAL_ANSWER does not conflict and preserves valid final", () => {
+		const q = makeRecoveryQuestion("single");
+		const content =
+			'分析：\n- **禅让制**（A）属于公天下。\n- **王位世袭制**（B）标志着家天下。\n\n正确答案：**王位世袭制** 标志着“公天下”向“家天下”的转变。\n\n**FINAL_ANSWER: ["B"]**';
+		const out = analyzeCompletionV8(q, parsedCompletion({ content }));
+		expect(out).toMatchObject({ status: "valid", prediction: ["B"] });
+	});
+
+	test("cross-line cue with bold key and labelled option full text", () => {
+		const q = makeRecoveryQuestion("single");
+		const cross = analyzeCompletionV8(
+			q,
+			parsedCompletion({ content: "计算可得 9.87 在 9 和 10 之间，因此答案是：\n\n**B**" }),
+		);
+		expect(cross).toMatchObject({ status: "valid", prediction: ["B"] });
+		const derivative = analyzeCompletionV8(
+			{
+				...q,
+				question: "导数定义中，自变量 x 的增量 Δx（ ）",
+				choices: { A: "大于0", B: "小于0", C: "等于0", D: "不等于0" },
+			},
+			parsedCompletion({
+				content: "导数定义分母不能为零，因此 Δx 不为零。\n\n故正确答案为：\nD. 不等于0",
+			}),
+		);
+		expect(derivative).toMatchObject({ status: "valid", prediction: ["D"] });
+	});
+
+	test("valid tool call with empty final heading; fill numeric values preserved losslessly", () => {
+		const fill = makeRecoveryQuestion("fill");
+		const toolOut = analyzeCompletionV8(
+			fill,
+			parsedCompletion({
+				content: "推导完成。\n\n## 最终答案\n\n",
+				tool_calls: [
+					{
+						id: "call_1",
+						type: "function",
+						function: { name: "submit_answer", arguments: JSON.stringify({ prediction: ["√6R²"] }) },
+					},
+				],
+			}),
+		);
+		expect(toolOut).toMatchObject({ status: "valid", prediction: ["√6R²"], channel: "tool" });
+		const numeric = analyzeCompletionV8(fill, parsedCompletion({ content: "最终答案：\nFINAL_ANSWER: [1.20]" }));
+		expect(numeric).toMatchObject({ status: "valid", prediction: ["1.20"] });
+	});
+
+	test("option full-text display normalization handles TeX/Unicode subscripts and trailing punctuation", () => {
+		const q: BlindQuestion = {
+			...makeRecoveryQuestion("single"),
+			id: "v8-chem",
+			question: "下列氯化物中，既能由金属和氯气直接化合制得，又能由金属和盐酸反应制得的是",
+			choices: { A: "CuCl_{2}", B: "FeCl_{2}", C: "MgCl_{2}", D: "FeCl_{3}" },
+		};
+		const out = analyzeCompletionV8(q, parsedCompletion({ content: "因此该物质是氯化镁。\n\n**答案：** C. MgCl₂" }));
+		expect(out).toMatchObject({ status: "valid", prediction: ["C"] });
+		const punctuation: BlindQuestion = {
+			...q,
+			id: "v8-punct",
+			question: "数列问题，下列选项中正确的是（ ）",
+			choices: {
+				A: "①是真命题，②是真命题；",
+				B: "①是真命题，②是假命题；",
+				C: "①是假命题，②是真命题；",
+				D: "①是假命题，②是假命题．",
+			},
+		};
+		const punk = analyzeCompletionV8(
+			punctuation,
+			parsedCompletion({
+				content:
+					'根据分析，①和②都是假命题。\n\n正确答案是：**D. ①是假命题，②是假命题**。\n\n```\nFINAL_ANSWER: ["D"]\n```',
+			}),
+		);
+		expect(punk).toMatchObject({ status: "valid", prediction: ["D"] });
+		// A genuinely mismatched option text still rejects instead of trusting the label.
+		const mismatch = analyzeCompletionV8(q, parsedCompletion({ content: "答案： C. NaOH" }));
+		expect(mismatch).toMatchObject({ status: "invalid_format" });
+	});
+
+	test("numeric JSON element maps losslessly to option text; High empty content reasoning conclusion", () => {
+		const q: BlindQuestion = {
+			...makeRecoveryQuestion("single"),
+			id: "v8-num",
+			question: "求值题（ ）",
+			choices: { A: "(1- 2 )20", B: "0", C: "-1", D: "1" },
+		};
+		const numeric = analyzeCompletionV8(
+			q,
+			parsedCompletion({ content: "综合判断。\n\n**最终答案：**\nFINAL_ANSWER: [0]" }),
+		);
+		expect(numeric).toMatchObject({ status: "valid", prediction: ["B"] });
+		const highQ = {
+			...q,
+			id: "v8-reasoning",
+			question: "桂海潮的故事启示我们（ ）",
+			choices: { A: "①②", B: "①③", C: "③④", D: "②③" },
+		};
+		const reasoning = analyzeCompletionV8(
+			highQ,
+			parsedCompletion({
+				content: "",
+				reasoning_content:
+					"Thinking Process:\n1. Analyze the question.\n3. Final answer: B.\n\nWait, check whether tools are allowed. Call submit_answer at the end. 1. Write reasoning. 2. Call submit_answer.",
+			}),
+		);
+		expect(reasoning).toMatchObject({
+			status: "valid",
+			prediction: ["B"],
+			channel: "reasoning_conclusion",
+			source: "v8_reasoning_conclusion",
+		});
+	});
+
+	test("valid v7 result is preserved verbatim and true conflicts/examples/retractions still reject", () => {
+		const q = makeRecoveryQuestion("single");
+		const legacy = analyzeCompletionV8(q, parsedCompletion({ content: 'FINAL_ANSWER: ["C"]' }));
+		expect(legacy).toMatchObject({ status: "valid", prediction: ["C"], legacyPreserved: true });
+		expect(
+			analyzeCompletionV8(q, parsedCompletion({ content: 'FINAL_ANSWER: ["A"]\nFINAL_ANSWER: ["B"]' })),
+		).toMatchObject({ status: "conflict" });
+		expect(
+			analyzeCompletionV8(
+				q,
+				parsedCompletion({
+					content: 'FINAL_ANSWER: ["A"]',
+					tool_calls: [
+						{ type: "function", function: { name: "submit_answer", arguments: '{"prediction":["B"]}' } },
+					],
+				}),
+			),
+		).toMatchObject({ status: "conflict" });
+		expect(analyzeCompletionV8(q, parsedCompletion({ content: "以下只是格式示例：\n最终答案：B" }))).toMatchObject({
+			status: "parse_error",
+		});
+		expect(
+			analyzeCompletionV8(q, parsedCompletion({ content: '我撤回以下答案：\nFINAL_ANSWER: ["B"]' })),
+		).toMatchObject({ status: "parse_error" });
+		expect(analyzeCompletionV8(q, parsedCompletion({ content: "最可能的答案是 B。" }))).toMatchObject({
+			status: "parse_error",
+		});
+		const fill = makeRecoveryQuestion("fill");
+		expect(analyzeCompletionV8(fill, parsedCompletion({ content: "FINAL_ANSWER: [true]" }))).toMatchObject({
+			status: "invalid_format",
+		});
+	});
+});
+
+describe("Phase B / V verification gate", () => {
+	test("fill prose candidate requires constrained B transcription; V accepts only anchored values in order", () => {
+		const q: BlindQuestion = {
+			...fillQuestion("pb-fill"),
+			question: "计算：第一个空是 ______，第二个空是 ______。",
+			choices: {},
+		};
+		const phaseA = parsedCompletion({
+			content: "先分别计算两个空。\n第一项为 30。\n第二项为 42。\n最终两个空分别是 30 和 42。",
+		});
+		const d = analyzeCompletionV8(q, phaseA);
+		expect(d.status).toBe("needs_reformat");
+		if (d.status !== "needs_reformat") throw new Error("expected candidate");
+		expect(d.candidate.candidateValues).toEqual(["30", "42"]);
+		const good = parsePhaseBSubmission(q, '{"answers":["30","42"]}');
+		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: good })).toMatchObject({
+			status: "accepted",
+			prediction: ["30", "42"],
+			gate: "V_verified",
+		});
+		const guessed = parsePhaseBSubmission(q, '{"answers":["30","43"]}');
+		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: guessed })).toMatchObject({
+			status: "rejected",
+		});
+		const swapped = parsePhaseBSubmission(q, '{"answers":["42","30"]}');
+		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: swapped })).toMatchObject({
+			status: "rejected",
+		});
+		const undetermined = parsePhaseBSubmission(q, '{"answers":["UNDETERMINED"]}');
+		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: undetermined })).toMatchObject({
+			status: "undetermined",
+		});
+	});
+
+	test("choice candidate V check, schema shapes and phase B invalid JSON handling", () => {
+		const q = makeRecoveryQuestion("multiple");
+		const phaseA = parsedCompletion({ content: "综合上述，最终应选选项 B 与选项 D。" });
+		const d = analyzeCompletionV8(q, phaseA);
+		expect(d.status).toBe("needs_reformat");
+		if (d.status !== "needs_reformat") throw new Error("expected choice candidate");
+		expect(d.candidate.candidateKeys).toEqual(["B", "D"]);
+		const good = parsePhaseBSubmission(q, '{"answers":["D","B"]}');
+		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: good })).toMatchObject({
+			status: "accepted",
+			prediction: ["B", "D"],
+		});
+		const bad = parsePhaseBSubmission(q, '{"answers":["B","C"]}');
+		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: bad })).toMatchObject({
+			status: "rejected",
+		});
+		const single = makeRecoveryQuestion("single");
+		const singleSchema = phaseBResponseSchema(single) as { properties: { answer: { enum: string[] } } };
+		expect(singleSchema.properties.answer.enum).toEqual(["A", "B", "C", "D", "UNDETERMINED"]);
+		expect(phaseBResponseSchema(q)).toBeTruthy();
+		expect(parsePhaseBSubmission(single, '{"answer":"Z"}')).toMatchObject({ kind: "invalid" });
+		expect(parsePhaseBSubmission(single, "not json")).toMatchObject({ kind: "invalid" });
+		expect(parsePhaseBSubmission(single, '{"answer":"UNDETERMINED"}')).toMatchObject({ kind: "undetermined" });
+	});
+});
+
+describe("streaming SSE client and dual timeouts", () => {
+	test("decodes split UTF-8/frame boundaries and assembles reasoning, content and usage", async () => {
+		const reasoning = "逐步推导：因为 3<4，所以最终选择 B。";
+		const content = '结论：FINAL_ANSWER: ["B"]';
+		const body = sseBody({ reasoningContent: reasoning, content, splitContent: true });
+		const bytes = new TextEncoder().encode(body);
+		const server = await startStreamingServer(async ({ res }) => {
+			res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+			// Split at every 7 bytes, deliberately cutting UTF-8 code points and SSE frames.
+			for (let offset = 0; offset < bytes.length; offset += 7) {
+				res.write(Buffer.from(bytes.subarray(offset, Math.min(bytes.length, offset + 7))));
+				await delay(1);
+			}
+			res.end();
+		});
+		const events: StreamChunkEvent[] = [];
+		const result = await callCompletionStream({
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			body: {
+				model: "test-model",
+				messages: [{ role: "user", content: "hi" }],
+				temperature: 0,
+				top_p: 1,
+				top_k: 1,
+				min_p: 0,
+				presence_penalty: 0,
+				max_tokens: 32,
+				stream: true,
+				seed: 1,
+				chat_template_kwargs: { enable_thinking: false },
+			},
+			idleTimeoutMs: 2000,
+			totalTimeoutMs: 5000,
+			onChunk: (event) => {
+				events.push(event);
+			},
+		});
+		expect(result.status).toBe("response");
+		if (result.status !== "response") throw new Error("expected response");
+		expect(result.partial).toBe(false);
+		expect(result.completion.reasoningContent).toBe(reasoning);
+		expect(result.completion.content).toBe(content);
+		expect(result.meta.done_seen).toBe(true);
+		expect(result.meta.finish_reason).toBe("stop");
+		expect(result.meta.usage_present).toBe(true);
+		expect(result.meta.ttft_ms).not.toBeNull();
+		expect(events.some((e) => e.kind === "sse_chunk")).toBe(true);
+		expect(events.some((e) => e.kind === "token" && e.channel === "reasoning_content")).toBe(true);
+	});
+
+	test("llama timings count as terminal metadata when usage is absent; missing DONE marks partial unknown", async () => {
+		const timingsServer = await startStreamingServer(({ res }) => {
+			res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+			res.end(
+				sseBody({
+					content: "hello",
+					includeUsage: false,
+					includeTimings: true,
+				}),
+			);
+		});
+		const timings = await callCompletionStream({
+			baseUrl: timingsServer.baseUrl,
+			apiKey: null,
+			body: {
+				model: "test-model",
+				messages: [{ role: "user", content: "hi" }],
+				temperature: 0,
+				top_p: 1,
+				top_k: 1,
+				min_p: 0,
+				presence_penalty: 0,
+				max_tokens: 32,
+				stream: true,
+				seed: 1,
+				chat_template_kwargs: { enable_thinking: false },
+			},
+			idleTimeoutMs: 1000,
+			totalTimeoutMs: 3000,
+		});
+		expect(timings.status).toBe("response");
+		if (timings.status !== "response") throw new Error("expected response");
+		expect(timings.partial).toBe(false);
+		expect(timings.meta.usage_present).toBe(false);
+		expect(timings.meta.timings_present).toBe(true);
+
+		const truncatedServer = await startStreamingServer(({ res }) => {
+			res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+			res.end(sseBody({ content: "partial text", includeDone: false, includeUsage: false }));
+		});
+		const truncated = await callCompletionStream({
+			baseUrl: truncatedServer.baseUrl,
+			apiKey: null,
+			body: {
+				model: "test-model",
+				messages: [{ role: "user", content: "hi" }],
+				temperature: 0,
+				top_p: 1,
+				top_k: 1,
+				min_p: 0,
+				presence_penalty: 0,
+				max_tokens: 32,
+				stream: true,
+				seed: 1,
+				chat_template_kwargs: { enable_thinking: false },
+			},
+			idleTimeoutMs: 1000,
+			totalTimeoutMs: 3000,
+		});
+		expect(truncated.status).toBe("response");
+		if (truncated.status !== "response") throw new Error("expected response");
+		expect(truncated.partial).toBe(true);
+		expect(truncated.completion.finishReason).toBe("stop");
+		expect(truncated.meta.done_seen).toBe(false);
+		expect(truncated.meta.usage_present).toBe(false);
+		expect(truncated.meta.timings_present).toBe(false);
+		const eof = await startStreamingServer(({ res }) => {
+			res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+			// No finish_reason, no usage/timings, no DONE.
+			res.end(`${sse(completionChunk({ content: "eof partial" }))}`);
+		});
+		const eofResult = await callCompletionStream({
+			baseUrl: eof.baseUrl,
+			apiKey: null,
+			body: {
+				model: "test-model",
+				messages: [{ role: "user", content: "hi" }],
+				temperature: 0,
+				top_p: 1,
+				top_k: 1,
+				min_p: 0,
+				presence_penalty: 0,
+				max_tokens: 32,
+				stream: true,
+				seed: 1,
+				chat_template_kwargs: { enable_thinking: false },
+			},
+			idleTimeoutMs: 1000,
+			totalTimeoutMs: 3000,
+		});
+		expect(eofResult.status).toBe("response");
+		if (eofResult.status !== "response") throw new Error("expected response");
+		expect(eofResult.partial).toBe(true);
+		expect(eofResult.completion.finishReason).toBe("unknown");
+		expect(eofResult.meta.finish_reason).toBeNull();
+		expect(eofResult.meta.done_seen).toBe(false);
+		expect(eofResult.completion.content).toBe("eof partial");
+	});
+
+	test("idle timeout fires despite heartbeats/empty frames and retains partial reasoning", async () => {
+		const server = await startStreamingServer(async ({ res }) => {
+			res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+			res.write(sse(completionChunk({ role: "assistant", reasoning_content: "partial reasoning" })));
+			for (let i = 0; i < 8; i++) {
+				await delay(80);
+				if (res.destroyed || res.writableEnded) return;
+				// Heartbeat comment and empty role-only frame do not refresh the idle timer.
+				res.write(": ping\n\n");
+				res.write(sse(completionChunk({})));
+			}
+			if (!res.writableEnded) res.end();
+		});
+		const started = performance.now();
+		const result = await callCompletionStream({
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			body: {
+				model: "test-model",
+				messages: [{ role: "user", content: "hi" }],
+				temperature: 0,
+				top_p: 1,
+				top_k: 1,
+				min_p: 0,
+				presence_penalty: 0,
+				max_tokens: 32,
+				stream: true,
+				seed: 1,
+				chat_template_kwargs: { enable_thinking: false },
+			},
+			idleTimeoutMs: 260,
+			totalTimeoutMs: 2000,
+		});
+		const elapsed = performance.now() - started;
+		expect(result.status).toBe("transient_error");
+		if (result.status !== "transient_error") throw new Error("expected timeout");
+		expect(result.meta.idle_timed_out).toBe(true);
+		expect(result.meta.total_timed_out).toBe(false);
+		expect(result.partial).toBe(true);
+		expect(result.completion?.reasoningContent).toBe("partial reasoning");
+		expect(result.error).toContain("idle timeout");
+		expect(elapsed).toBeLessThan(1200);
+	});
+
+	test("total timeout fires while valid tokens keep arriving and partial text is retained", async () => {
+		const server = await startStreamingServer(async ({ res }) => {
+			res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+			for (let i = 0; i < 12; i++) {
+				await delay(70);
+				if (res.destroyed || res.writableEnded) return;
+				res.write(sse(completionChunk({ content: `t${i} ` })));
+			}
+			if (!res.writableEnded) res.end();
+		});
+		const result = await callCompletionStream({
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			body: {
+				model: "test-model",
+				messages: [{ role: "user", content: "hi" }],
+				temperature: 0,
+				top_p: 1,
+				top_k: 1,
+				min_p: 0,
+				presence_penalty: 0,
+				max_tokens: 32,
+				stream: true,
+				seed: 1,
+				chat_template_kwargs: { enable_thinking: false },
+			},
+			idleTimeoutMs: 450,
+			totalTimeoutMs: 360,
+		});
+		expect(result.status).toBe("transient_error");
+		if (result.status !== "transient_error") throw new Error("expected timeout");
+		expect(result.meta.total_timed_out).toBe(true);
+		expect(result.meta.idle_timed_out).toBe(false);
+		expect(result.partial).toBe(true);
+		expect(result.completion?.content.length).toBeGreaterThan(0);
+		expect(result.error).toContain("total timeout");
+	});
+});
+
+describe("text-run-v3 protocol isolation, runner, sealing and receipt", () => {
+	test("v1 protocol stays text-run-v2/v7; v2 protocol has versioned fields and hash binding", async () => {
+		const q = makeRecoveryQuestion("single");
+		const blind = parseBlindDataset(JSON.stringify([q]), { split: "dev" });
+		const v1 = buildProtocol({
+			runId: "20261219T000000Z-legacy01",
+			split: "dev",
+			modelId: "test-model",
+			modelVersion: "test-v1",
+			datasetVersion: "x",
+			datasetSha256: blind.sha256,
+			datasetCount: 1,
+			thinking: "off",
+			decoding: {
+				temperature: 0.2,
+				top_p: 0.95,
+				top_k: 40,
+				min_p: 0.05,
+				presence_penalty: 0,
+				max_tokens: 512,
+				seed_mode: "sha256-id-v1",
+			},
+			concurrency: 1,
+			backendBuild: null,
+			baseUrl: "http://127.0.0.1:1/v1",
+			retryBackoffMs: 0,
+			timeoutMs: 5000,
+			codeCommit: null,
+		});
+		expect(v1.run_protocol_version).toBe("text-run-v2");
+		expect(v1.recovery_version).toBe("text-recover-v7");
+		expect(v1.prompt_version).toBe("text-prompt-v3");
+		expect("collection_protocol" in v1).toBe(false);
+		const v2 = v2Protocol({ baseUrl: "http://127.0.0.1:1/v1", blindSha: blind.sha256, count: 1 });
+		expect(v2).toMatchObject({
+			protocol_version: "text-predictions-v1",
+			run_protocol_version: "text-run-v3",
+			prompt_version: "text-free-v1",
+			recovery_version: "text-recover-v8",
+			collection_protocol: "text-collect-v2",
+			event_version: "text-stream-v1",
+			phase_b_enabled: true,
+		});
+		expect(v2.protocol_hash).not.toBe(v1.protocol_hash);
+		const tampered = { ...v2, phase_b_enabled: false };
+		expect(() => validateProtocol(tampered)).toThrow(/hash/i);
+	});
+
+	test("v2 streaming runner accepts D, records stages/recovery_kind, seals with v2 receipt and detects tamper", async () => {
+		const server = await startSseReplyServer({
+			reply: () =>
+				sseBody({
+					reasoningContent: "推理完成，答案为 B。",
+					content: 'FINAL_ANSWER: ["B"]',
+					splitContent: true,
+				}),
+		});
+		const questions = [makeRecoveryQuestion("single"), { ...makeRecoveryQuestion("single"), id: "v8-single-2" }];
+		const fixture = await makeV2Run({ questions, baseUrl: server.baseUrl });
+		const summary = await runTextBatch(fixture.store, { baseUrl: server.baseUrl, apiKey: null, concurrency: 2 });
+		expect(summary).toMatchObject({ planned: 2, completed: 2, pending: 0, valid: 2, anomalies: 0 });
+		expect(server.requests).toHaveLength(2);
+		for (const req of server.requests) {
+			expect(req.body.stream).toBe(true);
+			expect(req.body.tools).toBeUndefined();
+			expect(req.body.response_format).toBeUndefined();
+			const messages = req.body.messages as { role: string; content: string }[];
+			expect(messages[0].role).toBe("system");
+			expect(messages[0].content).not.toMatch(/FINAL_ANSWER|submit_answer|JSON/);
+			expect(messages[1].content).toContain("题目：");
+		}
+		const events = fixture.store.events;
+		const intents = events.filter((e): e is RequestIntentEvent => e.type === "request_intent");
+		const results = events.filter((e): e is RequestResultEvent => e.type === "request_result");
+		expect(intents).toHaveLength(2);
+		expect(results).toHaveLength(2);
+		expect(intents.every((e) => e.base_phase === "a_solve" && e.phase === "a_solve")).toBe(true);
+		expect(intents.every((e) => e.collection_stage === "A" && e.recovery_kind === "none")).toBe(true);
+		expect(results.every((e) => e.status === "response" && e.partial === false)).toBe(true);
+		expect(events.some((e) => e.type === "recovery_decision" && e.collection_stage === "D")).toBe(true);
+		expect(events.every((e) => typeof e.collection_stage === "string")).toBe(true);
+		expect(events.every((e) => typeof e.recovery_kind === "string")).toBe(true);
+		expect(JSON.stringify(events)).not.toContain("reinference");
+		const terminals = [...fixture.store.terminals.values()];
+		expect(terminals.every((t) => t.outcome === "valid" && t.recovery_kind === "deterministic")).toBe(true);
+		// Stream records are durably written incrementally.
+		for (const intent of intents) {
+			const streamPath = join(fixture.runDir, "streams", `${intent.attempt_id}.jsonl`);
+			expect((await readFile(streamPath, "utf8")).trim().split("\n").length).toBeGreaterThan(0);
+		}
+		await fixture.store.flush();
+		const receiptPath = join(fixture.root, "receipt-v2.json");
+		const sealStarted = await sealTextRun(fixture.runDir, { receiptPath });
+		expect(sealStarted.seal.seal_version).toBe("text-seal-v2");
+		expect("streams_sha256" in sealStarted.seal).toBe(true);
+		const receipt = JSON.parse(await readFile(receiptPath, "utf8")) as Record<string, unknown>;
+		expect(receipt.receipt_version).toBe("text-seal-receipt-v2");
+		const verified = await verifySealReceipt(receiptPath, fixture.runDir);
+		expect(verified.seal.seal_version).toBe("text-seal-v2");
+		await expect(verifyTextRunSeal(fixture.runDir)).resolves.toMatchObject({
+			seal: { seal_version: "text-seal-v2" },
+		});
+		// Tampering with the stream sidecar or events invalidates the v2 seal.
+		const streamFile = join(fixture.runDir, "streams", `${intents[0].attempt_id}.jsonl`);
+		const originalStream = await readFile(streamFile);
+		await appendFile(streamFile, '{"tamper":true}\n');
+		await expect(verifySealReceipt(receiptPath, fixture.runDir)).rejects.toThrow(/streams_sha256|seal/i);
+		await writeFile(streamFile, originalStream);
+		await expect(verifySealReceipt(receiptPath, fixture.runDir)).resolves.toBeTruthy();
+		const eventsPath = join(fixture.runDir, "events.jsonl");
+		const originalEvents = await readFile(eventsPath);
+		await appendFile(eventsPath, "\n");
+		await expect(verifySealReceipt(receiptPath, fixture.runDir)).rejects.toThrow();
+		await writeFile(eventsPath, originalEvents);
+	});
+
+	test("v2 resume does not resend saved attempts and remains idempotent after completion", async () => {
+		const server = await startSseReplyServer({
+			reply: () => sseBody({ content: 'FINAL_ANSWER: ["B"]' }),
+		});
+		const questions = [makeRecoveryQuestion("single"), { ...makeRecoveryQuestion("single"), id: "v8-single-2" }];
+		const fixture = await makeV2Run({ questions, baseUrl: server.baseUrl });
+		const firstTerminal = await runQuestionV2(questions[0], fixture.store, {
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(firstTerminal.outcome).toBe("valid");
+		expect(server.requests).toHaveLength(1);
+		await fixture.store.flush();
+		const reopened = await RunStore.open(fixture.runDir, { repairTail: true });
+		const summary = await runTextBatch(reopened, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(summary).toMatchObject({ planned: 2, completed: 2, valid: 2, anomalies: 0 });
+		expect(server.requests).toHaveLength(2);
+		const eventsAfter = await readFile(join(fixture.runDir, "events.jsonl"), "utf8");
+		const terminalsAfter = await readFile(join(fixture.runDir, "terminals.json"), "utf8");
+		const reopenedAgain = await RunStore.open(fixture.runDir, { repairTail: true });
+		const again = await runTextBatch(reopenedAgain, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 });
+		expect(again.completed).toBe(2);
+		expect(server.requests).toHaveLength(2);
+		expect(await readFile(join(fixture.runDir, "events.jsonl"), "utf8")).toBe(eventsAfter);
+		expect(await readFile(join(fixture.runDir, "terminals.json"), "utf8")).toBe(terminalsAfter);
+	});
+});
+
+describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial timeout", () => {
+	test("legal fill B transcription is accepted by V and frozen request settings are present", async () => {
+		const server = await startSseReplyServer({
+			reply: (_body, index) =>
+				index === 0
+					? sseBody({ content: "先分别计算两个空。\n第一项为 30。\n第二项为 42。\n最终两个空分别是 30 和 42。" })
+					: sseBody({ content: '{"answers":["30","42"]}' }),
+		});
+		const q: BlindQuestion = {
+			...fillQuestion("v2-pb-fill"),
+			question: "计算：第一个空是 ______，第二个空是 ______。",
+			choices: {},
+		};
+		const fixture = await makeV2Run({ questions: [q], baseUrl: server.baseUrl });
+		const terminal = await runQuestionV2(q, fixture.store, {
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(terminal).toMatchObject({
+			outcome: "valid",
+			prediction: ["30", "42"],
+			source: "v2_phase_b_verified",
+			stage: "V",
+			recovery_kind: "constrained_submit",
+			attempts_used: 2,
+		});
+		expect(server.requests).toHaveLength(2);
+		const phaseB = server.requests[1].body;
+		expect(phaseB).toMatchObject({
+			stream: true,
+			temperature: 0,
+			top_p: 1,
+			top_k: 1,
+			min_p: 0,
+			presence_penalty: 0,
+			max_tokens: 128,
+			chat_template_kwargs: { enable_thinking: false },
+		});
+		expect(phaseB.tools).toBeUndefined();
+		expect(phaseB.response_format).toMatchObject({ type: "json_schema" });
+		const messages = phaseB.messages as { role: string; content: string }[];
+		expect(messages[0].content).toBe(PHASE_B_SYSTEM);
+		expect(messages[1].content).toContain("阶段A已生成并持久化的原答记录（user_summary）");
+		expect(messages[1].content).toContain("最终两个空分别是 30 和 42。");
+		expect(messages[1].content).not.toContain("题目：计算");
+		const events = fixture.store.events;
+		expect(events.some((e) => e.type === "recovery_decision" && e.collection_stage === "B")).toBe(true);
+		expect(events.some((e) => e.type === "recovery_decision" && e.collection_stage === "V")).toBe(true);
+		expect(intentStages(fixture)).toEqual(["A", "B"]);
+	});
+
+	test("B UNDETERMINED keeps A anomaly; V rejects guessed values; B disabled never sends B", async () => {
+		const undeterminedServer = await startSseReplyServer({
+			reply: (_body, index) =>
+				index === 0
+					? sseBody({ content: "先分别计算两个空。\n第一项为 30。\n第二项为 42。\n最终两个空分别是 30 和 42。" })
+					: sseBody({ content: '{"answers":["UNDETERMINED"]}' }),
+		});
+		const q: BlindQuestion = {
+			...fillQuestion("v2-pb-undet"),
+			question: "计算：第一个空是 ______，第二个空是 ______。",
+			choices: {},
+		};
+		const undetFixture = await makeV2Run({ questions: [q], baseUrl: undeterminedServer.baseUrl });
+		const undetTerminal = await runQuestionV2(q, undetFixture.store, {
+			baseUrl: undeterminedServer.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(undetTerminal).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "parse_error",
+			source: "v2_phase_b_undetermined",
+			attempts_used: 2,
+		});
+		expect(undeterminedServer.requests).toHaveLength(2);
+
+		const guessServer = await startSseReplyServer({
+			reply: (_body, index) =>
+				index === 0
+					? sseBody({ content: "先分别计算两个空。\n第一项为 30。\n第二项为 42。\n最终两个空分别是 30 和 42。" })
+					: sseBody({ content: '{"answers":["30","43"]}' }),
+		});
+		const guessFixture = await makeV2Run({ questions: [q], baseUrl: guessServer.baseUrl });
+		const guessTerminal = await runQuestionV2(q, guessFixture.store, {
+			baseUrl: guessServer.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(guessTerminal).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "parse_error",
+			source: "v2_phase_b_v_rejected",
+			stage: "V",
+			attempts_used: 2,
+		});
+		expect(
+			guessFixture.store.events.some(
+				(e) => e.type === "recovery_decision" && e.action === "verify_phase_b" && e.outcome === "rejected",
+			),
+		).toBe(true);
+
+		const disabledServer = await startSseReplyServer({
+			reply: () =>
+				sseBody({ content: "先分别计算两个空。\n第一项为 30。\n第二项为 42。\n最终两个空分别是 30 和 42。" }),
+		});
+		const disabledFixture = await makeV2Run({
+			questions: [q],
+			baseUrl: disabledServer.baseUrl,
+			phaseBEnabled: false,
+		});
+		const disabledTerminal = await runQuestionV2(q, disabledFixture.store, {
+			baseUrl: disabledServer.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(disabledTerminal).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "parse_error",
+			source: "v2_d_needs_reformat",
+			attempts_used: 1,
+		});
+		expect(disabledServer.requests).toHaveLength(1);
+		expect(intentStages(disabledFixture)).toEqual(["A"]);
+	});
+
+	test("truncated A never triggers B and High reasoning conclusion can lock deterministically", async () => {
+		const truncatedServer = await startSseReplyServer({
+			reply: () => sseBody({ content: "推导到一半，还没得到最终结果", finishReason: "length" }),
+		});
+		const q: BlindQuestion = {
+			...fillQuestion("v2-trunc"),
+			question: "计算：第一个空是 ______，第二个空是 ______。",
+			choices: {},
+		};
+		const truncatedFixture = await makeV2Run({ questions: [q], baseUrl: truncatedServer.baseUrl });
+		const truncatedTerminal = await runQuestionV2(q, truncatedFixture.store, {
+			baseUrl: truncatedServer.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(truncatedTerminal).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "parse_error",
+			source: "v2_d_truncated",
+			attempts_used: 1,
+		});
+		expect(truncatedServer.requests).toHaveLength(1);
+		expect(intentStages(truncatedFixture)).toEqual(["A"]);
+
+		const reasoningServer = await startSseReplyServer({
+			reply: () =>
+				sseBody({
+					reasoningContent:
+						"逐步推理：条件指出①③正确。\n\nTherefore, B is the correct answer.\n\nWait, check format only. Call submit_answer at the end.",
+					content: "",
+				}),
+		});
+		const reasoningQ = makeRecoveryQuestion("single");
+		const reasoningFixture = await makeV2Run({
+			questions: [reasoningQ],
+			baseUrl: reasoningServer.baseUrl,
+			thinking: "high",
+		});
+		const reasoningTerminal = await runQuestionV2(reasoningQ, reasoningFixture.store, {
+			baseUrl: reasoningServer.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(reasoningTerminal).toMatchObject({
+			outcome: "valid",
+			prediction: ["B"],
+			source: "v8_reasoning_conclusion",
+			stage: "D",
+			attempts_used: 1,
+		});
+		const events = reasoningFixture.store.events;
+		const decision = events.find((e) => e.type === "recovery_decision" && e.stage === "D");
+		expect(decision).toMatchObject({ stage: "D", collection_stage: "D" });
+		const detail = (decision as { detail?: { channel?: string } }).detail;
+		expect(detail?.channel).toBe("reasoning_conclusion");
+		expect(serverBody(reasoningServer)).toMatchObject({
+			stream: true,
+			chat_template_kwargs: { enable_thinking: true },
+		});
+	});
+
+	test("stream idle timeout retains partial text and records request_failed without B or R3", async () => {
+		const server = await startStreamingServer(async ({ res }) => {
+			res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+			res.write(sse(completionChunk({ role: "assistant", reasoning_content: "尚未得到最终结论，仅部分推理。" })));
+			await delay(1000);
+			if (!res.writableEnded) res.end();
+		});
+		const q = makeRecoveryQuestion("single");
+		const fixture = await makeV2Run({
+			questions: [q],
+			baseUrl: server.baseUrl,
+			idleTimeoutMs: 160,
+			timeoutMs: 2000,
+		});
+		const terminal = await runQuestionV2(q, fixture.store, {
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(terminal).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "request_failed",
+			source: "v2_stream_partial_interrupted",
+			attempts_used: 1,
+		});
+		expect(server.requests).toHaveLength(1);
+		const result = fixture.store.events.find((e): e is RequestResultEvent => e.type === "request_result");
+		expect(result).toBeDefined();
+		expect(result?.partial).toBe(true);
+		expect(result?.response?.reasoningContent).toContain("尚未得到最终结论");
+		expect((result?.stream_meta as { idle_timed_out?: boolean } | undefined)?.idle_timed_out).toBe(true);
+		expect(fixture.store.events.some((e) => e.type === "recovery_decision" && e.stage === "B")).toBe(false);
+		expect(fixture.store.events.some((e) => e.type === "recovery_decision" && e.stage === "R3")).toBe(false);
+	});
+});
+
+function intentStages(fixture: Awaited<ReturnType<typeof makeV2Run>>): string[] {
+	return fixture.store.events
+		.filter((e): e is RequestIntentEvent => e.type === "request_intent")
+		.map((e) => String(e.collection_stage));
+}
+
+function serverBody(server: { readonly requests: Captured[] }): Record<string, unknown> {
+	return server.requests[0]?.body ?? {};
+}
+
+describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
+	test("CLI text-run selects v2 protocol with --collection-protocol and seals with v2 receipt", async () => {
+		const server = await startSseReplyServer({
+			reply: () => sseBody({ content: 'FINAL_ANSWER: ["B"]' }),
+		});
+		const root = await mkdtemp(join(tmpdir(), "edubench-v2-cli-"));
+		cleanup.push(() => rm(root, { recursive: true, force: true }));
+		const question = makeRecoveryQuestion("single");
+		const blindPath = join(root, "blind.json");
+		await writeFile(blindPath, JSON.stringify([question]));
+		const outputDir = join(root, "runs");
+		const code = await runTextCommand("text-run", [
+			"--no-shuffle",
+			"--blind",
+			blindPath,
+			"--split",
+			"dev",
+			"--model",
+			"test-model",
+			"--model-version",
+			"test-v1",
+			"--dataset-version",
+			"blind-v2-cli",
+			"--base-url",
+			server.baseUrl,
+			"--thinking",
+			"off",
+			"--collection-protocol",
+			"text-collect-v2",
+			"--idle-timeout-ms",
+			"1000",
+			"--disable-phase-b",
+			"--concurrency",
+			"1",
+			"--max-tokens",
+			"512",
+			"--timeout-ms",
+			"5000",
+			"--retry-backoff-ms",
+			"0",
+			"--output-dir",
+			outputDir,
+		]);
+		expect(code, "text-run CLI exit").toBe(0);
+		const entries = await readdir(outputDir);
+		expect(entries).toHaveLength(1);
+		const runDir = join(outputDir, entries[0]);
+		const protocol = JSON.parse(await readFile(join(runDir, "protocol.json"), "utf8")) as Record<string, unknown>;
+		expect(protocol).toMatchObject({
+			run_protocol_version: "text-run-v3",
+			prompt_version: "text-free-v1",
+			recovery_version: "text-recover-v8",
+			collection_protocol: "text-collect-v2",
+			event_version: "text-stream-v1",
+			phase_b_enabled: false,
+			idle_timeout_ms: 1000,
+		});
+		const receiptPath = join(root, "cli-receipt.json");
+		expect(await runTextCommand("seal-run", ["--run-dir", runDir, "--receipt-out", receiptPath])).toBe(0);
+		const receipt = JSON.parse(await readFile(receiptPath, "utf8")) as Record<string, unknown>;
+		expect(receipt.receipt_version).toBe("text-seal-receipt-v2");
+	});
+
+	test("E2 comparison accepts v1 vs v2 Prediction documents and reports config diff while enforcing shared bindings", async () => {
+		const root = await mkdtemp(join(tmpdir(), "edubench-v2-compare-"));
+		cleanup.push(() => rm(root, { recursive: true, force: true }));
+		const questions = [
+			{ ...makeRecoveryQuestion("single"), id: "cmp-1" },
+			{ ...makeRecoveryQuestion("single"), id: "cmp-2" },
+		];
+		const blindPath = join(root, "blind.json");
+		await writeFile(blindPath, JSON.stringify(questions));
+		const blind = parseBlindDataset(JSON.stringify(questions), { split: "dev" });
+		const goldPath = join(root, "gold.json");
+		await writeFile(goldPath, goldText(questions.map((q) => goldRecord(q, ["B"]))));
+		// v1 non-streaming server.
+		const v1Server = await startMockServer(() => ({
+			status: 200,
+			body: completionOf({ content: 'FINAL_ANSWER: ["B"]' }),
+		}));
+		cleanup.push(() => v1Server.close());
+		const v1Protocol = buildProtocol({
+			runId: "20261219T000000Z-cmpv1",
+			split: "dev",
+			modelId: "test-model",
+			modelVersion: "test-v1",
+			datasetVersion: "blind-v2-test",
+			datasetSha256: blind.sha256,
+			datasetCount: blind.questions.length,
+			thinking: "off",
+			decoding: {
+				temperature: 0.2,
+				top_p: 0.95,
+				top_k: 40,
+				min_p: 0.05,
+				presence_penalty: 0,
+				max_tokens: 512,
+				seed_mode: "sha256-id-v1",
+			},
+			concurrency: 1,
+			backendBuild: null,
+			baseUrl: v1Server.baseUrl,
+			retryBackoffMs: 0,
+			timeoutMs: 5000,
+			codeCommit: null,
+		});
+		const v1RunDir = await createTextRun({
+			outputRoot: join(root, "v1"),
+			protocol: v1Protocol,
+			blind,
+		});
+		const v1Store = await RunStore.open(v1RunDir, { repairTail: true });
+		await runTextBatch(v1Store, { baseUrl: v1Server.baseUrl, apiKey: null, concurrency: 1 });
+		await v1Store.flush();
+		// v2 streaming server.
+		const v2Server = await startSseReplyServer({
+			reply: () => sseBody({ content: 'FINAL_ANSWER: ["B"]' }),
+		});
+		const v2ProtocolValue = v2Protocol({
+			baseUrl: v2Server.baseUrl,
+			blindSha: blind.sha256,
+			count: blind.questions.length,
+			runId: "20261219T000000Z-cmpv2",
+		});
+		const v2RunDir = await createTextRun({
+			outputRoot: join(root, "v2"),
+			protocol: v2ProtocolValue,
+			blind,
+		});
+		const v2Store = await RunStore.open(v2RunDir, { repairTail: true });
+		await runTextBatch(v2Store, { baseUrl: v2Server.baseUrl, apiKey: null, concurrency: 1 });
+		await v2Store.flush();
+		const v1Scored = await scoreTextRun({
+			runDir: v1RunDir,
+			goldPath,
+			outDir: join(root, "v1-pred"),
+		});
+		const v2Scored = await scoreTextRun({
+			runDir: v2RunDir,
+			goldPath,
+			outDir: join(root, "v2-pred"),
+		});
+		const comparison = await comparePredictionFiles({
+			basePath: v1Scored.predictionsPath,
+			targetPath: v2Scored.predictionsPath,
+			blindPath,
+			experiment: "E2",
+		});
+		expect(comparison.experiment).toBe("E2");
+		expect(comparison.config_diff).toMatchObject({
+			different_protocol_hash: true,
+			different_prompt_version: true,
+			different_recovery_version: true,
+			base_prompt_version: "text-prompt-v3",
+			target_prompt_version: "text-free-v1",
+			base_recovery_version: "text-recover-v7",
+			target_recovery_version: "text-recover-v8",
+		});
+		expect(comparison.common_size).toBe(2);
+		expect(comparison.delta.direction).toBe("target_minus_base");
+		const compareOut = join(root, "compare-e2.json");
+		expect(
+			await runTextCommand("compare-predictions", [
+				"--base",
+				v1Scored.predictionsPath,
+				"--target",
+				v2Scored.predictionsPath,
+				"--blind",
+				blindPath,
+				"--experiment",
+				"E2",
+				"--out",
+				compareOut,
+			]),
+		).toBe(0);
+		const cliComparison = JSON.parse(await readFile(compareOut, "utf8")) as {
+			experiment?: string;
+			config_diff?: { different_protocol_hash?: boolean };
+		};
+		expect(cliComparison.experiment).toBe("E2");
+		expect(cliComparison.config_diff?.different_protocol_hash).toBe(true);
+		await expect(
+			comparePredictionFiles({
+				basePath: v1Scored.predictionsPath,
+				targetPath: v2Scored.predictionsPath,
+				blindPath,
+				experiment: "E3",
+			}),
+		).rejects.toThrow(/E2/);
+	});
+});

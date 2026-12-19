@@ -300,6 +300,9 @@ async function textRun(args: string[]): Promise<number> {
 			"min-p": stringOption,
 			"presence-penalty": stringOption,
 			"timeout-ms": stringOption,
+			"idle-timeout-ms": stringOption,
+			"collection-protocol": stringOption,
+			"disable-phase-b": booleanOption,
 			"retry-backoff-ms": stringOption,
 			"backend-build": stringOption,
 			"api-key-env": stringOption,
@@ -369,6 +372,29 @@ async function textRun(args: string[]): Promise<number> {
 				: saved.protocol.timeout_ms;
 		if (timeoutMs !== saved.protocol.timeout_ms)
 			throw new Error("--timeout-ms does not match the saved run protocol");
+		const savedV2 = saved.protocol.run_protocol_version === "text-run-v3";
+		if (values["collection-protocol"] !== undefined) {
+			const requested = values["collection-protocol"] as string;
+			if (requested !== "text-collect-v2" && requested !== "text-collect-v1") {
+				throw new Error("--collection-protocol must be text-collect-v2 (or text-collect-v1 for legacy runs)");
+			}
+			if ((requested === "text-collect-v2") !== savedV2) {
+				throw new Error("--collection-protocol does not match the saved run protocol");
+			}
+		}
+		if (values["disable-phase-b"] === true) {
+			if (!savedV2) throw new Error("--disable-phase-b requires a text-collect-v2 run");
+			if (saved.protocol.phase_b_enabled === true) {
+				throw new Error("--disable-phase-b does not match the saved run protocol");
+			}
+		}
+		if (values["idle-timeout-ms"] !== undefined) {
+			if (!savedV2) throw new Error("--idle-timeout-ms requires a text-collect-v2 run");
+			const requestedIdle = parseIntegerOption(values["idle-timeout-ms"] as string, "idle-timeout-ms", 1);
+			if (requestedIdle !== saved.protocol.idle_timeout_ms) {
+				throw new Error("--idle-timeout-ms does not match the saved run protocol");
+			}
+		}
 		const backoffMs =
 			values["retry-backoff-ms"] !== undefined
 				? parseIntegerOption(values["retry-backoff-ms"] as string, "retry-backoff-ms", 0)
@@ -498,6 +524,27 @@ async function textRun(args: string[]): Promise<number> {
 			: 200;
 	const concurrency = parseIntegerOption((concurrencyRaw as string | undefined) ?? "1", "concurrency", 1);
 	const backendBuild = (values["backend-build"] as string | undefined) ?? null;
+	const collectionProtocolRaw = values["collection-protocol"] as string | undefined;
+	if (
+		collectionProtocolRaw !== undefined &&
+		collectionProtocolRaw !== "text-collect-v2" &&
+		collectionProtocolRaw !== "text-collect-v1"
+	) {
+		throw new Error("--collection-protocol must be text-collect-v2 (or text-collect-v1 for legacy runs)");
+	}
+	const useV2 = collectionProtocolRaw === "text-collect-v2";
+	if (!useV2 && (values["disable-phase-b"] === true || values["idle-timeout-ms"] !== undefined)) {
+		throw new Error("--disable-phase-b and --idle-timeout-ms require --collection-protocol text-collect-v2");
+	}
+	const idleTimeoutMs = useV2
+		? values["idle-timeout-ms"] !== undefined
+			? parseIntegerOption(values["idle-timeout-ms"] as string, "idle-timeout-ms", 1)
+			: 15_000
+		: undefined;
+	if (useV2 && idleTimeoutMs !== undefined && idleTimeoutMs > timeoutMs) {
+		throw new Error("--idle-timeout-ms cannot exceed --timeout-ms");
+	}
+	const phaseBEnabled = useV2 && values["disable-phase-b"] !== true;
 	const blind = await loadBlindDataset(blindPath, { split });
 	const expectedSha = values["expected-dataset-sha256"] as string | undefined;
 	if (expectedSha !== undefined) {
@@ -556,6 +603,14 @@ async function textRun(args: string[]): Promise<number> {
 		modelSha256,
 		chatTemplateSha256: propsFp.chatTemplateSha256,
 		serverPropsSha256: propsFp.serverPropsSha256,
+		...(useV2
+			? {
+					collectionProtocol: "text-collect-v2" as const,
+					phaseBEnabled,
+					phaseBMaxTokens: 128,
+					idleTimeoutMs: idleTimeoutMs ?? 15_000,
+				}
+			: {}),
 	});
 	const outputRoot = resolve(
 		(values["output-dir"] as string | undefined) ?? (values["output-root"] as string | undefined) ?? "text-runs",
@@ -621,6 +676,7 @@ async function comparePredictions(args: string[]): Promise<number> {
 			"target-audit": stringOption,
 			out: stringOption,
 			"scoring-config": stringOption,
+			experiment: stringOption,
 		},
 	});
 	const scoringConfig =
@@ -628,6 +684,10 @@ async function comparePredictions(args: string[]): Promise<number> {
 			? await readJsonInput(values["scoring-config"] as string, "scoring-config")
 			: DEFAULT_SCORING_CONFIG;
 	resolveScoringConfig(scoringConfig);
+	const experiment = values.experiment as string | undefined;
+	if (experiment !== undefined && experiment !== "E2") {
+		throw new Error("--experiment must be E2 (cross-protocol comparison)");
+	}
 	const comparison = await comparePredictionFiles({
 		basePath: resolve(required(values.base as string | undefined, "base")),
 		targetPath: resolve(required(values.target as string | undefined, "target")),
@@ -635,6 +695,7 @@ async function comparePredictions(args: string[]): Promise<number> {
 		baseAuditPath: values["base-audit"] !== undefined ? resolve(values["base-audit"] as string) : undefined,
 		targetAuditPath: values["target-audit"] !== undefined ? resolve(values["target-audit"] as string) : undefined,
 		scoringConfig,
+		experiment,
 	});
 	process.stdout.write(`${formatComparisonMarkdown(comparison)}\n`);
 	if (values.out !== undefined) {

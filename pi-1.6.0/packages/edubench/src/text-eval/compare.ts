@@ -45,12 +45,31 @@ export type RunComparisonSide = {
 	readonly model_version: string;
 	readonly run_id: string;
 	readonly thinking: string;
+	readonly protocol_version: string;
+	readonly protocol_hash: string;
+	readonly prompt_version: string;
+	readonly recovery_version: string | null;
 	readonly expected: number;
 	readonly valid: number;
 	readonly missing: number;
 	readonly valid_not_in_common: number;
 	readonly full: PredictionSummary;
 	readonly common: CommonMetrics;
+};
+
+export type ComparisonConfigDiff = {
+	readonly base_protocol_version: string;
+	readonly target_protocol_version: string;
+	readonly base_protocol_hash: string;
+	readonly target_protocol_hash: string;
+	readonly base_prompt_version: string;
+	readonly target_prompt_version: string;
+	readonly base_recovery_version: string | null;
+	readonly target_recovery_version: string | null;
+	readonly different_protocol_version: boolean;
+	readonly different_protocol_hash: boolean;
+	readonly different_prompt_version: boolean;
+	readonly different_recovery_version: boolean;
 };
 
 export type ScoringAuditBinding = {
@@ -87,6 +106,8 @@ export type PredictionComparison = {
 		readonly by_type_pp: Readonly<Record<TextQuestionType, number | null>>;
 	};
 	readonly audit_binding: ScoringAuditBinding | null;
+	readonly experiment?: string;
+	readonly config_diff?: ComparisonConfigDiff;
 };
 
 function commonMetrics(
@@ -150,7 +171,9 @@ export function comparePredictionDocuments(
 	targetRaw: unknown,
 	blind: BlindDataset,
 	scoring: ResolvedScoringConfig = resolveScoringConfig(DEFAULT_SCORING_CONFIG),
+	options?: { readonly allowCrossProtocol?: boolean },
 ): PredictionComparison {
+	const allowCrossProtocol = options?.allowCrossProtocol === true;
 	const base = validatePredictionsStructure(baseRaw, blind, scoring);
 	const target = validatePredictionsStructure(targetRaw, blind, scoring);
 	for (const doc of [base, target]) {
@@ -164,7 +187,7 @@ export function comparePredictionDocuments(
 			throw new ComparisonError("Predictions dataset fingerprint mismatch");
 	}
 	if (base.split !== target.split) throw new ComparisonError("Cannot compare predictions from different splits");
-	if (base.config.protocol_version !== target.config.protocol_version) {
+	if (!allowCrossProtocol && base.config.protocol_version !== target.config.protocol_version) {
 		throw new ComparisonError("Cannot compare predictions with different protocol_version");
 	}
 	if (base.config.dataset_version !== target.config.dataset_version) {
@@ -198,6 +221,13 @@ export function comparePredictionDocuments(
 			model_version: doc.model_version,
 			run_id: doc.run_id,
 			thinking: doc.config.thinking,
+			protocol_version: doc.config.protocol_version,
+			protocol_hash: typeof doc.config.protocol_hash === "string" ? doc.config.protocol_hash : "",
+			prompt_version: doc.config.prompt_version,
+			recovery_version:
+				typeof (doc.config as unknown as Record<string, unknown>).recovery_version === "string"
+					? ((doc.config as unknown as Record<string, unknown>).recovery_version as string)
+					: null,
 			expected,
 			valid,
 			missing: expected - valid,
@@ -386,6 +416,7 @@ export async function comparePredictionFiles(input: {
 	readonly baseAuditPath?: string;
 	readonly targetAuditPath?: string;
 	readonly scoringConfig?: unknown;
+	readonly experiment?: string;
 }): Promise<PredictionComparison> {
 	const scoring = resolveScoringConfig(input.scoringConfig ?? DEFAULT_SCORING_CONFIG);
 	const baseBytes = await readFile(input.basePath);
@@ -432,12 +463,41 @@ export async function comparePredictionFiles(input: {
 	if (baseAudit.audit.scoring_config_sha256 !== targetAudit.audit.scoring_config_sha256) {
 		throw new ComparisonError("Cannot compare Predictions with different audit scoring config hashes");
 	}
-	if (baseAudit.audit.protocol_version !== targetAudit.audit.protocol_version) {
+	if (baseAudit.audit.protocol_version !== targetAudit.audit.protocol_version && input.experiment !== "E2") {
 		throw new ComparisonError("Cannot compare Predictions with different audit protocol versions");
 	}
-	const comparison = comparePredictionDocuments(baseRaw, targetRaw, blind, scoring);
+	if (input.experiment !== undefined && input.experiment !== "E2") {
+		throw new ComparisonError("Unsupported --experiment; only E2 cross-protocol comparison is defined");
+	}
+	const allowCrossProtocol = input.experiment === "E2";
+	const comparison = comparePredictionDocuments(baseRaw, targetRaw, blind, scoring, { allowCrossProtocol });
+	const baseConfig = isPlainObject(baseRaw) && isPlainObject(baseRaw.config) ? baseRaw.config : {};
+	const targetConfig = isPlainObject(targetRaw) && isPlainObject(targetRaw.config) ? targetRaw.config : {};
+	const baseRecovery = typeof baseConfig.recovery_version === "string" ? baseConfig.recovery_version : null;
+	const targetRecovery = typeof targetConfig.recovery_version === "string" ? targetConfig.recovery_version : null;
+	const baseProtocolHash = typeof baseConfig.protocol_hash === "string" ? baseConfig.protocol_hash : "";
+	const targetProtocolHash = typeof targetConfig.protocol_hash === "string" ? targetConfig.protocol_hash : "";
+	const baseProtocolVersion = typeof baseConfig.protocol_version === "string" ? baseConfig.protocol_version : "";
+	const targetProtocolVersion = typeof targetConfig.protocol_version === "string" ? targetConfig.protocol_version : "";
+	const basePromptVersion = typeof baseConfig.prompt_version === "string" ? baseConfig.prompt_version : "";
+	const targetPromptVersion = typeof targetConfig.prompt_version === "string" ? targetConfig.prompt_version : "";
+	const configDiff: ComparisonConfigDiff = {
+		base_protocol_version: baseProtocolVersion,
+		target_protocol_version: targetProtocolVersion,
+		base_protocol_hash: baseProtocolHash,
+		target_protocol_hash: targetProtocolHash,
+		base_prompt_version: basePromptVersion,
+		target_prompt_version: targetPromptVersion,
+		base_recovery_version: baseRecovery,
+		target_recovery_version: targetRecovery,
+		different_protocol_version: baseProtocolVersion !== targetProtocolVersion,
+		different_protocol_hash: baseProtocolHash !== targetProtocolHash,
+		different_prompt_version: basePromptVersion !== targetPromptVersion,
+		different_recovery_version: baseRecovery !== targetRecovery,
+	};
 	return {
 		...comparison,
+		...(input.experiment === undefined ? {} : { experiment: input.experiment, config_diff: configDiff }),
 		audit_binding: {
 			base_audit_sha256: baseAudit.auditSha256,
 			target_audit_sha256: targetAudit.auditSha256,
@@ -499,6 +559,18 @@ export function formatComparisonMarkdown(result: PredictionComparison): string {
 		"",
 		`Delta (${result.delta.label}, target minus base): overall ${formatPp(result.delta.accuracy_pp)}, macro ${formatPp(result.delta.macro_by_type_pp)}.`,
 	);
+	if (result.experiment || result.config_diff) {
+		const diff = result.config_diff;
+		lines.push(
+			"",
+			`Experiment: ${result.experiment ?? "(unspecified)"} cross-protocol comparison (same blind/order/split/scoring/gold only; runs not mixed).`,
+		);
+		if (diff) {
+			lines.push(
+				`Config diff: protocol_version=${diff.base_protocol_version} -> ${diff.target_protocol_version} (${diff.different_protocol_version ? "changed" : "same"}), protocol_hash=${diff.base_protocol_hash.slice(0, 12)}... -> ${diff.target_protocol_hash.slice(0, 12)}... (${diff.different_protocol_hash ? "changed" : "same"}), prompt=${diff.base_prompt_version} -> ${diff.target_prompt_version}, recovery=${diff.base_recovery_version ?? "null"} -> ${diff.target_recovery_version ?? "null"}.`,
+			);
+		}
+	}
 	if (result.audit_binding) {
 		lines.push(
 			`Audit binding: gold=${result.audit_binding.gold_sha256.slice(0, 12)}..., base_audit=${result.audit_binding.base_audit_sha256.slice(0, 12)}..., target_audit=${result.audit_binding.target_audit_sha256.slice(0, 12)}..., base_predictions=${result.audit_binding.base_predictions_sha256.slice(0, 12)}..., target_predictions=${result.audit_binding.target_predictions_sha256.slice(0, 12)}..., base_protocol=${result.audit_binding.base_protocol_hash.slice(0, 12)}..., target_protocol=${result.audit_binding.target_protocol_hash.slice(0, 12)}..., base_seal=${result.audit_binding.base_seal_sha256?.slice(0, 12) ?? "null"}, target_seal=${result.audit_binding.target_seal_sha256?.slice(0, 12) ?? "null"}`,

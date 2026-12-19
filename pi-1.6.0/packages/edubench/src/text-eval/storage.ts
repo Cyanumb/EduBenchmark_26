@@ -2,8 +2,8 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, createReadStream, existsSync } from "node:fs";
-import { mkdir, readFile, rename, rm, truncate, writeFile } from "node:fs/promises";
+import { appendFileSync, createReadStream, existsSync, mkdirSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, rm, truncate, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import lockfile from "proper-lockfile";
@@ -32,6 +32,24 @@ import {
 	SYSTEM_PROMPTS_INITIAL,
 	SYSTEM_PROMPTS_REINFERENCE,
 } from "./prompts.ts";
+import {
+	buildAPromptMessages,
+	buildV2ARequestBody,
+	buildV2BRequestBody,
+	COLLECTION_PROTOCOL_V2,
+	EVENT_VERSION_V2,
+	IDLE_TIMEOUT_DEFAULT_MS,
+	isV2Protocol,
+	PHASE_B_MAX_TOKENS_CAP,
+	PHASE_B_SYSTEM,
+	PROMPT_VERSION_V2,
+	phaseBBudget,
+	promptFingerprintV2,
+	protocolPromptFieldsV2,
+	RECOVERY_VERSION_V2,
+	RUN_PROTOCOL_VERSION_V2,
+	typeLabelV2,
+} from "./prompts-v2.ts";
 import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
@@ -84,6 +102,10 @@ export type BuildProtocolInput = {
 	readonly modelSha256?: string | null;
 	readonly chatTemplateSha256?: string | null;
 	readonly serverPropsSha256?: string | null;
+	readonly collectionProtocol?: "text-collect-v2";
+	readonly phaseBEnabled?: boolean;
+	readonly phaseBMaxTokens?: number;
+	readonly idleTimeoutMs?: number;
 };
 
 export function generateRunId(now: Date = new Date()): string {
@@ -101,8 +123,18 @@ export function buildProtocol(input: BuildProtocolInput): TextProtocol {
 	// Runtime JS callers from older build scripts may omit presence_penalty; defaults to 0 here while
 	// validateProtocol always requires the explicit numeric field in persisted protocol.json files.
 	const decoding: DecodingConfig = { ...input.decoding, presence_penalty: input.decoding.presence_penalty ?? 0 };
+	const v2 = input.collectionProtocol === COLLECTION_PROTOCOL_V2;
+	const promptFields = v2 ? protocolPromptFieldsV2() : protocolPromptFields();
+	const v2Extra = v2
+		? {
+				phase_b_enabled: input.phaseBEnabled ?? true,
+				phase_b_max_tokens: input.phaseBMaxTokens ?? PHASE_B_MAX_TOKENS_CAP,
+				idle_timeout_ms: input.idleTimeoutMs ?? IDLE_TIMEOUT_DEFAULT_MS,
+			}
+		: {};
 	const immutable: ImmutableProtocolFields = {
-		...protocolPromptFields(),
+		...promptFields,
+		...v2Extra,
 		run_id: input.runId,
 		split: input.split,
 		model_id: input.modelId,
@@ -131,7 +163,7 @@ export function buildProtocol(input: BuildProtocolInput): TextProtocol {
 }
 
 function immutableFields(protocol: TextProtocol): ImmutableProtocolFields {
-	return {
+	const base: ImmutableProtocolFields = {
 		protocol_version: protocol.protocol_version,
 		run_protocol_version: protocol.run_protocol_version,
 		run_id: protocol.run_id,
@@ -157,6 +189,15 @@ function immutableFields(protocol: TextProtocol): ImmutableProtocolFields {
 		model_sha256: protocol.model_sha256,
 		chat_template_sha256: protocol.chat_template_sha256,
 		server_props_sha256: protocol.server_props_sha256,
+	};
+	if (!isV2Protocol(protocol)) return base;
+	return {
+		...base,
+		collection_protocol: protocol.collection_protocol,
+		event_version: protocol.event_version,
+		phase_b_enabled: protocol.phase_b_enabled,
+		phase_b_max_tokens: protocol.phase_b_max_tokens,
+		idle_timeout_ms: protocol.idle_timeout_ms,
 	};
 }
 
@@ -207,7 +248,21 @@ export function validateProtocol(value: unknown): TextProtocol {
 		if (!(key in value)) throw new StorageError(`protocol.json missing field "${key}"`);
 	}
 	if (value.protocol_version !== PREDICTIONS_PROTOCOL_VERSION) throw new StorageError("Unsupported protocol_version");
-	if (value.run_protocol_version !== RUN_PROTOCOL_VERSION) throw new StorageError("Unsupported run_protocol_version");
+	if (value.run_protocol_version !== RUN_PROTOCOL_VERSION && value.run_protocol_version !== RUN_PROTOCOL_VERSION_V2) {
+		throw new StorageError("Unsupported run_protocol_version");
+	}
+	const protocolIsV2 = value.run_protocol_version === RUN_PROTOCOL_VERSION_V2;
+	if (protocolIsV2) {
+		for (const key of [
+			"collection_protocol",
+			"event_version",
+			"phase_b_enabled",
+			"phase_b_max_tokens",
+			"idle_timeout_ms",
+		] as const) {
+			if (!(key in value)) throw new StorageError(`protocol.json missing field "${key}"`);
+		}
+	}
 	if (typeof value.run_id !== "string" || !RUN_ID_PATTERN.test(value.run_id)) throw new StorageError("Invalid run_id");
 	if (value.split !== "train" && value.split !== "dev" && value.split !== "test")
 		throw new StorageError("Invalid split");
@@ -226,21 +281,50 @@ export function validateProtocol(value: unknown): TextProtocol {
 		throw new StorageError("Invalid dataset_count");
 	}
 	if (value.thinking !== "off" && value.thinking !== "high") throw new StorageError("Invalid thinking mode");
-	if (value.prompt_version !== PROMPT_VERSION) throw new StorageError("Unsupported prompt_version");
-	if (typeof value.prompt_sha256 !== "string" || !SHA_PATTERN.test(value.prompt_sha256)) {
-		throw new StorageError("Invalid prompt_sha256");
+	if (protocolIsV2) {
+		if (value.prompt_version !== PROMPT_VERSION_V2) throw new StorageError("Unsupported prompt_version");
+		if (typeof value.prompt_sha256 !== "string" || !SHA_PATTERN.test(value.prompt_sha256)) {
+			throw new StorageError("Invalid prompt_sha256");
+		}
+		if (typeof value.tool_schema_sha256 !== "string" || !SHA_PATTERN.test(value.tool_schema_sha256)) {
+			throw new StorageError("Invalid tool_schema_sha256");
+		}
+		const currentV2 = promptFingerprintV2();
+		if (value.prompt_sha256 !== currentV2.promptSha256 || value.tool_schema_sha256 !== currentV2.toolSchemaSha256) {
+			throw new StorageError("Saved prompt or tool schema fingerprint does not match this build");
+		}
+		if (value.recovery_version !== RECOVERY_VERSION_V2) throw new StorageError("Unsupported recovery_version");
+		if (value.collection_protocol !== COLLECTION_PROTOCOL_V2)
+			throw new StorageError("Unsupported collection_protocol");
+		if (value.event_version !== EVENT_VERSION_V2) throw new StorageError("Unsupported event_version");
+		if (typeof value.phase_b_enabled !== "boolean") throw new StorageError("Invalid phase_b_enabled");
+		if (
+			!Number.isInteger(value.phase_b_max_tokens) ||
+			(value.phase_b_max_tokens as number) < 1 ||
+			(value.phase_b_max_tokens as number) > 128
+		) {
+			throw new StorageError("Invalid phase_b_max_tokens");
+		}
+		if (!Number.isInteger(value.idle_timeout_ms) || (value.idle_timeout_ms as number) <= 0) {
+			throw new StorageError("Invalid idle_timeout_ms");
+		}
+	} else {
+		if (value.prompt_version !== PROMPT_VERSION) throw new StorageError("Unsupported prompt_version");
+		if (typeof value.prompt_sha256 !== "string" || !SHA_PATTERN.test(value.prompt_sha256)) {
+			throw new StorageError("Invalid prompt_sha256");
+		}
+		if (typeof value.tool_schema_sha256 !== "string" || !SHA_PATTERN.test(value.tool_schema_sha256)) {
+			throw new StorageError("Invalid tool_schema_sha256");
+		}
+		const currentFingerprints = protocolPromptFields();
+		if (
+			value.prompt_sha256 !== currentFingerprints.prompt_sha256 ||
+			value.tool_schema_sha256 !== currentFingerprints.tool_schema_sha256
+		) {
+			throw new StorageError("Saved prompt or tool schema fingerprint does not match this build");
+		}
+		if (value.recovery_version !== RECOVERY_VERSION) throw new StorageError("Unsupported recovery_version");
 	}
-	if (typeof value.tool_schema_sha256 !== "string" || !SHA_PATTERN.test(value.tool_schema_sha256)) {
-		throw new StorageError("Invalid tool_schema_sha256");
-	}
-	const currentFingerprints = protocolPromptFields();
-	if (
-		value.prompt_sha256 !== currentFingerprints.prompt_sha256 ||
-		value.tool_schema_sha256 !== currentFingerprints.tool_schema_sha256
-	) {
-		throw new StorageError("Saved prompt or tool schema fingerprint does not match this build");
-	}
-	if (value.recovery_version !== RECOVERY_VERSION) throw new StorageError("Unsupported recovery_version");
 	if (value.max_requests_per_question !== MAX_REQUESTS_PER_QUESTION) {
 		throw new StorageError("Unsupported max_requests_per_question");
 	}
@@ -249,6 +333,9 @@ export function validateProtocol(value: unknown): TextProtocol {
 	}
 	if (!Number.isInteger(value.timeout_ms) || (value.timeout_ms as number) <= 0)
 		throw new StorageError("Invalid timeout_ms");
+	if (protocolIsV2 && (value.idle_timeout_ms as number) > (value.timeout_ms as number)) {
+		throw new StorageError("idle_timeout_ms cannot exceed timeout_ms");
+	}
 	if (!Number.isInteger(value.concurrency) || (value.concurrency as number) <= 0) {
 		throw new StorageError("Invalid concurrency");
 	}
@@ -419,19 +506,31 @@ export function buildSnapshotFields(
 	protocol: TextProtocol,
 	extra?: { readonly sanitizedServerProps?: Record<string, unknown> },
 ): Record<string, unknown> {
+	const v2 = isV2Protocol(protocol);
 	return {
 		protocol,
-		prompts: {
-			version: protocol.prompt_version,
-			implementation: "literal-interpolation-v1",
-			initialSystem: SYSTEM_PROMPTS_INITIAL,
-			questionUserTemplate: QUESTION_USER_TEMPLATE,
-			repairSystem: REPAIR_SYSTEM_PROMPT,
-			repairUserTemplate: REPAIR_USER_TEMPLATE,
-			reinfrenceSystem: SYSTEM_PROMPTS_REINFERENCE,
-			reinfrenceUserSuffix: REINFERENCE_USER_SUFFIX,
-		},
-		toolSchema: SUBMIT_ANSWER_TOOLS,
+		prompts: v2
+			? {
+					version: protocol.prompt_version,
+					implementation: "literal-interpolation-v2",
+					aSystemPrompt: "text-free-v1:solve-then-state-final",
+					phaseBSystemPrompt: "text-free-v1:strict-transcription",
+					phaseBEnabled: protocol.phase_b_enabled,
+					phaseBMaxTokens: protocol.phase_b_max_tokens,
+					collectionProtocol: protocol.collection_protocol,
+					eventVersion: protocol.event_version,
+				}
+			: {
+					version: protocol.prompt_version,
+					implementation: "literal-interpolation-v1",
+					initialSystem: SYSTEM_PROMPTS_INITIAL,
+					questionUserTemplate: QUESTION_USER_TEMPLATE,
+					repairSystem: REPAIR_SYSTEM_PROMPT,
+					repairUserTemplate: REPAIR_USER_TEMPLATE,
+					reinfrenceSystem: SYSTEM_PROMPTS_REINFERENCE,
+					reinfrenceUserSuffix: REINFERENCE_USER_SUFFIX,
+				},
+		toolSchema: v2 ? null : SUBMIT_ANSWER_TOOLS,
 		runtime: {
 			node: process.version,
 			platform: process.platform,
@@ -585,6 +684,7 @@ type MutableQuestionMeta = {
 	intentCount: number;
 	resultCount: number;
 	responseCount: number;
+	completeResponseCount: number;
 	openIntentCount: number;
 	fatalError: boolean;
 	terminated: boolean;
@@ -713,6 +813,15 @@ export class RunStore {
 		} as unknown as RunEvent) as RecoveryDecisionEvent;
 	}
 
+	/** Persists one decoded streaming chunk/event durably before the attempt finishes. */
+	appendStreamRecord(attemptId: string, record: unknown): void {
+		if (!RUN_ID_PATTERN.test(attemptId)) throw new StorageError("Invalid stream attempt_id");
+		const dir = join(this.runDir, "streams");
+		mkdirSync(dir, { recursive: true });
+		const line = JSON.stringify({ attempt_id: attemptId, ts: new Date().toISOString(), record });
+		appendFileSync(join(dir, `${attemptId}.jsonl`), `${line}\n`, { encoding: "utf8", flush: true });
+	}
+
 	private append(input: RunEvent): RunEvent {
 		const { question_id: questionId, ...rest } = input as RunEvent & { readonly type: string };
 		const base: EventBase = {
@@ -778,7 +887,17 @@ export class RunStore {
 			if (canonicalJson(existing) === canonicalJson(terminal)) return;
 			throw new StorageError(`Conflicting terminal state for question ${terminal.question_id}`);
 		}
-		this.append({ type: "terminal", question_id: terminal.question_id, terminal } as unknown as RunEvent);
+		this.append({
+			type: "terminal",
+			question_id: terminal.question_id,
+			terminal,
+			...(isV2Protocol(this.protocol)
+				? {
+						collection_stage: terminal.collection_stage ?? "FINAL",
+						recovery_kind: terminal.recovery_kind ?? "none",
+					}
+				: {}),
+		} as unknown as RunEvent);
 		this.terminals.set(terminal.question_id, terminal);
 		this.terminalsDirty = true;
 		this.eventsByQuestion.delete(terminal.question_id);
@@ -832,6 +951,8 @@ function validateTerminal(terminal: TerminalState, blind: BlindDataset): void {
 const EVENT_TYPES = new Set(["request_intent", "request_result", "recovery_decision", "terminal"]);
 const BASE_PHASES = new Set(["r0", "r2_repair", "r3_reinference"]);
 const ATTEMPT_PHASES = new Set(["r0", "r2_repair", "r3_reinference", "t_retry"]);
+const V2_BASE_PHASES = new Set(["a_solve", "b_submit", "c_continue"]);
+const V2_ATTEMPT_PHASES = new Set(["a_solve", "b_submit", "c_continue", "t_retry"]);
 const RESULT_STATUSES = new Set([
 	"response",
 	"transport_error",
@@ -841,6 +962,15 @@ const RESULT_STATUSES = new Set([
 	"fatal_error",
 ]);
 const DECISION_STAGES = new Set(["R0", "R1", "R2", "R3", "FINAL"]);
+const V2_DECISION_STAGES = new Set(["A", "D", "B", "V", "C", "FINAL"]);
+const V2_RECOVERY_KINDS = new Set([
+	"none",
+	"deterministic",
+	"format_only",
+	"constrained_submit",
+	"continuation",
+	"transport_retry",
+]);
 
 function parseEvent(raw: unknown, lineNumber: number, protocol: TextProtocol, blindIds: Set<string>): RunEvent {
 	const location = `events.jsonl line ${lineNumber}`;
@@ -856,10 +986,23 @@ function parseEvent(raw: unknown, lineNumber: number, protocol: TextProtocol, bl
 		throw new StorageError(`${location}: unknown event type`);
 	}
 	if (typeof raw.ts !== "string") throw new StorageError(`${location}: missing timestamp`);
+	if (isV2Protocol(protocol)) {
+		if (typeof raw.collection_stage !== "string" || !V2_DECISION_STAGES.has(raw.collection_stage)) {
+			throw new StorageError(`${location}: v2 event missing valid collection_stage`);
+		}
+		if (typeof raw.recovery_kind !== "string" || !V2_RECOVERY_KINDS.has(raw.recovery_kind)) {
+			throw new StorageError(`${location}: v2 event missing valid recovery_kind`);
+		}
+	}
 	return raw as unknown as RunEvent;
 }
 
-function validateIntentRequest(event: RequestIntentEvent, protocol: TextProtocol, question: BlindQuestion): void {
+function validateIntentRequest(
+	event: RequestIntentEvent,
+	protocol: TextProtocol,
+	question: BlindQuestion,
+	previousRequest?: CompletionRequestBody,
+): void {
 	if (typeof event.attempt_id !== "string" || event.attempt_id.length === 0) {
 		throw new StorageError("Invalid attempt_id in request intent");
 	}
@@ -869,6 +1012,10 @@ function validateIntentRequest(event: RequestIntentEvent, protocol: TextProtocol
 	if (!isPlainObject(event.request)) throw new StorageError("Invalid request body in intent");
 	if (requestSha256(event.request as unknown as CompletionRequestBody) !== event.request_sha256) {
 		throw new StorageError("Request body hash does not match request_sha256");
+	}
+	if (isV2Protocol(protocol)) {
+		validateV2IntentRequest(event, protocol, question, previousRequest);
+		return;
 	}
 	const seed = deriveSeed(question.id);
 	const enableThinking = protocol.thinking === "high";
@@ -926,6 +1073,83 @@ function validateIntentRequest(event: RequestIntentEvent, protocol: TextProtocol
 	}
 }
 
+function validateV2IntentRequest(
+	event: RequestIntentEvent,
+	protocol: TextProtocol,
+	question: BlindQuestion,
+	previousRequest?: CompletionRequestBody,
+): void {
+	const seed = deriveSeed(question.id);
+	const request = event.request as unknown as CompletionRequestBody;
+	const basePhase = event.base_phase;
+	if (basePhase === "c_continue") {
+		throw new StorageError("c_continue is disabled in text-run-v3; no unproven prefix continuation");
+	}
+	if (basePhase === "a_solve") {
+		const expected = buildV2ARequestBody({
+			model_id: protocol.model_id,
+			thinking: protocol.thinking,
+			decoding: protocol.decoding,
+			messages: buildAPromptMessages(question),
+			seed,
+		});
+		if (canonicalJson(request) !== canonicalJson(expected)) {
+			throw new StorageError("v2 A request does not match the frozen text-free-v1 prompt or decoding settings");
+		}
+		if (event.seed !== seed || event.enable_thinking !== (protocol.thinking === "high")) {
+			throw new StorageError("v2 A intent seed or enable_thinking does not match the frozen protocol");
+		}
+		return;
+	}
+	if (basePhase === "b_submit") {
+		if (event.phase === "t_retry" && previousRequest !== undefined) {
+			if (canonicalJson(request) !== canonicalJson(previousRequest)) {
+				throw new StorageError("Transport retry must repeat the previous B request body verbatim");
+			}
+		}
+		const messages = request.messages;
+		if (!Array.isArray(messages) || messages.length !== 2) {
+			throw new StorageError("v2 B request must contain exactly system and user messages");
+		}
+		const systemMessage = messages[0];
+		const userMessage = messages[1];
+		if (
+			!isPlainObject(systemMessage) ||
+			!isPlainObject(userMessage) ||
+			systemMessage.role !== "system" ||
+			userMessage.role !== "user" ||
+			typeof systemMessage.content !== "string" ||
+			typeof userMessage.content !== "string" ||
+			systemMessage.content !== PHASE_B_SYSTEM
+		) {
+			throw new StorageError("v2 B request messages are malformed or use the wrong system prompt");
+		}
+		if (
+			!userMessage.content.includes("阶段A已生成并持久化的原答记录（user_summary）") ||
+			!userMessage.content.includes("### reasoning_content") ||
+			!userMessage.content.includes("### content") ||
+			!userMessage.content.startsWith(`题型：${typeLabelV2(question.question_type)}`)
+		) {
+			throw new StorageError("v2 B request is missing the frozen user_summary evidence structure");
+		}
+		const expected = buildV2BRequestBody({
+			model_id: protocol.model_id,
+			question,
+			messages,
+			seed,
+			maxTokens: phaseBBudget(question, protocol.phase_b_max_tokens ?? PHASE_B_MAX_TOKENS_CAP),
+		});
+		if (canonicalJson(request) !== canonicalJson(expected)) {
+			throw new StorageError("v2 B request does not match the frozen greedy/schema settings");
+		}
+		if (event.seed !== seed || event.enable_thinking !== false) {
+			throw new StorageError("v2 B intent seed or enable_thinking does not match the frozen protocol");
+		}
+		return;
+	}
+	throw new StorageError("Invalid v2 base_phase");
+}
+
 type StreamingValidator = {
 	readonly intents: Map<string, { readonly question_id: string; readonly phase: string; readonly base_phase: string }>;
 	readonly results: Set<string>;
@@ -937,6 +1161,7 @@ type StreamingValidator = {
 	readonly activeByQuestion: Map<string, RunEvent[]>;
 	readonly events: RunEvent[];
 	readonly rawResponsesHash: ReturnType<typeof createHash>;
+	readonly lastIntentRequestByQuestion: Map<string, CompletionRequestBody>;
 	intentCount: number;
 	resultCount: number;
 	responseCount: number;
@@ -956,6 +1181,7 @@ function mutableMeta(validator: StreamingValidator, questionId: string): Mutable
 			terminal: null,
 			lastAttemptId: null,
 			lastBasePhase: null,
+			completeResponseCount: 0,
 		};
 		validator.questionMeta.set(questionId, meta);
 	}
@@ -974,7 +1200,42 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 		if (typeof event.attempt_id !== "string" || typeof event.request_sha256 !== "string") {
 			throw new StorageError("Invalid request intent event");
 		}
-		if (!BASE_PHASES.has(event.base_phase) || !ATTEMPT_PHASES.has(event.phase)) {
+		if (isV2Protocol(protocol)) {
+			if (!V2_BASE_PHASES.has(event.base_phase) || !V2_ATTEMPT_PHASES.has(event.phase)) {
+				throw new StorageError("Invalid v2 phase in request intent");
+			}
+			const prior = [...validator.intents.values()].filter((intent) => intent.question_id === event.question_id);
+			const counts = { a_solve: 0, b_submit: 0, c_continue: 0 };
+			for (const intent of prior) {
+				if (intent.base_phase === "a_solve") counts.a_solve++;
+				else if (intent.base_phase === "b_submit") counts.b_submit++;
+				else if (intent.base_phase === "c_continue") counts.c_continue++;
+			}
+			if (event.base_phase === "c_continue") {
+				throw new StorageError("c_continue is disabled in text-run-v3");
+			}
+			if (event.base_phase === "a_solve" && counts.a_solve > 0) {
+				throw new StorageError("v2 allows only one independent a_solve attempt per question");
+			}
+			if (event.base_phase === "b_submit" && counts.a_solve === 0) {
+				throw new StorageError("v2 b_submit requires a prior a_solve attempt");
+			}
+			if (event.base_phase === "b_submit" && counts.b_submit > 0) {
+				throw new StorageError("v2 allows at most one b_submit attempt per question");
+			}
+			if (event.base_phase === "b_submit") {
+				const priorEvents = validator.activeByQuestion.get(event.question_id) ?? [];
+				const hasSavedAResponse = priorEvents.some(
+					(priorEvent) =>
+						priorEvent.type === "request_result" &&
+						priorEvent.base_phase === "a_solve" &&
+						priorEvent.status === "response",
+				);
+				if (!hasSavedAResponse) {
+					throw new StorageError("v2 b_submit requires a saved Phase A response");
+				}
+			}
+		} else if (!BASE_PHASES.has(event.base_phase) || !ATTEMPT_PHASES.has(event.phase)) {
 			throw new StorageError("Invalid phase in request intent");
 		}
 		if (typeof event.attempt_no !== "number" || !Number.isInteger(event.attempt_no)) {
@@ -993,7 +1254,8 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 		} else if (event.phase !== event.base_phase || event.retry_of !== null) {
 			throw new StorageError("Non-retry request phase must equal base_phase and have retry_of null");
 		}
-		validateIntentRequest(event, protocol, question);
+		validateIntentRequest(event, protocol, question, validator.lastIntentRequestByQuestion.get(event.question_id));
+		validator.lastIntentRequestByQuestion.set(event.question_id, event.request);
 		meta.intentCount++;
 		meta.openIntentCount++;
 		meta.lastAttemptId = event.attempt_id;
@@ -1026,8 +1288,20 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 			) {
 				throw new StorageError("Response result is missing saved completion fields");
 			}
+			if (isV2Protocol(protocol)) {
+				if (response.finishReason.trim().length === 0) {
+					throw new StorageError("v2 response finishReason must not be empty");
+				}
+				if (event.partial !== undefined && typeof event.partial !== "boolean") {
+					throw new StorageError("v2 partial flag must be a boolean");
+				}
+				if (event.stream_meta !== undefined && !isPlainObject(event.stream_meta)) {
+					throw new StorageError("v2 stream_meta must be an object");
+				}
+			}
 			validator.responseCount++;
 			meta.responseCount++;
+			if (!(isV2Protocol(protocol) && event.partial === true)) meta.completeResponseCount++;
 			const rawResponse = response.raw ?? null;
 			validator.rawResponsesHash.update(`${canonicalJson(rawResponse)}\n`);
 		} else if (event.status === "fatal_error") {
@@ -1062,7 +1336,13 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 		if (event.terminal.outcome === "valid") {
 			if (meta.responseCount === 0) throw new StorageError("Valid terminal has no response result");
 		} else if (event.terminal.anomaly_reason === "request_failed") {
-			if (meta.responseCount !== 0) throw new StorageError("request_failed terminal has a consumable response");
+			if (meta.responseCount !== 0) {
+				// v2 may persist a stalled/timed-out partial response prefix under a response result;
+				// request_failed remains valid only when no complete (non-partial) response exists.
+				if (!(isV2Protocol(protocol) && meta.completeResponseCount === 0)) {
+					throw new StorageError("request_failed terminal has a consumable response");
+				}
+			}
 		} else if (event.terminal.anomaly_reason === "not_attempted") {
 			if (meta.intentCount !== 0) throw new StorageError("not_attempted terminal has saved request intents");
 		} else if (meta.responseCount === 0) {
@@ -1073,7 +1353,11 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 		validator.terminatedQuestions.add(event.question_id);
 		validator.activeByQuestion.delete(event.question_id);
 	} else {
-		if (!DECISION_STAGES.has(event.stage)) throw new StorageError("Invalid recovery decision stage");
+		if (isV2Protocol(protocol)) {
+			if (!V2_DECISION_STAGES.has(event.stage)) throw new StorageError("Invalid recovery decision stage");
+		} else if (!DECISION_STAGES.has(event.stage)) {
+			throw new StorageError("Invalid recovery decision stage");
+		}
 		if (typeof event.action !== "string") throw new StorageError("Invalid recovery decision action");
 		if (event.outcome !== null && typeof event.outcome !== "string") {
 			throw new StorageError("Invalid recovery decision outcome");
@@ -1128,6 +1412,7 @@ async function readEventsStreaming(
 		activeByQuestion: new Map(),
 		events: [],
 		rawResponsesHash,
+		lastIntentRequestByQuestion: new Map(),
 		intentCount: 0,
 		resultCount: 0,
 		responseCount: 0,
@@ -1271,8 +1556,7 @@ async function loadTerminals(
 	return index;
 }
 
-export type SealRecord = {
-	readonly seal_version: "text-seal-v1";
+export type SealRecordBase = {
 	readonly run_id: string;
 	readonly split: PredictionSplit;
 	readonly protocol_hash: string;
@@ -1299,10 +1583,47 @@ export type SealRecord = {
 	readonly sealed_at: string;
 };
 
+export type SealRecordV1 = SealRecordBase & {
+	readonly seal_version: "text-seal-v1";
+};
+
+export type SealRecordV2 = SealRecordBase & {
+	readonly seal_version: "text-seal-v2";
+	readonly collection_protocol: "text-collect-v2";
+	readonly event_version: "text-stream-v1";
+	readonly phase_b_enabled: boolean;
+	readonly idle_timeout_ms: number;
+	readonly streams_sha256: string;
+};
+
+export type SealRecord = SealRecordV1 | SealRecordV2;
+
 export type SealVerification = {
 	readonly seal: SealRecord;
 	readonly sealSha256: string;
 };
+
+async function computeStreamsSha256(runDir: string): Promise<string> {
+	const streamsDir = join(runDir, "streams");
+	let entries: string[];
+	try {
+		entries = await readdir(streamsDir);
+	} catch {
+		return sha256Hex("");
+	}
+	const hash = createHash("sha256");
+	let count = 0;
+	for (const name of entries.filter((entry) => entry.endsWith(".jsonl")).sort()) {
+		const bytes = await readFile(join(streamsDir, name));
+		hash.update(name);
+		hash.update("\0");
+		hash.update(bytes);
+		hash.update("\n");
+		count++;
+	}
+	if (count === 0) return sha256Hex("");
+	return hash.digest("hex");
+}
 
 async function computeSealRecord(runDir: string, store: RunStore, sealedAt: string): Promise<SealRecord> {
 	const protocol = store.protocol;
@@ -1317,8 +1638,7 @@ async function computeSealRecord(runDir: string, store: RunStore, sealedAt: stri
 		else anomalyCount++;
 	}
 	const idOrderSha = sha256Hex(store.blind.questions.map((question) => question.id).join("\n"));
-	return {
-		seal_version: "text-seal-v1",
+	const base: SealRecordBase = {
 		run_id: protocol.run_id,
 		split: protocol.split,
 		protocol_hash: protocol.protocol_hash,
@@ -1344,6 +1664,18 @@ async function computeSealRecord(runDir: string, store: RunStore, sealedAt: stri
 		backend_build: protocol.backend_build,
 		sealed_at: sealedAt,
 	};
+	if (isV2Protocol(protocol)) {
+		return {
+			...base,
+			seal_version: "text-seal-v2",
+			collection_protocol: COLLECTION_PROTOCOL_V2,
+			event_version: EVENT_VERSION_V2,
+			phase_b_enabled: protocol.phase_b_enabled === true,
+			idle_timeout_ms: protocol.idle_timeout_ms ?? IDLE_TIMEOUT_DEFAULT_MS,
+			streams_sha256: await computeStreamsSha256(runDir),
+		};
+	}
+	return { ...base, seal_version: "text-seal-v1" };
 }
 
 async function validateSealForStore(
@@ -1374,24 +1706,26 @@ async function validateSealForStore(
 	} catch {
 		throw new StorageError("seal.json is not valid JSON");
 	}
-	if (!isPlainObject(parsed) || parsed.seal_version !== "text-seal-v1") {
+	const expectedSealVersion = isV2Protocol(store.protocol) ? "text-seal-v2" : "text-seal-v1";
+	if (!isPlainObject(parsed) || parsed.seal_version !== expectedSealVersion) {
 		throw new StorageError("seal.json has unsupported format");
 	}
 	const expected = await computeSealRecord(runDir, store, String(parsed.sealed_at ?? ""));
-	const seal = parsed as unknown as SealRecord;
-	const comparableKeys = Object.keys(expected).filter((key) => key !== "sealed_at") as (keyof SealRecord)[];
-	for (const key of comparableKeys) {
-		if (canonicalJson(seal[key] ?? null) !== canonicalJson(expected[key] ?? null)) {
+	const sealRecord = parsed as Record<string, unknown>;
+	const expectedRecord = expected as unknown as Record<string, unknown>;
+	for (const key of Object.keys(expectedRecord)) {
+		if (key === "sealed_at") continue;
+		if (canonicalJson(sealRecord[key] ?? null) !== canonicalJson(expectedRecord[key] ?? null)) {
 			throw new StorageError(`seal.json ${key} does not match current sealed run files`);
 		}
 	}
-	if (typeof seal.sealed_at !== "string" || seal.sealed_at.trim() === "") {
+	if (typeof parsed.sealed_at !== "string" || parsed.sealed_at.trim() === "") {
 		throw new StorageError("seal.json missing sealed_at");
 	}
-	return { seal, sealSha256: actualSealSha };
+	return { seal: parsed as unknown as SealRecord, sealSha256: actualSealSha };
 }
 
-export type SealReceiptRecord = {
+export type SealReceiptRecordV1 = {
 	readonly receipt_version: "text-seal-receipt-v1";
 	readonly run_id: string;
 	readonly split: PredictionSplit;
@@ -1415,9 +1749,17 @@ export type SealReceiptRecord = {
 	readonly receipt_created_at: string;
 };
 
+export type SealReceiptRecordV2 = Omit<SealReceiptRecordV1, "receipt_version"> & {
+	readonly receipt_version: "text-seal-receipt-v2";
+	readonly collection_protocol: "text-collect-v2";
+	readonly event_version: "text-stream-v1";
+	readonly streams_sha256: string;
+};
+
+export type SealReceiptRecord = SealReceiptRecordV1 | SealReceiptRecordV2;
+
 function buildReceiptRecord(seal: SealRecord, sealSha256: string, now: Date = new Date()): SealReceiptRecord {
-	return {
-		receipt_version: "text-seal-receipt-v1",
+	const base = {
 		run_id: seal.run_id,
 		split: seal.split,
 		protocol_hash: seal.protocol_hash,
@@ -1439,6 +1781,16 @@ function buildReceiptRecord(seal: SealRecord, sealSha256: string, now: Date = ne
 		sealed_at: seal.sealed_at,
 		receipt_created_at: now.toISOString(),
 	};
+	if (seal.seal_version === "text-seal-v2") {
+		return {
+			...base,
+			receipt_version: "text-seal-receipt-v2",
+			collection_protocol: seal.collection_protocol,
+			event_version: seal.event_version,
+			streams_sha256: seal.streams_sha256,
+		};
+	}
+	return { ...base, receipt_version: "text-seal-receipt-v1" };
 }
 
 async function writeExternalSealReceipt(
@@ -1495,14 +1847,18 @@ export async function verifySealReceipt(
 		} catch {
 			throw new StorageError("Seal receipt is not valid JSON");
 		}
-		if (!isPlainObject(parsed) || parsed.receipt_version !== "text-seal-receipt-v1") {
+		const expectedVersion =
+			verified.seal.seal_version === "text-seal-v2" ? "text-seal-receipt-v2" : "text-seal-receipt-v1";
+		if (!isPlainObject(parsed) || parsed.receipt_version !== expectedVersion) {
 			throw new StorageError("Seal receipt has unsupported format");
 		}
 		const receipt = parsed as unknown as SealReceiptRecord;
 		const expected = buildReceiptRecord(verified.seal, verified.sealSha256, new Date(0));
-		const keys = Object.keys(expected).filter((key) => key !== "receipt_created_at") as (keyof SealReceiptRecord)[];
-		for (const key of keys) {
-			if (canonicalJson(receipt[key] ?? null) !== canonicalJson(expected[key] ?? null)) {
+		const receiptRecord = receipt as unknown as Record<string, unknown>;
+		const expectedRecord = expected as unknown as Record<string, unknown>;
+		for (const key of Object.keys(expectedRecord)) {
+			if (key === "receipt_created_at") continue;
+			if (canonicalJson(receiptRecord[key] ?? null) !== canonicalJson(expectedRecord[key] ?? null)) {
 				throw new StorageError(`Seal receipt ${key} does not match the verified run seal`);
 			}
 		}
@@ -1588,4 +1944,24 @@ export async function verifySealWithStore(runDirInput: string, store: RunStore):
 
 export function eventsPath(runDir: string): string {
 	return join(resolve(runDir), "events.jsonl");
+}
+
+export async function readStreamRecords(runDir: string, attemptId: string): Promise<readonly unknown[]> {
+	if (!RUN_ID_PATTERN.test(attemptId)) throw new StorageError("Invalid stream attempt_id");
+	let raw: string;
+	try {
+		raw = await readFile(join(resolve(runDir), "streams", `${attemptId}.jsonl`), "utf8");
+	} catch {
+		return [];
+	}
+	const records: unknown[] = [];
+	for (const line of raw.split("\n")) {
+		if (!line.trim()) continue;
+		try {
+			records.push(JSON.parse(line) as unknown);
+		} catch {
+			// Ignore a torn trailing stream record during recovery; the result event carries the partial text.
+		}
+	}
+	return records;
 }

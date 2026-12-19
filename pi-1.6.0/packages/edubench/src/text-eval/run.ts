@@ -2,6 +2,7 @@
 
 import { setTimeout as delay } from "node:timers/promises";
 import { callCompletion } from "./client.ts";
+import { TextRunFatalError } from "./errors.ts";
 import { sha256Hex } from "./normalization.ts";
 import {
 	buildInitialMessages,
@@ -11,6 +12,7 @@ import {
 	deriveSeed,
 	requestSha256,
 } from "./prompts.ts";
+import { isV2Protocol } from "./prompts-v2.ts";
 import {
 	analyzeCompletion,
 	type RecoveryOutcome,
@@ -18,6 +20,7 @@ import {
 	resolveFailureReason,
 	verifyRepairResponse,
 } from "./recovery.ts";
+import { runQuestionV2 } from "./run-v2.ts";
 import type { RunStore } from "./storage.ts";
 import { StorageError } from "./storage.ts";
 import type {
@@ -31,14 +34,7 @@ import type {
 	TerminalState,
 } from "./types.ts";
 
-export class TextRunFatalError extends Error {
-	readonly httpStatus: number | null;
-	constructor(message: string, httpStatus: number | null) {
-		super(message);
-		this.name = "TextRunFatalError";
-		this.httpStatus = httpStatus;
-	}
-}
+export { TextRunFatalError } from "./errors.ts";
 
 export type RunBatchOptions = {
 	readonly baseUrl: string;
@@ -303,6 +299,9 @@ export async function runQuestion(
 	store: RunStore,
 	options: RunBatchOptions,
 ): Promise<TerminalState> {
+	if (isV2Protocol(store.protocol)) {
+		return runQuestionV2(question, store, options);
+	}
 	const existingTerminal = store.terminals.get(question.id);
 	if (existingTerminal) return existingTerminal;
 	const attempts = await loadAttempts(question.id, store);
