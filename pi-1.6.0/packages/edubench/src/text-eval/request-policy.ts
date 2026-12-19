@@ -1,6 +1,11 @@
 /** Bound transport retries to non-answers. A local context refusal never changes the question or its seed. */
 import { isPlainObject } from "./normalization.ts";
-import { RECOVERY_VERSION_V16, RECOVERY_VERSION_V17, RECOVERY_VERSION_V18 } from "./recovery-v12.ts";
+import {
+	RECOVERY_VERSION_V16,
+	RECOVERY_VERSION_V17,
+	RECOVERY_VERSION_V18,
+	RECOVERY_VERSION_V19,
+} from "./recovery-v12.ts";
 import type {
 	CompletionRequestBody,
 	ContextBudget,
@@ -13,7 +18,8 @@ export function supportsServiceRecovery(protocol: Pick<TextProtocol, "recovery_v
 	return (
 		protocol.recovery_version === RECOVERY_VERSION_V16 ||
 		protocol.recovery_version === RECOVERY_VERSION_V17 ||
-		protocol.recovery_version === RECOVERY_VERSION_V18
+		protocol.recovery_version === RECOVERY_VERSION_V18 ||
+		protocol.recovery_version === RECOVERY_VERSION_V19
 	);
 }
 

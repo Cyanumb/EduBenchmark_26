@@ -28,7 +28,9 @@ export const RECOVERY_VERSION_V15 = "text-recover-v15";
 export const RECOVERY_VERSION_V16 = "text-recover-v16";
 export const RECOVERY_VERSION_V17 = "text-recover-v17";
 export const RECOVERY_VERSION_V18 = "text-recover-v18";
-type Revision = "v12" | "v13" | "v14" | "v16" | "v17" | "v18";
+export const RECOVERY_VERSION_V19 = "text-recover-v19";
+type StatementRevision = "v16" | "v17" | "v18" | "v19";
+type Revision = "v12" | "v13" | "v14" | StatementRevision;
 type CompletionGate = { readonly partial?: boolean; readonly protocolErrors?: number };
 
 type Claim = {
@@ -38,6 +40,7 @@ type Claim = {
 	closed: boolean;
 	final: boolean;
 	natural?: boolean;
+	positioned?: boolean;
 	displayed?: readonly string[];
 	slotLabel?: boolean;
 	equation?: string;
@@ -79,6 +82,8 @@ const REVISION_V16 = new RegExp(
 	`(?<replacement>${DIRECT_REVISION.source}|${CHANGE_OF_MIND.source})|${REVISE.source}`,
 	"giu",
 );
+const SLOT_REVISION = /(?:^|[。；;！!，,\n]|[.]\s+)\s*(?:不(?:对)?|错了|no|sorry)[，,：:]\s*/iu;
+const REVISION_V19 = new RegExp(`${REVISION_V16.source}|(?<slot>${SLOT_REVISION.source})`, "giu");
 const DECLINED =
 	/(?:不(?:会|能|想|愿|便|再)?(?:作答|回答|解答|提交)|(?:答|算|写|填|求|做|解)?不出来|无法(?:解题|求解|计算|填写|填入|提供|确认|得出|判断|回答|作答|确定)|不能确定|不清楚|尚无答案|放弃|弃答|拒答|未作答|待补|不知道|\b(?:cannot (?:answer|solve|determine)|no answer|I (?:do not|don't) know|undetermined|abstain)\b)/iu;
 const SLOT_LABEL = /^第([一二三四五六七八九十\d]+)个?空\s*(?:应?填(?:写|入)?|是|为|[：:])\s*[:：]?\s*/u;
@@ -94,6 +99,7 @@ const LABEL_VERDICT =
 const EXPLICIT_FILL =
 	/^(?:(?:所以|因此|故)[，,\s]*)?(?:(?:我(?:们)?|本题|此处|这里|最终|最后|应当|应该|应|决定|将)\s*)*(?:分别|依次)?(?:填(?:入|写)?(?!空)|所填的值)(?:的?(?:值|数值|答案|(?:关系|运算)?符号)(?=为|是|[：:]))?(?:的?是|为)?\s*[:：]?\s*/u;
 export const TRANSCRIPTION_RULE = "v16_visible_payload";
+export const TRANSCRIPTION_RULE_V19 = "v19_visible_payload";
 
 function evidence(content: string, start: number, end: number, source: string): V8Evidence {
 	return {
@@ -159,8 +165,77 @@ function markerAt(
 	return null;
 }
 
+// A slot may appear before the verb ("横线上填…") or after it ("填入横线上的值为…").
+// Consume only the grammatical subject. Never strip a purported unit or prefix from the submitted value.
+const SLOT_POSITION =
+	/^(?:在)?(?:(?:这(?:一|个)?|该|此|本)?(?:空白(?:部分|处)?|空位|空格|横线)|(?:这一?|该|此|本|这个)空|空(?=中|内)|此处(?=的(?:值|数|结果|答案)))(?:中|内|上|里|处)?\s*/u;
+const SLOT_OBJECT =
+	/^的?(?:数值|数字|数|值|结果|内容|表达式|式子|答案|(?:运算|关系)?符号)(?=\s*(?:应(?:该|当)?)?[是为:：])/u;
+const SLOT_TYPE =
+	/^(?:(?:[一二两三四五六七八九十几]+(?:个|组|对|种)|若干)[\p{Script=Han}]{0,20}|(?:相应|对应|具体|适当|合适|恰当|正确)的?)(?:数值|数字|数|值|字|项|数据|式|符号|内容|结果|答案|字母|[和差积商])$/u;
+const SLOT_INSTRUCTION =
+	/^(?:一个|合适|正确的?|适当|相应|恰当|对应的|合理|怎样|什么|某个|待定|未知|任意|见上|见下|所需|如图|如下|填空|按要求|空白|请|待填|未填|不填|不详|暂时|没有给出|具体的|实际的?|下一个|上一题|题干|若干|中文数字|看题|随便|这[一二两三四五六七八九十]个|(?:an?|the)\s+[A-Za-z]|(?:it|possibly|something|any|nothing|blank|undetermined)\b)/iu;
+
+function slotDescription(payload: string): boolean {
+	// A count or discussion of the required answer format is not itself a value.
+	// Do not ignore competing expressions or alternatives containing numbers, keys or formulae.
+	if (payload.length > 160) return false;
+	return (
+		SLOT_TYPE.test(payload) ||
+		(/^[\p{Script=Han}“”「」（），,() ]+$/u.test(payload) &&
+			/[（(].*(?:通常|一般|格式|形式).*(?:或|也可)(?:者)?(?:填写|写|填).*(?:数值|符号|式子|内容|结果)[）)]$/u.test(
+				payload,
+			))
+	);
+}
+
+function positionedFill(text: string): Pick<Claim, "payload" | "final" | "natural" | "positioned"> | null {
+	text = text.replace(/^(\*\*|__)([^*_\n]{1,40}(?:是|为|填|填写|填入|[:：]))\1\s*/u, "$2 ");
+	const english =
+		/^(?:(?:the|this)\s+blank\s+(?:(?:should|must)\s+be\s+filled\s+(?:in\s+)?with|is)|the\s+(?:missing\s+value|value\s+of\s+the\s+blank)\s+is|I\s+(?:(?:will|would)\s+)?fill\s+in)\b\s*[:：]?\s*/iu.exec(
+			text,
+		);
+	let rest = text;
+	if (english) rest = text.slice(english[0].length);
+	else {
+		const prefix =
+			/^(?:(?:所以|因此|故|我(?:们)?(?:认为|觉得|将|会|决定)?|本题的?|此题的?|这里|此处(?!的)|最后|最终)\s*){0,4}/u.exec(
+				text,
+			)?.[0] ?? "";
+		rest = text.slice(prefix.length);
+		const before = SLOT_POSITION.exec(rest);
+		if (before) rest = rest.slice(before[0].length);
+		if (before) rest = rest.replace(/^(?:分别|依次)\s*/u, "");
+		const verb =
+			/^(?:应当|应该|应|需要|需|要|所)?(?:填空(?:题)?(?=的?(?:结果|答案|内容))|填入|填写|填上|填进|填(?!空))\s*/u.exec(
+				rest,
+			);
+		if (verb) rest = rest.slice(verb[0].length);
+		const after = verb && !before && SLOT_POSITION.exec(rest);
+		if (after) rest = rest.slice(after[0].length);
+		const object = SLOT_OBJECT.exec(rest);
+		if (object) rest = rest.slice(object[0].length);
+		const site = before || after;
+		if (!site && !(verb && (object || /认为|觉得/u.test(prefix)))) return null;
+		const link = /^\s*(?:的?(?:应当|应该|应)?(?:是|为)|[:：])\s*[:：]?\s*/u.exec(rest);
+		if (!verb && !link) return null;
+		if (link) rest = rest.slice(link[0].length);
+	}
+	return {
+		payload: rest.trim(),
+		final: /最终|最后/u.test(text.slice(0, text.length - rest.length)),
+		natural: true,
+		positioned: true,
+	};
+}
+
 /** Parse a complete statement, preserving the original span. Local option analyses do not vote on a set. */
-function statementMarker(raw: string, question: BlindQuestion, standalone: boolean) {
+function statementMarker(
+	raw: string,
+	question: BlindQuestion,
+	standalone: boolean,
+	version: Revision = "v16",
+): Pick<Claim, "payload" | "final" | "natural" | "positioned"> | null {
 	const text = raw.trim().replace(/^(?:(?:#{2,6}|>|[-*])\s+)+/u, "");
 	const kind = question.question_type;
 	const heading = text
@@ -180,6 +255,10 @@ function statementMarker(raw: string, question: BlindQuestion, standalone: boole
 		.replace(/^(?:the|my)\s+(?=(?:(?:correct|final)\s+)?(?:answers?|choices?|options?)\b)/iu, "")
 		.replace(/^both\s+(?=.+\s+are\s+correct$)/iu, "")
 		.replace(/^((?:(?:final|correct)\s+)?(?:answer|option|choice))s\s+are\b/iu, "$1 is");
+	if (version === "v19" && kind === "fill_blank") {
+		const slot = positionedFill(heading);
+		if (slot) return slot;
+	}
 	const parsed = markerAt(heading, kind, "v14");
 	if (!parsed) {
 		const header = SUBMISSION_HEADER.exec(heading) ?? SUBMISSION_VERB.exec(heading);
@@ -263,7 +342,8 @@ function collectClaims(
 ): Claim[] {
 	const claims: Claim[] = [];
 	// Split only at sentence boundaries, never inside decimals, labels, ordered lists or TeX fractions.
-	const current = version === "v16" || version === "v17" || version === "v18";
+	const sections = version === "v18" || version === "v19";
+	const current = version === "v16" || version === "v17" || sections;
 	const boundaries = current
 		? STATEMENT_BOUNDARIES
 		: /(?:[。\n！!]|[.．](?=\s|$)|[；;，,](?=\s*(?:最终答案|答案|我选|正确答案|final[ _]answer|answer)))/giu;
@@ -283,12 +363,12 @@ function collectClaims(
 				.split(/[。\n！!；;]/u, 1)[0]
 				.trim();
 			const separateBox = /^\\(?:boxed|fbox)\s*\{/u.test(next) && !/\\(?:boxed|fbox)\s*\{/u.test(raw);
-			if (!separateBox && !statementMarker(next, question, true)) continue;
+			if (!separateBox && !statementMarker(next, question, true, version)) continue;
 		}
 		const originalStart = offset + start;
 		start = end + 1;
 		if (!raw.trim()) continue;
-		if (version === "v18") {
+		if (sections) {
 			raw = raw.replace(/^(\s*)[一二三四五六七八九十\d]+[、)）]\s*(?=(?:最后|最终)(?:答案|结论))/u, (x) =>
 				" ".repeat(x.length),
 			);
@@ -296,7 +376,7 @@ function collectClaims(
 		}
 		// A copied blind stem with the blank still empty is not a submission. Leave the heading pending.
 		if (
-			(version === "v17" || version === "v18") &&
+			(version === "v17" || sections) &&
 			pending !== null &&
 			question.question_type === "fill_blank" &&
 			/[_＿]{2,}/u.test(raw) &&
@@ -313,7 +393,7 @@ function collectClaims(
 			pending = null;
 			continue;
 		}
-		const parsed: Pick<Claim, "payload" | "final" | "natural"> | null = current
+		const parsed: Pick<Claim, "payload" | "final" | "natural" | "positioned"> | null = current
 			? statementMarker(
 					raw,
 					question,
@@ -321,6 +401,7 @@ function collectClaims(
 						pending !== null ||
 						claims.length > 0 ||
 						(!text.slice(start).trim() && !/(?:逐项|假设|假如|如果|示例|例如)/u.test(text.slice(0, end))),
+					version,
 				)
 			: markerAt(raw, question.question_type, version);
 		if (slot && (!text.slice(start).trim() || claims.length > 0)) {
@@ -423,7 +504,7 @@ function collectClaims(
 			if (
 				labeled &&
 				(DISPLAY.test(labeled[1]) ||
-					(version === "v18" &&
+					(sections &&
 						/^[\d.+−\-*/^() xX]+$/u.test(labeled[1]) &&
 						!INCOMPLETE_FILL.test(labeled[1]) &&
 						literalFillValues(question, labeled[1])))
@@ -433,7 +514,7 @@ function collectClaims(
 		let slotLabel = false;
 		let equation: string | undefined;
 		let repeatedSubject = false;
-		if (version === "v18" && question.question_type === "fill_blank" && blankCount(question) === 1) {
+		if (sections && question.question_type === "fill_blank" && blankCount(question) === 1) {
 			// Match the entire echoed subject, including every numeral. Only presentation whitespace
 			// is optional in that prefix. Do not normalize any character of the actual written value.
 			const sentence = /^(.{2,150}(?:是|为|等于))\s*(\S.*)$/u.exec(payload);
@@ -458,7 +539,7 @@ function collectClaims(
 				payload = assignment[2].trim();
 				slotLabel = true;
 			}
-			if (version === "v18" && !name && !slotLabel) equation = declaredEquation(question, payload);
+			if (sections && !name && !slotLabel) equation = declaredEquation(question, payload);
 		}
 		if (/^[*]{2}[A-Z]$/u.test(payload) && boundary[0] === "." && /^[^。\n]*\*\*/u.test(text.slice(start)))
 			payload = payload.slice(2);
@@ -489,6 +570,7 @@ function collectClaims(
 				(DISPLAY.test(payload) && displayValue(payload) !== null),
 			final: parsed?.final ?? false,
 			natural: parsed?.natural || slotLabel,
+			positioned: parsed?.positioned,
 			slotLabel,
 			equation,
 			repeatedSubject,
@@ -596,6 +678,27 @@ function negatedDeclaration(question: BlindQuestion, last: Claim, context: strin
 	);
 }
 
+// "结论" can introduce a checklist. Recognize the structure only when every option has its
+// own local judgment and a separate selection follows. No option is inferred from the judgments.
+function optionChecklist(question: BlindQuestion, content: string, claim: Claim, selection: Claim): boolean {
+	if (!/^[\s#*_]*(?:最终|最后)?结论[\t ：:*_]*\r?\n\s*[A-Z]$/u.test(content.slice(claim.start, claim.end)))
+		return false;
+	const lines = content
+		.slice(claim.end - 1, selection.start)
+		.trim()
+		.split(/\r?\n/u);
+	const pending = new Set(Object.keys(question.choices));
+	if (lines.length !== pending.size || pending.size < 2) return false;
+	for (const line of lines) {
+		const verdict = /^\s*([A-Z])[.．、]\s*(?:\*\*)?(?:正确|错误|不正确|错|对)(?:\*\*)?(?:[。．.（(\s]|$)/u.exec(line);
+		if (!verdict || !pending.delete(verdict[1])) return false;
+	}
+	return true;
+}
+
+const EMPTY_EXPLANATION =
+	/^[。．.!！]?[ \t]*\r?\n\s*#{2,6}[ \t]+(?:详细)?(?:解答|解析|解题|说明|推导)(?:步骤|过程)?(?:总结)?[：:]?\s*(?:1[.、）)])?\s*$/u;
+
 /** Preserve original offsets, channels, completion reason and ambiguity. Only explicit corrections supersede claims. */
 function analyzeDeclarations(
 	version: Revision,
@@ -604,7 +707,8 @@ function analyzeDeclarations(
 	gate?: CompletionGate,
 ): RecoveryOutcomeV8 {
 	const original = completion.content;
-	const current = version === "v16" || version === "v17" || version === "v18";
+	const sections = version === "v18" || version === "v19";
+	const current = version === "v16" || version === "v17" || sections;
 	const interrupted = gate?.partial === true || completion.finishReason === "length";
 	if (gate?.protocolErrors || /�/u.test(original)) return blocked("stream contains damaged or missing frames");
 	if (
@@ -635,8 +739,12 @@ function analyzeDeclarations(
 	if (current && /^\s*(?:请(?:写(?:出)?|作答|填写)|示范|格式|例子|示例)\s*[:：]/iu.test(visible))
 		return blocked("quoted instruction is not a submission");
 	const surface = current ? statementSurface(visible) : visible;
-	const revisions = [...surface.matchAll(current ? REVISION_V16 : REVISE)].filter((match) => {
+	const revisionPattern =
+		version === "v19" && question.question_type === "fill_blank" ? REVISION_V19 : current ? REVISION_V16 : REVISE;
+	const revisions = [...surface.matchAll(revisionPattern)].filter((match) => {
 		const follow = visible.slice(match.index + match[0].length);
+		if (revisionPattern === REVISION_V19 && positionedFill(follow.trimStart())) return true;
+		if (match.groups?.slot) return false;
 		// A model may revise a step ("修正思路") without withdrawing its submission.
 		return (
 			!!match.groups?.replacement ||
@@ -649,7 +757,13 @@ function analyzeDeclarations(
 		);
 	});
 	const revision = revisions.at(-1);
-	const offset = visibleStart + (revision ? revision.index + revision[0].length : 0);
+	let offset = visibleStart + (revision ? revision.index + revision[0].length : 0);
+	// In "更正：**横线上应填：** …" the first stars open the new label. Keep them in its span.
+	if (revision && revisionPattern === REVISION_V19 && /^[^*]*\*\*\s*$/u.test(revision[0])) {
+		const labelStart = visibleStart + revision.index + revision[0].indexOf("**");
+		if (/^\*\*[^*\n]{1,40}\*\*/u.test(original.slice(labelStart)) && positionedFill(original.slice(labelStart)))
+			offset = labelStart;
+	}
 	const text = original.slice(offset);
 	const revised = !!revision;
 	const revisionEvidence = revision
@@ -678,12 +792,31 @@ function analyzeDeclarations(
 	const allClaims = collectClaims(surface.slice(offset - visibleStart), offset, question, revised, version);
 	const finalClaim = allClaims.at(-1);
 	const declaredKeys =
-		(version === "v17" || version === "v18") && finalClaim && question.question_type !== "fill_blank"
+		(version === "v17" || sections) && finalClaim && question.question_type !== "fill_blank"
 			? literalClaim(question, finalClaim)
 			: null;
 	const exclusions: V8Evidence[] = [];
 	const claims = allClaims.filter((claim, i) => {
-		if (version === "v18" && finalClaim?.final && claim !== finalClaim && declaredKeys) {
+		const next = allClaims[i + 1];
+		// Count-only instructions can precede one answer. Less definite prose about the
+		// expected format needs repeated independent declarations, all checked below.
+		if (
+			claim.positioned &&
+			!claim.final &&
+			next &&
+			finalClaim &&
+			literalClaim(question, finalClaim) &&
+			(SLOT_TYPE.test(claim.payload) || (next !== finalClaim && next.final && literalClaim(question, next))) &&
+			slotDescription(claim.payload)
+		) {
+			exclusions.push(evidence(original, claim.start, claim.end, "v19_blank_format"));
+			return false;
+		}
+		if (version === "v19" && next && declaredKeys && optionChecklist(question, original, claim, next)) {
+			exclusions.push(evidence(original, claim.start, next.start, "v19_option_checklist"));
+			return false;
+		}
+		if (sections && finalClaim?.final && claim !== finalClaim && declaredKeys) {
 			// A conditional branch may describe a different question. Only an independent, unqualified
 			// final submission can supersede such a branch. Other actual answers remain in the comparison.
 			const scope =
@@ -778,18 +911,27 @@ function analyzeDeclarations(
 				original,
 				c.start,
 				c.end,
-				c.repeatedSubject
-					? "v18_repeated_blank_subject"
-					: c.equation
-						? "v18_literal_equation"
-						: c.slotLabel
-							? "v16_question_slot_label"
-							: c.natural
-								? "v16_visible_declaration"
-								: "v12_visible_declaration",
+				c.positioned
+					? "v19_blank_declaration"
+					: c.repeatedSubject
+						? "v18_repeated_blank_subject"
+						: c.equation
+							? "v18_literal_equation"
+							: c.slotLabel
+								? "v16_question_slot_label"
+								: c.natural
+									? "v16_visible_declaration"
+									: "v12_visible_declaration",
 			),
 		),
 	];
+	if (
+		claims.some(
+			(c) =>
+				c.positioned && (SLOT_INSTRUCTION.test(displayValue(c.payload) ?? c.payload) || slotDescription(c.payload)),
+		)
+	)
+		return blocked("blank instruction is not a submitted value", items);
 	const tail = original.slice(claims[claims.length - 1].start);
 	const finalContext = tail.split(
 		/\n\s*(?:#{2,6}\s*)?(?:\*{1,2})?[（(]?(?:解析|解答过程|分析过程|推导过程|解题过程|step.by.step|analysis)[:：*\s]/iu,
@@ -812,7 +954,7 @@ function analyzeDeclarations(
 		return { status: "missing_prediction", detail: "explicit abstention", evidence: items };
 	if (
 		uncertain ||
-		(version === "v18" &&
+		(sections &&
 			(CONDITIONAL_PREFIX.test(previous.split(/[。！!；;]/u).at(-1) ?? "") ||
 				/(?:另(?:写|填|提交|给出|一(?:个|种))|再次提交)(?:一个|一种)?(?:最终)?(?:答案|选择|结果)/u.test(tail))) ||
 		(current ? negatedDeclaration(question, claims[claims.length - 1], finalContext) : NEGATED.test(finalContext)) ||
@@ -898,7 +1040,7 @@ function analyzeDeclarations(
 	if (!prediction || values.some((v) => !v)) {
 		if (interrupted) return incomplete;
 		if (
-			version === "v18" &&
+			sections &&
 			question.question_type === "fill_blank" &&
 			blankCount(question) === 1 &&
 			ASSIGNMENT.test(displayValue(last.payload) ?? "")
@@ -923,7 +1065,7 @@ function analyzeDeclarations(
 				.trim()
 		) {
 			const fragment = original.slice(last.start).trim();
-			if (transcriptionPayload(question, fragment)) {
+			if (transcriptionPayload(question, fragment, version === "v19" ? "v19" : "v16")) {
 				const start = original.indexOf(fragment, last.start);
 				return {
 					status: "needs_reformat",
@@ -935,7 +1077,7 @@ function analyzeDeclarations(
 						span: { start, end: start + fragment.length },
 						fragment,
 						line: original.slice(0, start).split("\n").length,
-						rule: TRANSCRIPTION_RULE,
+						rule: version === "v19" ? TRANSCRIPTION_RULE_V19 : TRANSCRIPTION_RULE,
 						candidateKeys: null,
 						candidateValues: null,
 					},
@@ -979,12 +1121,21 @@ function analyzeDeclarations(
 		return { status: "conflict", detail: "incompatible final declarations without a correction", evidence: items };
 	if (interrupted) {
 		const suffix = original.slice(last.end);
+		// A visibly complete selection remains closed if generation ends at an empty explanation
+		// heading. Never ignore any explanation text, a restarted submission or an actual lost socket.
+		const emptyExplanation =
+			version === "v19" &&
+			!gate?.partial &&
+			completion.finishReason === "length" &&
+			question.question_type !== "fill_blank" &&
+			last.closed &&
+			EMPTY_EXPLANATION.test(suffix);
 		const completeKey =
 			last.final && question.question_type === "single_choice" && /^[A-Za-zＡ-Ｚａ-ｚ]$/u.test(last.payload);
 		if (
 			(!last.closed && !completeKey) ||
 			(question.question_type === "fill_blank" && /^\d/u.test(last.payload) && suffix.trim() === ".") ||
-			!/^([。!！.．\s]*|[。．.]\s*(?:解释|解析|说明|理由)[:：][^?？]*)$/u.test(suffix) ||
+			(!emptyExplanation && !/^([。!！.．\s]*|[。．.]\s*(?:解释|解析|说明|理由)[:：][^?？]*)$/u.test(suffix)) ||
 			EXPLANATION.test(original.slice(last.start, last.end))
 		)
 			return incomplete;
@@ -993,8 +1144,26 @@ function analyzeDeclarations(
 		// Local per-option judgments are not a submitted set. Remove only those lines, retaining offsets.
 		// Never assemble an answer from these judgments: the model must also state its own full set.
 		const old = question.question_type === "multiple_choice" ? crossCheckChoice(question, completion) : legacy();
+		// A legacy marker can retain presentation characters. Only waive its disagreement when
+		// every marker is the exact span of an already compared, literally identical submission.
+		const sameMarkers =
+			version === "v19" &&
+			question.question_type === "fill_blank" &&
+			old.status === "conflict" &&
+			prediction.length === 1 &&
+			claims.length > 1 &&
+			claims.some((c) => c.payload !== prediction[0]) &&
+			old.evidence.length === claims.length &&
+			old.evidence.every(
+				(e, i) =>
+					["v8_visible_marker", "r1_generic_marker", "r1_content_marker"].includes(e.source) &&
+					e.channel === "content" &&
+					e.span?.start === claims[i].start &&
+					e.span.end === claims[i].end &&
+					displayValue(claims[i].payload) === prediction[0],
+			);
 		if (
-			old.status === "conflict" ||
+			(old.status === "conflict" && !sameMarkers) ||
 			(old.status === "invalid_format" &&
 				claims.length === 1 &&
 				!last.natural &&
@@ -1006,7 +1175,8 @@ function analyzeDeclarations(
 		if (
 			old.status === "valid" &&
 			JSON.stringify(old.prediction) === JSON.stringify(prediction) &&
-			old.evidence.length > 0
+			old.evidence.length > 0 &&
+			!(version === "v19" && (exclusions.length || claims.some((c) => c.positioned)))
 		)
 			return old;
 		// Keep established question-bound unit/left-hand-side handling and veto a second, independent submission.
@@ -1192,8 +1362,17 @@ export function analyzeCompletionV18(
 	return collectSubmission("v18", question, completion, gate);
 }
 
+/** Compare declarations naming a blank with the same evidence and conflict checks as ordinary answers. */
+export function analyzeCompletionV19(
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: CompletionGate,
+): RecoveryOutcomeV8 {
+	return collectSubmission("v19", question, completion, gate);
+}
+
 function collectSubmission(
-	version: "v16" | "v17" | "v18",
+	version: StatementRevision,
 	question: BlindQuestion,
 	completion: ParsedCompletion,
 	gate?: CompletionGate,
@@ -1270,6 +1449,7 @@ const COLLECTORS = new Map<string, { collect: typeof analyzeCompletionV12; infer
 	[RECOVERY_VERSION_V16, { collect: analyzeCompletionV16, inference: true }],
 	[RECOVERY_VERSION_V17, { collect: analyzeCompletionV17, inference: true }],
 	[RECOVERY_VERSION_V18, { collect: analyzeCompletionV18, inference: true }],
+	[RECOVERY_VERSION_V19, { collect: analyzeCompletionV19, inference: true }],
 ]);
 
 export function streamingRecovery(version: unknown) {
@@ -1284,14 +1464,14 @@ export function collectorFor(protocol: Pick<TextProtocol, "recovery_version">): 
 }
 
 /** B may disambiguate list notation. V must independently consume the full declared payload, in order. */
-function transcriptionPayload(q: BlindQuestion, fragment: string): readonly string[] | null {
+function transcriptionPayload(q: BlindQuestion, fragment: string, version: "v16" | "v19"): readonly string[] | null {
 	if (fragment.length > 300 || DECLINED.test(fragment) || /[\r\n?？]|(?:可能|假设|不对|改为|更正|或)/u.test(fragment))
 		return null;
 	const text = fragment.replace(/[。．.]$/u, "");
 	const annotated = text
 		.replace(/[（(]\s*(?:详见解析|见上文|见解析|见上|如上所述|理由略|解析略)\s*[)）]$/u, "")
 		.trim();
-	const marker = statementMarker(annotated, q, true);
+	const marker = statementMarker(annotated, q, true, version);
 	if (!marker?.payload || EXPLANATION.test(fragment)) return null;
 	if (q.question_type !== "fill_blank") {
 		const wrapped = normalizeWidthTrim(marker.payload);
@@ -1308,6 +1488,11 @@ function transcriptionPayload(q: BlindQuestion, fragment: string): readonly stri
 		return keys;
 	}
 	const pieces = marker.payload.split(/\s*(?:以及|和|与|及)\s*/u);
+	if (
+		marker.positioned &&
+		pieces.some((part) => SLOT_INSTRUCTION.test(displayValue(part) ?? part) || slotDescription(part))
+	)
+		return null;
 	if (pieces.length === 1 && annotated !== text) return literalFillValues(q, marker.payload);
 	if (
 		pieces.length < 2 ||
@@ -1321,7 +1506,8 @@ function transcriptionPayload(q: BlindQuestion, fragment: string): readonly stri
 /** Active V must account for the entire answer payload, even if it contains spaces, braces or units. */
 export function verifyTranscription(input: Parameters<typeof verifyPhaseBSubmission>[0]): PhaseBResult {
 	const candidate = phaseBCandidateOf(input.dOutcome);
-	const anchored = candidate?.rule === TRANSCRIPTION_RULE && input.submission.kind === "prediction";
+	const current = candidate?.rule === TRANSCRIPTION_RULE_V19;
+	const anchored = (current || candidate?.rule === TRANSCRIPTION_RULE) && input.submission.kind === "prediction";
 	const verified = anchored ? null : verifyPhaseBSubmission(input);
 	if (verified && verified.status !== "accepted") return verified;
 	const reject: PhaseBResult = {
@@ -1357,15 +1543,17 @@ export function verifyTranscription(input: Parameters<typeof verifyPhaseBSubmiss
 			(b && (b.partial || b.finishReason !== "stop" || b.reasoningContent?.trim()))
 		)
 			return reject;
-		const original = phaseBCandidateOf(analyzeCompletionV16(input.question, input.phaseA));
+		const recover = current ? analyzeCompletionV19 : analyzeCompletionV16;
+		const original = phaseBCandidateOf(recover(input.question, input.phaseA));
 		if (
-			original?.rule !== TRANSCRIPTION_RULE ||
+			!original ||
+			original.rule !== candidate.rule ||
 			original.span.start !== candidate.span.start ||
 			original.span.end !== candidate.span.end ||
 			original.kind !== candidate.kind
 		)
 			return reject;
-		const values = transcriptionPayload(input.question, span);
+		const values = transcriptionPayload(input.question, span, current ? "v19" : "v16");
 		return values && JSON.stringify(values) === JSON.stringify(input.submission.prediction)
 			? { status: "accepted", prediction: values, gate: "V_verified" }
 			: reject;

@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { buildPhaseBMessages } from "../src/text-eval/prompts-v2.ts";
 import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recovery-v8.ts";
 import {
-	analyzeCompletionV18 as analyze,
+	analyzeCompletionV19 as analyze,
 	analyzeCompletionV15,
 	collectorFor,
 	verifyTranscription,
@@ -475,6 +475,231 @@ describe("scope of a visible final section", () => {
 		});
 });
 
+describe("complete slot declarations and option-by-option analysis", () => {
+	const positions = [
+		"横线上填入",
+		"空白处应填写",
+		"在空格里应该填",
+		"这一空应填",
+		"空位中填写",
+		"这里应填入的数是",
+		"填入空格内的值为",
+		"应该填入的内容是",
+		"我认为应填入",
+		"本题最终填写的结果是",
+		"填空结果为",
+		"所填的数字为",
+		"空格的数值是",
+		"该空应为",
+		"最后应填写的表达式为",
+		"此空所填的符号是",
+		"最终填入空位的值为",
+		"The blank should be filled with",
+		"I would fill in",
+		"The missing value is",
+		"本题的空白处需填写",
+		"**横线上应填：**",
+		"填在空位里的数字为",
+		"此处的值为",
+	];
+	for (const label of positions) {
+		test(label, () => {
+			for (const [value, other] of [
+				["-7.30", "7.3"],
+				["2(x + 3)", "2(x+3)"],
+				["<", ">"],
+			] as const) {
+				const claim = `${label} $${value}$`;
+				const repeated = `${claim}。\n答案：${value}。`;
+				for (const content of [`${claim}。`, repeated, `答案：${other}。更正：${claim}。`]) {
+					const result = analyze(fill, parsedCompletion({ content }));
+					expect(result, content).toMatchObject({ status: "valid", prediction: [value] });
+					expect(
+						result.evidence.some((e) => e.span && content.slice(e.span.start, e.span.end).includes(value)),
+					).toBe(true);
+				}
+				for (const separator of ["。", "\n", "；", "，"]) {
+					for (const content of [`答案：${other}${separator}${claim}`, `${claim + separator}答案：${other}`]) {
+						const result = analyze(fill, parsedCompletion({ content }));
+						expect(result.status, content).not.toBe("valid");
+						expect(phaseBCandidateOf(result), content).toBeNull();
+					}
+				}
+			}
+		});
+	}
+	for (const content of [
+		"答案：5。空白处应填 6。",
+		"答案：5。应填入的数为：6。",
+		"答案：5。横线上填写 5 或 6。",
+		"空白处应填一个数。",
+		"空位应填什么？",
+		"空白处应填写一个合适的数值。",
+		"应填入的结果是待定。",
+		"空白处应填写的是我不知道。",
+		"示例：横线上应填 11。",
+		"例如，空位的值是 4。",
+		"如果成立，横线上填入 2。",
+		"在空格中填入合适的符号。",
+		"空格中填入正确的值。",
+		"横线上填入 4 吗？",
+		"答案：3。空格中应填入",
+		"不应填入的数字是 23。",
+		"答案：7。填入空白处的值为 8。答案：7。",
+		"The blank should be filled with 4 or 8.",
+		"空格中应填写 -2。更正：暂时不确定。",
+		"横线上应该填入（未完成）。",
+		"空白处要填写适当的数字。",
+	]) {
+		test(content, () => {
+			const r = analyze(fill, parsedCompletion({ content }));
+			expect(r.status).not.toBe("valid");
+			expect(phaseBCandidateOf(r)).toBeNull();
+		});
+	}
+	test("old runs do not acquire the new position grammar", () => {
+		const content = "答案：5。空白处应填 6。";
+		expect(collectorFor({ recovery_version: "text-recover-v18" })(fill, parsedCompletion({ content }))).toMatchObject(
+			{ status: "valid", prediction: ["5"] },
+		);
+	});
+	test("positioned statements accept a retraction only for a fresh commitment", () => {
+		for (const content of [
+			"横线上填入 9。不，横线上填入 6。",
+			"横线上应填 9。更正：空白处填入 6。",
+			"答案：9。不，空格中应填写 6。",
+			"空位应填写 9。更正：应该填入的结果为 6。",
+			"答案：9。更正：空格中应填入 6。最终答案：6。",
+		]) {
+			expect(analyze(fill, parsedCompletion({ content })), content).toMatchObject({
+				status: "valid",
+				prediction: ["6"],
+			});
+		}
+		for (const content of [
+			"答案：9。不，空格中应填 6。答案：7。",
+			"横线上填 9。更正：空格中填入 6 或 8。",
+			"横线上填 9。更正：空格中应填写",
+		]) {
+			const result = analyze(fill, parsedCompletion({ content }));
+			expect(result.status, content).not.toBe("valid");
+			expect(phaseBCandidateOf(result)).toBeNull();
+		}
+	});
+	test("only compare display forms when all older conflict spans are accounted for", () => {
+		for (const value of ["-17.0", "3(a + b)", "a(a-2)"]) {
+			const content = `答案：$${value}$\n最终答案：${value}`;
+			expect(analyze(fill, parsedCompletion({ content }))).toMatchObject({ status: "valid", prediction: [value] });
+			expect(analyze(fill, parsedCompletion({ content: `${content}\n\\boxed{6}` })).status).not.toBe("valid");
+		}
+	});
+	test("instructions are not submitted values", () => {
+		for (const target of [
+			"两个数的差",
+			"一组数据",
+			"对应的数字",
+			"合理的内容",
+			"若干个字",
+			"具体的值",
+			"适当的符号",
+			"the answer",
+			"a number",
+			"an integer",
+			"possibly 4",
+			"something",
+		]) {
+			const content = `空位应填写 ${target}。`;
+			const decision = analyze(fill, parsedCompletion({ content }));
+			expect(decision.status, content).not.toBe("valid");
+			expect(phaseBCandidateOf(decision)).toBeNull();
+		}
+		for (const content of [
+			"此处应是指题目中显示的数字 26。\n答案：8。",
+			"空格中需填入对应的数值。\n答案：8。",
+			"此空应填一个整数。\n最终答案：8。",
+		]) {
+			expect(analyze(fill, parsedCompletion({ content }))).toMatchObject({ status: "valid", prediction: ["8"] });
+		}
+	});
+	test("a new decimal, number, formula or concrete alternative always vetoes a competing answer", () => {
+		for (const other of ["4", "7.0", "甲（或者乙）", "-2（或者填另一个整数）", "a*b", "\\boxed{4}"]) {
+			const content = `空白处应填入的数值是 ${other}。答案：7。最终答案：7。`;
+			const decision = analyze(fill, parsedCompletion({ content }));
+			expect(decision.status, content).not.toBe("valid");
+			expect(phaseBCandidateOf(decision)).toBeNull();
+		}
+	});
+	test("an ambiguous discussion of form cannot on its own supply an answer", () => {
+		const discussion = "空格中要填写单位（一般写单位名称或者填单位符号）。";
+		for (const content of [discussion, `${discussion}答案：5。`, `${discussion}最终答案：5。答案：6。`]) {
+			const d = analyze(fill, parsedCompletion({ content }));
+			expect(d.status).not.toBe("valid");
+			expect(phaseBCandidateOf(d)).toBeNull();
+		}
+		const content = `${discussion}最终答案：5。答案：5。`;
+		const result = analyze(fill, parsedCompletion({ content }));
+		expect(result).toMatchObject({ status: "valid", prediction: ["5"] });
+		expect(result.evidence.some((e) => e.source === "v19_blank_format")).toBe(true);
+	});
+	test("slot lists must name exactly the available values and respect the order", () => {
+		for (const [q, content] of [
+			[fill, "空格中应填入 3 和 7。"],
+			[pair, "空白处依次填入 3 和 7 和 8。"],
+			[pair, "答案：8、7。空格中依次填入 7 和 8。"],
+			[pair, "横线上依次填入 10 和待填。"],
+			[pair, "空格中应填 2，3 或者 4。"],
+		] as const) {
+			const d = analyze(q, parsedCompletion({ content }));
+			expect(d.status, content).not.toBe("valid");
+			expect(phaseBCandidateOf(d), content).toBeNull();
+		}
+	});
+	test("only the separately submitted key set counts after a full option checklist", () => {
+		const list = "**最终结论：**\nA. 正确。\nB. 错误。\nC. **正确**（见上）。\nD. 错误。";
+		for (const [q, keys] of [
+			[single, "B"],
+			[multiple, "BD"],
+		] as const) {
+			const content = `${list}\n\n答案：${keys}。`;
+			expect(analyze(q, parsedCompletion({ content: `${content}最终答案：${keys}。` }))).toMatchObject({
+				status: "valid",
+				prediction: [...keys],
+			});
+			expect(analyze(q, parsedCompletion({ content }))).toMatchObject({ status: "valid", prediction: [...keys] });
+			for (const body of [
+				list,
+				`答案：A。\n${content}`,
+				`${content}答案：A。`,
+				`${list.replace("A. 正确。", "A. 另一个选项。")}\n答案：${keys}`,
+			]) {
+				const x = analyze(q, parsedCompletion({ content: body }));
+				expect(x.status, body).not.toBe("valid");
+				expect(phaseBCandidateOf(x)).toBeNull();
+			}
+		}
+	});
+	test("an empty explanation heading does not reopen a closed choice on length", () => {
+		const answer = "最终答案：BD。";
+		const body = `${answer}\n\n### 解答步骤\n1.`;
+		expect(analyze(multiple, parsedCompletion({ content: body, finish_reason: "length" }))).toMatchObject({
+			status: "valid",
+			prediction: ["B", "D"],
+		});
+		for (const content of [
+			`${body} 重新判断`,
+			`${body} C`,
+			`${answer}\n### 最终答案\n1.`,
+			`${answer}\n1.`,
+			`答案：A。\n${body}`,
+		]) {
+			expect(analyze(multiple, parsedCompletion({ content, finish_reason: "length" })).status).not.toBe("valid");
+		}
+		expect(
+			analyze(multiple, parsedCompletion({ content: body, finish_reason: "unknown" }), { partial: true }).status,
+		).not.toBe("valid");
+	});
+});
+
 describe("transcription of an explicit, isolated conclusion", () => {
 	for (const [q, fragment, values] of [
 		[single, "我最终选择的是【D】。", ["D"]],
@@ -493,6 +718,9 @@ describe("transcription of an explicit, isolated conclusion", () => {
 		[multiple, "最终答案：A、C 两项。", ["A", "C"]],
 		[multiple, "我选择的是 A 和 C 这两项。", ["A", "C"]],
 		[fill, "最后填写 42（见上文）。", ["42"]],
+		[fill, "横线上应填入 61（见上文）。", ["61"]],
+		[pair, "空格中依次填入 -17.00 和 +6。", ["-17.00", "+6"]],
+		[pair, "本题的空白处应该填入 56 与 93。", ["56", "93"]],
 	] as const) {
 		test(fragment, () => {
 			const content = `PRIVATE_ANALYSIS。${fragment}`;
@@ -535,6 +763,9 @@ describe("transcription of an explicit, isolated conclusion", () => {
 				["+12", "-3.00"],
 				["1/2", "3"],
 				["2", "3/4"],
+				["+6", "-17.00"],
+				["-17", "+6"],
+				["93", "56"],
 			])
 				expect(verify(fake).status).not.toBe("accepted");
 		});
