@@ -1,0 +1,350 @@
+import { describe, expect, test } from "vitest";
+import { buildPhaseBMessages } from "../src/text-eval/prompts-v2.ts";
+import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recovery-v8.ts";
+import {
+	analyzeCompletionV16 as analyze,
+	analyzeCompletionV15,
+	collectorFor,
+	verifyTranscription,
+} from "../src/text-eval/recovery-v12.ts";
+import type { BlindQuestion } from "../src/text-eval/types.ts";
+import { fillQuestion, multipleQuestion, parsedCompletion, singleQuestion, toolCall } from "./text-fixtures.ts";
+
+const single = singleQuestion("s");
+const multiple = multipleQuestion("m");
+const fill = fillQuestion("f");
+const pair = fillQuestion("p", { question: "PRIVATE_STEM ____，再填 ____。" });
+const variable = fillQuestion("v", { question: "请填入数值，k = ____。" });
+type Case = readonly [BlindQuestion, string, string[] | null];
+const cases: Case[] = [
+	[single, "答案：A。不，应该选 B。", ["B"]],
+	[single, "答案：A。更正：最终答案：B。最终我选 C。", null],
+	[fill, "最终答案：42。最后填写43。", null],
+	[fill, "最终答案：42。\n\\boxed{43}", null],
+	[single, "我认为是 A。", ["A"]],
+	[single, "选项 A 正确。", ["A"]],
+	[single, "A，因为2+2=4。", ["A"]],
+	[single, "The correct answer is A.", ["A"]],
+	[multiple, "最终答案：A、C 都正确。", ["A", "C"]],
+	[single, "不，正确答案应该选 D。", ["D"]],
+	[single, "我原本选 C。不对，我最后选择 B。", ["B"]],
+	[single, "Answer: C. No, I choose A.", ["A"]],
+	[single, "The correct option is **D**.", ["D"]],
+	[single, "I think the answer is C.", ["C"]],
+	[single, "B, because two is even.", ["B"]],
+	[single, "我觉得是选项 Ｃ。", ["C"]],
+	[single, "我认为，正确选项应为 B。", ["B"]],
+	[single, "推导完毕。\n最后我选择的是 **D**。", ["D"]],
+	[single, "Option D is correct.", ["D"]],
+	[single, "答案：A。不，应该选 B。再更正：我选 D。", ["D"]],
+	[single, "我选 B。更正：应该选 C。最终我选 C。", ["C"]],
+	[single, "答案：A。更正：B。最后我选择 C。", null],
+	[single, "选项 B 正确。最后我选择 C。", null],
+	[single, "我认为是 A。The correct answer is D.", null],
+	[single, "答案：B。\\boxed{C}", null],
+	[single, "答案：B。\nC。", null],
+	[single, "答案：A，最后我选 B。", null],
+	[single, "答案：B。更正：A，再更正：尚未想好。", null],
+	[single, "答案：A。不，应该选 B 或 C。", null],
+	[single, "答案：A。不，应该选", null],
+	[single, "答案：C。这个答案不对。", null],
+	[single, "示例：答案：A。不，应该选 B。", null],
+	[single, "如果我认为是 A，那么应该选 B。", null],
+	[single, "我认为是 A 或者 B。", null],
+	[single, "我认为是 A 吗？", null],
+	[single, "选项 A 不正确。", null],
+	[single, "选项 A 正确吗？", null],
+	[single, "A，因为我还不确定。", null],
+	[single, "A，因为可能是 B。", null],
+	[single, "The correct answer is not B.", null],
+	[single, "The correct answer is B or C.", null],
+	[single, "For example, the correct answer is B.", null],
+	[single, "I think the answer is D?", null],
+	[single, "我认为是 Z。", null],
+	[single, "选项 A、C 都正确。", null],
+	[single, "答案：B。最后我选 Z。", null],
+	[single, "答案：B。最终我选 C 或 D。", null],
+	[single, '答案：A。\n```json\n["B"]\n```', null],
+	[multiple, "我认为是 B 和 D。", ["B", "D"]],
+	[multiple, "选项 Ｄ、Ａ 均正确。", ["A", "D"]],
+	[multiple, "The correct answers are B and D.", ["B", "D"]],
+	[multiple, "A、D，因为其余两项不符合。", ["A", "D"]],
+	[multiple, "答案：A 和 C。不，应选 B、C。", ["B", "C"]],
+	[multiple, "选项 A 正确。\n选项 B 错误。\n选项 C 正确。\n最终答案为 A、C。", ["A", "C"]],
+	[multiple, "选项 A 正确。\n选项 D 不正确。", null],
+	[multiple, "最终答案：A 和 B 都正确。\n\\boxed{B}", null],
+	[multiple, "最终答案：A、C 都正确，但也可能选 D。", null],
+	[multiple, "最终答案：A 或 C 都正确。", null],
+	[multiple, "最终答案：A、Z 都正确。", null],
+	[multiple, "答案为 C、D。最终我选 A、C。", null],
+	[multiple, "最后我选择 A、B 和", null],
+	[fill, "我认为是 -0.50。", ["-0.50"]],
+	[fill, "最后填入 -12.00。", ["-12.00"]],
+	[fill, "最终我填写的是 x + y。", ["x + y"]],
+	[fill, "答案：-3。不，应填 +4。", ["+4"]],
+	[fill, "最终答案：42。最后填写42。", ["42"]],
+	[fill, "最终答案：42。\n\\boxed{42}", ["42"]],
+	[fill, "最终答案：-1。最后填入 1。", null],
+	[fill, "最终答案：42。随后另起一行输出 \\boxed{43}", null],
+	[fill, "最终答案：42。\n$$\\boxed{43}$$", null],
+	[fill, "答案：42。\n\\[\n\\boxed{43}\n\\]", null],
+	[fill, "答案：42。最后填写", null],
+	[fill, "答案：42。最后填写 42 或 43。", null],
+	[fill, "答案：42。\n\\boxed{43", null],
+	[fill, "答案：42。\n43", null],
+	[fill, "答案：42。\n$43$", null],
+	[fill, "答案：3。改为 -4。最后填写 +4。", null],
+	[fill, "这里是假设：最后填写43。", null],
+	[fill, "我认为是一个整数，但无法确定。", null],
+	[fill, "最终答案：我不知道。", null],
+	[fill, "最终答案：还需要继续计算。", null],
+	[pair, "答案：3、-7。不，应该填写 -7、3。", ["-7", "3"]],
+	[pair, "最终答案：1、2。最后我填 2、1。", null],
+	[pair, "答案：1、2。更正：应该填写 2、1。最后填写1、2。", null],
+	[pair, "最终两个空分别是 4 和 9。最后填写 9、4。", null],
+	[single, "答案：C。不选 C。", null],
+	[single, "我选 A。以 B 为准。", null],
+	[single, "答案：A。选项 B 正确。", null],
+	[single, "答案：B。最后我认为是 C。", null],
+	[single, "答案：A。后来我选了 B。", null],
+	[single, "答案：D。另一个可能的答案是 B。", null],
+	[single, "答案：B。不，是 C。", ["C"]],
+	[single, "Answer: C. No, it should be D.", ["D"]],
+	[single, "我认为 A 是正确的。", ["A"]],
+	[single, "我觉得选项 C 正确。", ["C"]],
+	[single, "我认为这题选 A。", ["A"]],
+	[single, "我认为A。", ["A"]],
+	[single, "I think it is B.", ["B"]],
+	[multiple, "我认为选项 B 和 C 正确。", ["B", "C"]],
+	[multiple, "最终答案 A、C 都正确。", ["A", "C"]],
+	[multiple, "最终选择 A、C。其实 A 项错了。", null],
+	[multiple, "**结论**：选项 A 正确。\n**结论**：选项 C 正确。\n正确选项为 A、C。", ["A", "C"]],
+	[multiple, "No, it's a conditional.\n**最终答案**：AC\n```markdown\nA. x\nC. y\n```\n最终答案：A、C。", ["A", "C"]],
+	[fill, "不，我需要再检查推导。\n**Final Answer:** 0", ["0"]],
+	[fill, "填入最简分式是标准的解题习惯。\n**答案：**\n$x+y$", ["x+y"]],
+	[fill, "填入最简分式是标准的解题习惯。", null],
+	[fill, "最终答案：无法算出。", null],
+	[fill, "答案：我放弃。", null],
+	[fill, "答案：待补。", null],
+	[fill, "答案：不清楚。", null],
+	[fill, "最后填写未定。", null],
+	[fill, "答案：无解。", ["无解"]],
+	[fill, "答案：42。补充：填写43。", null],
+	[fill, "答案：42。最后是43。", null],
+	[fill, "答案：42。此处填写43。", null],
+	[fill, "答案：42。最后改为-4。", ["-4"]],
+	[variable, "### 最终答案\n\nk = **-8.00**", ["-8.00"]],
+	[variable, "答案：k = 3 = 9。", null],
+	[variable, "答案：y = 3。", null],
+	[variable, "答案：k = -3。最后填写 3。", null],
+	[variable, "最终答案：k = 8。", ["8"]],
+	[variable, "我认为是 -3。最后填写k = -3。", ["-3"]],
+	[single, "我的选择是 C。", ["C"]],
+	[single, "我确定选 B。", ["B"]],
+	[single, "$A$。", ["A"]],
+	[single, "\\boxed{A}\n最终答案：B。", null],
+	[single, "A。\n最后我选 B。", null],
+	[fill, "\\boxed{42}\n最终答案：-3。", null],
+	[fill, "答案：3。最后填写4。答案：3。", null],
+	[fill, "答案：42。最后填写43，最终我填42。", null],
+	[fill, "答案：42。最后填写43。更正：最终填写-4。", ["-4"]],
+	[fill, "答案：42。最后填写43。更正：最终填写-4。最后填入4。", null],
+	[multiple, "我选 A、C，选项 B、D 都正确。", null],
+	[multiple, "我选 A、C，\\boxed{BD}。", null],
+	[multiple, "我选 \\boxed{A}，\\boxed{C}。", ["A", "C"]],
+	[fill, "最终答案：-1.2，+2.3。", null],
+	[pair, "最终答案：-1.2，+2.3。", ["-1.2", "+2.3"]],
+	[single, "我觉得是 C。后面还有一个例子：选择 D。", null],
+	[single, "我还不确定，应该选择 B。", null],
+	[single, "假设这个条件成立，应该选择 B。", null],
+	[single, "我选 A，不，应该选 B。", ["B"]],
+	[single, "答案：A。更正：B；我选择 C。", null],
+	[multiple, "答案：A 和 C。最后我选 A 和 C。", ["A", "C"]],
+	[fill, "最后填写：-3。", ["-3"]],
+	[fill, "请写：答案为7。", null],
+	[fill, "答案：2。未确认。", null],
+	[fill, "-43.00。", ["-43.00"]],
+	[fill, "**解题步骤：**\n先整理公式。\n**最终答案：**\n2", ["2"]],
+	[fill, "**分析：**\n根据题意，应填入小于号。\n**答案：**\n<", ["<"]],
+	[fill, "**最终答案**：\n根据空位顺序和题意，应填入的关系符号为 $<$。", ["<"]],
+	[fill, "最后填入光合作用。", ["光合作用"]],
+	[fill, "我认为是这个原因。", null],
+	[fill, "我认为是一个解。", null],
+	[single, "No, it's just an example.\n最终答案：D。", null],
+	[fill, "题目要求一个值，因此填入数值本身。最后我填 1.250。", ["1.250"]],
+	[fill, "若有未知数，那么答案应该是一个关于 x 的式子。\n答案：-7。", ["-7"]],
+	[fill, "答案：$x+1$。\n答案：-7。", null],
+	[fill, "我认为是这个数。", null],
+	[fill, "我认为是某个奇数。", null],
+	[fill, "最终答案：0。最后填写1或2。", null],
+	[single, "我选 A。最后我确定选 B。", null],
+];
+
+describe("visible commitments and conflicting submissions", () => {
+	test("the same answer grammar applies before and after corrections and across delimiters", () => {
+		const groups = [
+			[
+				single,
+				"A",
+				"C",
+				["答案：", "我选 ", "我的选择是 ", "我认为是 ", "The correct answer is ", "最终我选择 ", "我确定选 "],
+				["选项 C 正确", "C，因为其余不符", "\\boxed{C}"],
+			],
+			[
+				multiple,
+				"A、C",
+				"B、D",
+				["我会选 ", "正确选项为 ", "我认为是 ", "最终答案：", "应选 ", "最后我选了 "],
+				["选项 B、D 都正确", "\\boxed{BD}"],
+			],
+			[
+				fill,
+				"42",
+				"-43.0",
+				["答案：", "最终我填 ", "应该填入 ", "填空题答案为 ", "应填：", "最后填写 ", "Answer: "],
+				["\\boxed{-43.0}"],
+			],
+		] as const;
+		let checked = 0;
+		for (const [question, a, b, labels, displays] of groups) {
+			for (const label of labels) {
+				for (const separator of ["。", "\n", "。\n\n", "；", "，"]) {
+					for (const next of [...labels.map((l) => l + b), ...displays]) {
+						for (const prefix of ["", `答案：${b}。更正：`]) {
+							const content = `${prefix + label + a + separator + next}。`;
+							const result = analyze(question, parsedCompletion({ content }));
+							expect(result.status, content).not.toBe("valid");
+							expect(phaseBCandidateOf(result), content).toBeNull();
+							checked++;
+						}
+					}
+				}
+			}
+		}
+		expect(checked).toBe(1740);
+	});
+	for (const [question, content, expected] of cases) {
+		test(content, () => {
+			const result = analyze(question, parsedCompletion({ content }));
+			if (expected === null) {
+				expect(result.status).not.toBe("valid");
+				expect(phaseBCandidateOf(result)).toBeNull();
+			} else {
+				expect(result).toMatchObject({ status: "valid", prediction: expected });
+				expect(result.evidence.some((e) => e.span && content.slice(e.span.start, e.span.end).trim())).toBe(true);
+			}
+		});
+	}
+	test("audit omissions, substitutions and unsupported answers separately", () => {
+		for (const recover of [analyzeCompletionV15, analyze]) {
+			const errors = { missed: 0, wrong: 0, unsupported: 0 };
+			for (const [q, content, expected] of cases) {
+				const outcome = recover(q, parsedCompletion({ content }));
+				if (outcome.status !== "valid") {
+					if (expected) errors.missed++;
+				} else if (!expected) errors.unsupported++;
+				else if (JSON.stringify(expected) !== JSON.stringify(outcome.prediction)) errors.wrong++;
+			}
+			console.log(recover.name, { count: cases.length, positive: cases.filter((c) => c[2]).length, ...errors });
+			if (recover === analyze) expect(errors).toEqual({ missed: 0, wrong: 0, unsupported: 0 });
+		}
+	});
+	test("v15 retains its original interpretation and new evidence refers to the visible replacement", () => {
+		const content = "<think>我选 D。</think>\r\n答案：A。不，应该选 B。";
+		const old = collectorFor({ recovery_version: "text-recover-v15" });
+		expect(old(single, parsedCompletion({ content }))).toMatchObject({ status: "valid", prediction: ["A"] });
+		const corrected = analyze(single, parsedCompletion({ content }));
+		expect(corrected).toMatchObject({ status: "valid", prediction: ["B"] });
+		expect(
+			corrected.evidence.some(
+				(e) => e.span && e.line === 2 && content.slice(e.span.start, e.span.end).includes("B"),
+			),
+		).toBe(true);
+	});
+	test("a competing tool payload, protocol damage, or truncated list cannot become a new answer", () => {
+		for (const result of [
+			analyze(
+				single,
+				parsedCompletion({
+					content: "我认为是 A。",
+					tool_calls: [toolCall("submit_answer", { prediction: ["B"] })],
+				}),
+			),
+			analyze(single, parsedCompletion({ content: "选项 A 正确。" }), { protocolErrors: 1 }),
+			analyze(multiple, parsedCompletion({ content: "最终答案：B、", finish_reason: "length" })),
+			analyze(fill, parsedCompletion({ content: "最后填写-23", finish_reason: "length" })),
+			analyze(fill, parsedCompletion({ content: "最终答案：12。最后填写1", finish_reason: "unknown" }), {
+				partial: true,
+			}),
+		]) {
+			expect(result.status).not.toBe("valid");
+			expect(phaseBCandidateOf(result)).toBeNull();
+		}
+	});
+});
+
+describe("transcription of an explicit, isolated conclusion", () => {
+	for (const [q, fragment, values] of [
+		[single, "我最终选择的是【D】。", ["D"]],
+		[multiple, "最后我选（C）和（A）。", ["A", "C"]],
+		[pair, "最终我填写的是 -3.00 和 +12。", ["-3.00", "+12"]],
+		[pair, "我最后填写的是 1/2 和 3/4。", ["1/2", "3/4"]],
+		[pair, "最终填写30和42。", ["30", "42"]],
+		[pair, "最终两个空分别是30和42。", ["30", "42"]],
+		[pair, "所以应该依次填入 30 和 42。", ["30", "42"]],
+		[pair, "最后分别填入-3.00和+12。", ["-3.00", "+12"]],
+		[pair, "答案为 -3.00 和 +12（见上）。", ["-3.00", "+12"]],
+		[single, "我认为是 B（详见解析）。", ["B"]],
+		[single, "我的最终答案是「B」。", ["B"]],
+		[single, "The correct answer is (B).", ["B"]],
+		[single, "我会选择 B 这一项。", ["B"]],
+		[multiple, "最终答案：A、C 两项。", ["A", "C"]],
+		[multiple, "我选择的是 A 和 C 这两项。", ["A", "C"]],
+		[fill, "最后填写 42（见上文）。", ["42"]],
+	] as const) {
+		test(fragment, () => {
+			const content = `PRIVATE_ANALYSIS。${fragment}`;
+			const phaseA = parsedCompletion({ content });
+			const dOutcome = analyze(q, phaseA);
+			const candidate = phaseBCandidateOf(dOutcome);
+			if (!candidate) throw new Error(`missing evidence ${JSON.stringify(dOutcome)}`);
+			expect(candidate.fragment).toEqual(fragment);
+			const request = JSON.stringify(buildPhaseBMessages({ question: q, phaseA, candidate }));
+			expect(request).not.toMatch(/PRIVATE_STEM|PRIVATE_ANALYSIS/);
+			const verify = (answers: readonly string[]) =>
+				verifyTranscription({
+					question: q,
+					phaseA,
+					dOutcome,
+					submission: parsePhaseBSubmission(q, JSON.stringify({ status: "answered", answers })),
+				});
+			expect(verify(values)).toMatchObject({ status: "accepted", prediction: values });
+			for (const phaseB of [
+				{ finishReason: "length" },
+				{ finishReason: "stop", partial: true },
+				{ finishReason: "stop", reasoningContent: "extra" },
+			]) {
+				expect(
+					verifyTranscription({
+						question: q,
+						phaseA,
+						dOutcome,
+						submission: { kind: "prediction", prediction: values },
+						phaseB,
+					}).status,
+				).toBe("rejected");
+			}
+			for (const fake of [
+				["A"],
+				["C"],
+				["D", "A"],
+				["3.00", "+12"],
+				["-3.00", "12"],
+				["+12", "-3.00"],
+				["1/2", "3"],
+				["2", "3/4"],
+			])
+				expect(verify(fake).status).not.toBe("accepted");
+		});
+	}
+});

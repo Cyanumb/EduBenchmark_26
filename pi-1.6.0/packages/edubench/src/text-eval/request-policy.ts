@@ -25,6 +25,9 @@ export function contextRefusal(status: number | null, raw: string | undefined): 
 	const message = [body.type, body.code, body.message, body.detail]
 		.filter((item) => typeof item === "string")
 		.join(" ");
+	// A busy gateway may say "request exceeds rate limit". That is not a question-specific refusal.
+	if ((status === 500 || status === 503) && /(?:rate|quota|capacity|concurrency|overload|限流)/iu.test(message))
+		return false;
 	return /(?:context[_ -](?:length|window|size)[_ -](?:exceeded|overflow|limit)|exceed(?:s|ed)?[ _-](?:the[ _-])?context[ _-]size|context[_ -]overflow|prompt[_ -]too[_ -]long|n_ctx.{0,32}(?:exceed|small|limit)|exceed(?:s|ed)? (?:the )?(?:available |maximum )?(?:context|n_ctx)|(?:maximum|max) context length|prompt (?:is )?too long|request (?:exceeds|is too large)|too many (?:input |prompt )?tokens|n_prompt_tokens.*n_ctx|(?:prompt|input).{0,40}(?:longer than |exceeds? |too large for ).{0,30}(?:context|tokens)|上下文.{0,8}(?:超限|过长|超过))/iu.test(
 		message,
 	);
@@ -112,6 +115,18 @@ export type RetryPlan = {
 	readonly waitMs: number;
 };
 
+/** Only a recorded HTTP rejection can be retried after a fatal error. Never retry a failed disk write. */
+export function providerRejection(result: RequestResultEvent): boolean {
+	return (
+		result.status === "fatal_error" &&
+		result.http_status !== null &&
+		result.http_status >= 300 &&
+		result.http_status < 600 &&
+		!result.response &&
+		(!isPlainObject(result.stream_meta) || result.stream_meta.stop_reason !== "persistence_error")
+	);
+}
+
 /** No retry of a response, including partial answers, knowledge errors or model abstentions. */
 export function retryPlan(
 	protocol: TextProtocol,
@@ -120,13 +135,14 @@ export function retryPlan(
 ): RetryPlan | null {
 	if (
 		!protocol.inference ||
-		previous.base_phase !== "a_solve" ||
+		(previous.base_phase !== "a_solve" && previous.base_phase !== "b_submit") ||
 		previous.attempt_no >= protocol.max_requests_per_question ||
 		result.status === "response" ||
-		result.status === "fatal_error"
+		(result.status === "fatal_error" && !providerRejection(result))
 	)
 		return null;
 	if (contextRefusal(result.http_status, result.raw_text)) {
+		if (previous.base_phase === "b_submit") return null;
 		const budget = budgetFromError(result.raw_text ?? "", protocol);
 		if (!budget || outputBudget(previous.request.max_tokens, budget) >= previous.request.max_tokens) return null;
 		return { previous, budget, waitMs: 0 };

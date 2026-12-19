@@ -3,6 +3,7 @@ import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recov
 import {
 	analyzeCompletionV12,
 	analyzeCompletionV15,
+	analyzeCompletionV16,
 	collectorFor,
 	verifyTranscription,
 } from "../src/text-eval/recovery-v12.ts";
@@ -157,12 +158,12 @@ test("declarations, correction and refusal remain stable across A through Z (624
 			[f, `答案：${number}。更正：仍要继续计算。`, null],
 		];
 		for (const [question, content, label, gate] of variants) {
-			const res = analyzeCompletionV15(
-				question,
-				parsedCompletion({ content, finish_reason: gate ? "unknown" : "stop" }),
-				{ partial: !!gate },
-			);
-			expect(res.status === "valid" ? res.prediction : null, content).toEqual(label);
+			for (const recover of [analyzeCompletionV15, analyzeCompletionV16]) {
+				const res = recover(question, parsedCompletion({ content, finish_reason: gate ? "unknown" : "stop" }), {
+					partial: !!gate,
+				});
+				expect(res.status === "valid" ? res.prediction : null, content).toEqual(label);
+			}
 		}
 	}
 });
@@ -265,6 +266,40 @@ describe("independent explicit declarations", () => {
 		test(content, () => {
 			const answer = analyzeCompletionV15(question, parsedCompletion({ content }));
 			expect(answer).toMatchObject({ status: "valid", prediction });
+			expect(analyzeCompletionV16(question, parsedCompletion({ content }))).toMatchObject({
+				status: "valid",
+				prediction,
+			});
+		});
+});
+describe("v16: independent ambiguity and negative probes", () => {
+	for (const [question, content] of uncertain)
+		test(content, () => {
+			const phaseA = parsedCompletion({ content });
+			const answer = analyzeCompletionV16(question, phaseA);
+			// An explicit negation followed by the replacement is a revision in v16.
+			if (content === "答案：D。不，应该是 C。") {
+				expect(answer).toMatchObject({ status: "valid", prediction: ["C"] });
+				return;
+			}
+			expect(answer.status).not.toBe("valid");
+			const candidate = phaseBCandidateOf(answer);
+			if (candidate) {
+				for (const prediction of [
+					candidate.candidateKeys ?? candidate.candidateValues ?? ["A"],
+					["1"],
+					["2", "4"],
+				]) {
+					expect(
+						verifyTranscription({
+							question,
+							phaseA,
+							dOutcome: answer,
+							submission: { kind: "prediction", prediction },
+						}).status,
+					).not.toBe("accepted");
+				}
+			}
 		});
 });
 describe("active Phase B and independent V", () => {

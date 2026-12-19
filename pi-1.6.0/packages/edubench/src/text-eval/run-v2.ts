@@ -25,7 +25,14 @@ import {
 	verifyPhaseBSubmission,
 } from "./recovery-v8.ts";
 import { collectorFor, verifyTranscription } from "./recovery-v12.ts";
-import { contextRefusal, measurePrompt, outputBudget, type RetryPlan, retryPlan } from "./request-policy.ts";
+import {
+	contextRefusal,
+	measurePrompt,
+	outputBudget,
+	providerRejection,
+	type RetryPlan,
+	retryPlan,
+} from "./request-policy.ts";
 import { type RunStore, readStreamRecords, StorageError } from "./storage.ts";
 import type {
 	AnomalyReason,
@@ -40,6 +47,7 @@ import type {
 } from "./types.ts";
 
 export type RunV2Options = {
+	readonly service?: ServiceGuard;
 	readonly baseUrl: string;
 	readonly apiKey: string | null;
 	readonly concurrency: number;
@@ -64,6 +72,70 @@ type AttemptViewV2 = {
 	readonly intent: RequestIntentEvent;
 	readonly result: RequestResultEvent;
 };
+
+/** One guard per invocation, shared by workers. It stops dispatch and backoff, never an in-flight response. */
+export class ServiceGuard {
+	private readonly controller = new AbortController();
+	private consecutive = 0;
+
+	stop(reason: unknown): void {
+		this.controller.abort(reason);
+	}
+
+	check(): void {
+		this.controller.signal.throwIfAborted();
+	}
+
+	async backoff(ms: number): Promise<void> {
+		try {
+			await delay(ms, undefined, { signal: this.controller.signal });
+		} catch (error) {
+			this.check();
+			throw error;
+		}
+	}
+
+	/** Count fresh transport evidence only. A refusal to answer, an incorrect answer or a model length limit is a response. */
+	observe(store: RunStore, { intent, result }: AttemptViewV2): void {
+		const context = contextRefusal(result.http_status, result.raw_text);
+		if (context || (result.status === "response" && !result.partial)) {
+			this.consecutive = 0;
+			return;
+		}
+		this.check();
+		this.consecutive++;
+		const fatal = result.status === "fatal_error";
+		// Reserve the last attempt for a deliberate resume after repeated failures, even across restarts.
+		const repeated = intent.phase === "t_retry" && result.status !== "response";
+		if (!fatal && this.consecutive < 2 && !repeated) return;
+		const reason = fatal ? "fatal" : "service_unavailable";
+		store.appendDecision({
+			question_id: intent.question_id,
+			attempt_id: intent.attempt_id,
+			stage: intent.base_phase === "a_solve" ? "A" : "B",
+			collection_stage: intent.collection_stage,
+			recovery_kind: "none",
+			action: "service_paused",
+			outcome: reason,
+			source: result.status,
+			detail: {
+				http_status: result.http_status,
+				consecutive_failures: this.consecutive,
+				remaining_requests: store.protocol.max_requests_per_question - intent.attempt_no,
+			},
+		});
+		const failure = new TextRunFatalError(
+			"Evaluation paused (" +
+				reason +
+				"): " +
+				(result.error ?? result.status) +
+				". Check the service and storage before resuming the same run ID.",
+			result.http_status,
+		);
+		this.stop(failure);
+		throw failure;
+	}
+}
 
 function anomalyTerminalV2(input: {
 	readonly questionId: string;
@@ -348,6 +420,7 @@ function buildV2RequestBodyForAttempt(input: {
 }
 
 async function sendAttemptV2(input: {
+	readonly service: ServiceGuard;
 	readonly question: BlindQuestion;
 	readonly store: RunStore;
 	readonly options: RunV2Options;
@@ -358,6 +431,7 @@ async function sendAttemptV2(input: {
 	readonly aOutcome: RecoveryOutcomeV8 | null;
 }): Promise<AttemptViewV2> {
 	const { question, store, options, pendingAction, attemptNo } = input;
+	input.service.check();
 	const built = buildV2RequestBodyForAttempt({
 		question,
 		store,
@@ -366,6 +440,7 @@ async function sendAttemptV2(input: {
 		aOutcome: input.aOutcome,
 	});
 	const budget = input.retry ? input.retry.budget : await measurePrompt(built.body, store.protocol, options.apiKey);
+	input.service.check();
 	const request = {
 		seed: built.seed,
 		body: { ...built.body, max_tokens: outputBudget(built.body.max_tokens, budget) },
@@ -504,6 +579,7 @@ export async function runQuestionV2(
 		throw new StorageError("v2 protocol is missing phase_b_enabled");
 	}
 	const phaseBMode = phaseBModeOf(store.protocol);
+	const service = options.service ?? new ServiceGuard();
 	const attempts = await loadAttemptsV2(question.id, store);
 	const maxRequests = store.protocol.max_requests_per_question;
 	let cursor = 0;
@@ -650,7 +726,8 @@ export async function runQuestionV2(
 			attempt = existing;
 			if (
 				attempt.result.status === "fatal_error" &&
-				!contextRefusal(attempt.result.http_status, attempt.result.raw_text)
+				!contextRefusal(attempt.result.http_status, attempt.result.raw_text) &&
+				(!store.protocol.inference || !providerRejection(attempt.result))
 			) {
 				throw new TextRunFatalError(
 					`Saved fatal request error (${attempt.result.error ?? "unknown"})`,
@@ -689,8 +766,9 @@ export async function runQuestionV2(
 				}
 				break;
 			}
-			if (retry?.waitMs) await delay(retry.waitMs);
+			if (retry?.waitMs) await service.backoff(retry.waitMs);
 			attempt = await sendAttemptV2({
+				service,
 				retry,
 				question,
 				store,
@@ -701,15 +779,7 @@ export async function runQuestionV2(
 				aOutcome,
 			});
 			attemptsUsed++;
-			if (
-				attempt.result.status === "fatal_error" &&
-				!contextRefusal(attempt.result.http_status, attempt.result.raw_text)
-			) {
-				throw new TextRunFatalError(
-					`Provider rejected the request as fatal (${attempt.result.http_status ?? "?"}): ${attempt.result.error ?? ""}`,
-					attempt.result.http_status,
-				);
-			}
+			service.observe(store, attempt);
 		}
 
 		retry = null;
@@ -719,10 +789,17 @@ export async function runQuestionV2(
 		if (result.status !== "response") {
 			const context = contextRefusal(result.http_status, result.raw_text);
 			retry = retryPlan(store.protocol, attempt.intent, result);
+			const exhausted = providerRejection(result) && attemptsUsed === maxRequests;
 			decision({
 				attemptId: attempt.intent.attempt_id,
 				stage: pendingAction === "b_submit" ? "B" : "A",
-				action: context ? "context_limit" : "transient_failure",
+				action: context
+					? "context_limit"
+					: exhausted
+						? "budget_exhausted"
+						: existing && retry
+							? "resume_transport_retry"
+							: "transient_failure",
 				outcome: result.status,
 				source: null,
 				detail: {
@@ -741,12 +818,16 @@ export async function runQuestionV2(
 					questionId: question.id,
 					reason: "request_failed",
 					attempted: attemptsUsed > 0,
-					source: context ? "v2_context_limit" : "v2_request_failed_no_response",
+					source: context
+						? "v2_context_limit"
+						: exhausted
+							? "v2_provider_rejections_exhausted"
+							: "v2_request_failed_no_response",
 					stage: "none",
 					attemptsUsed,
 					recoveryKind: "none",
 				});
-			} else if (phaseBMode === "shadow" && pendingAction === "b_submit") {
+			} else if (phaseBMode === "shadow" && pendingAction === "b_submit" && !exhausted) {
 				terminal = shadowTerminal({
 					gateOutcome: result.status,
 					gateDetail: { error: result.error ?? null, http_status: result.http_status },
@@ -757,7 +838,7 @@ export async function runQuestionV2(
 					outcome: aOutcome,
 					stage: "B",
 					recoveryKind: "none",
-					sourceOverride: "v2_phase_b_transport_failed",
+					sourceOverride: exhausted ? "v2_provider_rejections_exhausted" : "v2_phase_b_transport_failed",
 					reasonOverride: "parse_error",
 				});
 			}

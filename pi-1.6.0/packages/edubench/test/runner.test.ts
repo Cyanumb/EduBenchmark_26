@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -357,6 +357,7 @@ describe("single-inference benchmark runner", () => {
 	test.skipIf(process.platform === "win32")("rejects an asset that escapes the dataset root", async () => {
 		await writeFile(join(root, "external.png"), Buffer.from(PNG, "base64"));
 		const inside = join(root, "model-config");
+		await mkdir(inside);
 		await symlink(join(root, "external.png"), join(inside, "escape.png"));
 		await expect(validateQuestionAssets({ ...QUESTION, imgUrl: "escape.png" }, inside)).rejects.toThrow(
 			"Image asset escapes dataset root: escape.png",

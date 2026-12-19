@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
-import { callCompletionStream } from "../src/text-eval/client.ts";
+import { callCompletionStream, replayStream, type StreamChunkEvent } from "../src/text-eval/client.ts";
 import { buildAPromptMessages, buildV2ARequestBody } from "../src/text-eval/prompts-v2.ts";
 import { singleQuestion } from "./text-fixtures.ts";
 
@@ -27,6 +27,7 @@ const done = "data: [DONE]\n\n";
 async function collect(
 	chunks: string[],
 	options: { queue?: number; first?: number; idle?: number; total?: number; wait?: number[]; headers?: number } = {},
+	records: StreamChunkEvent[] = [],
 ) {
 	const server = createServer(async (_req, res) => {
 		if (options.headers) await delay(options.headers);
@@ -46,6 +47,7 @@ async function collect(
 	try {
 		return await callCompletionStream({
 			apiKey: null,
+			onChunk: (event) => records.push(event),
 			body,
 			baseUrl: `http://127.0.0.1:${addr.port}/v1`,
 			idleTimeoutMs: options.idle ?? 150,
@@ -59,6 +61,59 @@ async function collect(
 	}
 }
 describe("SSE integrity and deadlines", () => {
+	const replay = (records: StreamChunkEvent[]) =>
+		replayStream({ model: body.model, idleTimeoutMs: 150, totalTimeoutMs: 3000 }, records);
+	for (const [name, wire, partial, finish] of [
+		["final frame without trailing newline", frame("42", "stop").trimEnd(), false, "stop"],
+		["split CRLF stop", (frame("A") + frame("", "stop")).replaceAll("\n", "\r\n"), false, "stop"],
+		["terminal accounting only", `${frame("A", "stop")}data: {"choices":[],"usage":{}}\n\n`, false, "stop"],
+		["no finish or sentinel", frame("A"), true, "unknown"],
+		["no finish with sentinel", frame("A") + done, true, "unknown"],
+		["model limit is independent of clean EOF", frame("4", "length"), false, "length"],
+		["damaged tail", `${frame("42", "stop")}data: {"choices":`, true, "stop"],
+		["malformed delta", `${frame("A", "stop")}data: {"choices":[{"delta":4}]}\n\n`, true, "stop"],
+		["damaged text", frame("A\uFFFD", "stop"), true, "stop"],
+		["additional nonempty delta", frame("A", "stop") + frame("C"), true, "stop"],
+	] as const) {
+		test(`wire and replay agree: ${name}`, async () => {
+			const records: StreamChunkEvent[] = [];
+			const result = await collect([wire.slice(0, 19), wire.slice(19)], {}, records);
+			const expected = { partial, completion: { finishReason: finish } };
+			expect(result).toMatchObject(expected);
+			expect(replay(records)).toMatchObject({
+				...expected,
+				meta: {
+					done_seen: result.meta.done_seen,
+					stop_reason: result.meta.stop_reason,
+					protocol_errors: result.meta.protocol_errors,
+				},
+			});
+		});
+	}
+	test("timeout after a stop is not a clean EOF on the wire or on disk", async () => {
+		const records: StreamChunkEvent[] = [];
+		const result = await collect([frame("42", "stop"), done], { wait: [0, 500], idle: 100 }, records);
+		expect(result).toMatchObject({ status: "transient_error", partial: true, meta: { stop_reason: "idle_timeout" } });
+		expect(replay(records)).toMatchObject({ partial: true, meta: { stop_reason: "idle_timeout" } });
+	});
+	test("legacy derived records alone still require both finish and done", () => {
+		const records: StreamChunkEvent[] = [
+			{ kind: "token", channel: "content", delta: "A", at_ms: 1, index: null },
+			{ kind: "finish", finish_reason: "stop", at_ms: 2 },
+		];
+		expect(replay(records)?.partial).toBe(true);
+		expect(replay([...records, { kind: "done", at_ms: 3 }])?.partial).toBe(false);
+	});
+	for (const content of ["A", "42", "最终答案：42"]) {
+		test(`normal EOF accepts stop without a sentinel ${content}`, async () => {
+			expect(await collect([frame(content, "stop")])).toMatchObject({
+				status: "response",
+				partial: false,
+				completion: { content, finishReason: "stop" },
+				meta: { done_seen: false, protocol_errors: 0 },
+			});
+		});
+	}
 	test("accounting is optional; no tokens are invented", async () => {
 		const result = await collect([frame("最终答案：B。", "stop"), done]);
 		expect(result).toMatchObject({

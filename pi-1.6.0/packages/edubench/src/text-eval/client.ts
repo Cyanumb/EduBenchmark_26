@@ -164,15 +164,13 @@ export async function callCompletion(input: CallCompletionInput): Promise<Comple
 	return { status: "response", http_status: response.status, duration_ms: duration, completion };
 }
 
+type Interruption = "queue_timeout" | "first_token_timeout" | "idle_timeout" | "total_timeout" | "transport_error";
+
 export type StreamStopReason =
+	| Interruption
 	| "done"
 	| "finish_eof"
 	| "eof_no_done"
-	| "queue_timeout"
-	| "first_token_timeout"
-	| "idle_timeout"
-	| "total_timeout"
-	| "transport_error"
 	| "protocol_error"
 	| "persistence_error"
 	| "http_error"
@@ -206,6 +204,7 @@ export type StreamMeta = {
 
 export type StreamChunkEvent =
 	| { readonly kind: "sse_chunk"; readonly text: string; readonly at_ms: number }
+	| { readonly kind: "interruption"; readonly reason: Interruption; readonly at_ms: number }
 	| {
 			readonly kind: "token";
 			readonly channel: "reasoning_content" | "content" | "tool_calls";
@@ -288,6 +287,7 @@ function createStreamDecoder(input: DecoderOptions, emit: (event: StreamChunkEve
 	let finishReason: string | null = null;
 	let finishSeen = false;
 	let doneSeen = false;
+	let cleanEof = false;
 	let usagePresent = false;
 	let timingsPresent = false;
 	let timingsValue: unknown = null;
@@ -403,6 +403,10 @@ function createStreamDecoder(input: DecoderOptions, emit: (event: StreamChunkEve
 	};
 	let stopReading = false;
 	const processSseBlock = (block: string): void => {
+		if (block.includes("\uFFFD")) {
+			protocolErrors++;
+			protocolError = "damaged SSE text";
+		}
 		const dataLines: string[] = [];
 		for (const rawLine of block.split(/\r?\n/u)) {
 			if (rawLine.startsWith(":")) continue;
@@ -410,15 +414,12 @@ function createStreamDecoder(input: DecoderOptions, emit: (event: StreamChunkEve
 				let data = rawLine.slice(5);
 				if (data.startsWith(" ")) data = data.slice(1);
 				dataLines.push(data);
-			}
-		}
-		if (dataLines.length === 0) {
-			if (block.split(/\r?\n/u).some((line) => line.trim() && !/^(?::|event:|id:|retry:)/u.test(line))) {
+			} else if (rawLine.trim() && !/^(?:event:|id:|retry:)/u.test(rawLine)) {
 				protocolErrors++;
-				protocolError = "unrecognized SSE block";
+				protocolError = "unrecognized SSE field";
 			}
-			return;
 		}
+		if (dataLines.length === 0) return;
 		const data = dataLines.join("\n");
 		if (data.trim() === "[DONE]") {
 			doneSeen = true;
@@ -485,6 +486,16 @@ function createStreamDecoder(input: DecoderOptions, emit: (event: StreamChunkEve
 				? choice.message
 				: null;
 		if (
+			(choice.delta != null && !isPlainObject(choice.delta)) ||
+			(choice.message != null && !isPlainObject(choice.message)) ||
+			(choice.finish_reason != null && (typeof choice.finish_reason !== "string" || !choice.finish_reason.trim())) ||
+			(deltaFields?.tool_calls != null && !Array.isArray(deltaFields.tool_calls))
+		) {
+			protocolErrors++;
+			protocolError = "malformed choice in SSE";
+			return;
+		}
+		if (
 			finishSeen &&
 			(choice.finish_reason ||
 				deltaFields?.content ||
@@ -529,7 +540,11 @@ function createStreamDecoder(input: DecoderOptions, emit: (event: StreamChunkEve
 		}
 		if (Array.isArray(delta.tool_calls)) {
 			for (const [arrayIndex, rawCall] of delta.tool_calls.entries()) {
-				if (!isPlainObject(rawCall)) continue;
+				if (!isPlainObject(rawCall)) {
+					protocolErrors++;
+					protocolError = "malformed tool delta";
+					continue;
+				}
 				const index =
 					typeof rawCall.index === "number" && Number.isInteger(rawCall.index) ? rawCall.index : arrayIndex;
 				const stateExisted = toolCalls.has(index);
@@ -598,6 +613,7 @@ function createStreamDecoder(input: DecoderOptions, emit: (event: StreamChunkEve
 		},
 		eof() {
 			drainSse(true);
+			cleanEof = true;
 		},
 		get done() {
 			return doneSeen;
@@ -608,11 +624,13 @@ function createStreamDecoder(input: DecoderOptions, emit: (event: StreamChunkEve
 		meta,
 		finish(duration: number, interruption?: StreamStopReason) {
 			const reason = interruption ?? (doneSeen ? "done" : finishSeen ? "finish_eof" : "eof_no_done");
-			if (!doneSeen && sseBuffer.trim().length > 0) {
+			if (sseBuffer.trim().length > 0) {
 				protocolErrors++;
-				protocolError = "unfinished SSE frame";
+				protocolError = doneSeen ? "data after DONE" : "unfinished SSE frame";
 			}
-			const partial = !finishSeen || !doneSeen || protocolErrors > 0 || !!interruption;
+			// Transport completeness and generation length are independent. The collector still gates "length".
+			const terminalEof = cleanEof && (finishReason === "stop" || finishReason === "length");
+			const partial = !finishSeen || !(doneSeen || terminalEof) || protocolErrors > 0 || !!interruption;
 			const completion = buildCompletion(reason, duration);
 			return { completion, partial, meta: meta(reason, duration), error: protocolError };
 		},
@@ -631,8 +649,19 @@ export function replayStream(input: DecoderOptions, records: readonly unknown[])
 		.map((entry) => (isPlainObject(entry) && isPlainObject(entry.record) ? entry.record : entry))
 		.filter(isPlainObject);
 	const raw = chunks.some((chunk) => chunk.kind === "sse_chunk");
+	let interruption: Interruption | undefined;
 	for (const record of chunks) {
 		if (typeof record.at_ms === "number") at = Math.max(at, record.at_ms);
+		if (record.kind === "interruption") {
+			interruption =
+				record.reason === "idle_timeout" ||
+				record.reason === "total_timeout" ||
+				record.reason === "first_token_timeout" ||
+				record.reason === "queue_timeout"
+					? record.reason
+					: "transport_error";
+			continue;
+		}
 		if (raw) {
 			if (record.kind === "sse_chunk" && typeof record.text === "string" && !decoder.done)
 				decoder.push(record.text, at);
@@ -656,8 +685,14 @@ export function replayStream(input: DecoderOptions, records: readonly unknown[])
 		else decoder.push("data: invalid\n\n", at);
 	}
 	if (!records.length) return null;
-	const decoded = decoder.finish(at);
-	if (!decoded.completion || (!decoded.meta.token_events && !decoded.meta.finish_reason)) return null;
+	// Replay the final unterminated block just as the live reader does at a normal EOF.
+	if (raw && !interruption && !decoder.done) decoder.eof();
+	const decoded = decoder.finish(at, interruption);
+	if (
+		!decoded.completion ||
+		(!decoded.meta.token_events && !decoded.meta.finish_reason && !decoded.meta.protocol_errors)
+	)
+		return null;
 	const meta = { ...decoded.meta, recovered_from_stream: true, stream_records: records.length, raw_frames: raw };
 	const data = decoded.completion.raw;
 	const completion = { ...decoded.completion, raw: { ...(isPlainObject(data) ? data : {}), _stream: meta } };
@@ -670,14 +705,14 @@ export async function callCompletionStream(input: StreamingCallInput): Promise<S
 	const elapsed = () => Math.round(performance.now() - started);
 	const controller = new AbortController();
 	let deadline: ReturnType<typeof setTimeout> | undefined;
-	let timeout: StreamStopReason | undefined;
+	let timeout: Interruption | undefined;
 	let diskError: string | null = null;
-	const abort = (reason: StreamStopReason) => {
+	const abort = (reason: Interruption) => {
 		if (controller.signal.aborted) return;
 		timeout = reason;
 		controller.abort();
 	};
-	const arm = (reason: StreamStopReason, ms: number) => {
+	const arm = (reason: Interruption, ms: number) => {
 		clearTimeout(deadline);
 		deadline = setTimeout(() => abort(reason), ms);
 	};
@@ -775,6 +810,15 @@ export async function callCompletionStream(input: StreamingCallInput): Promise<S
 		};
 	} catch (error) {
 		const duration_ms = elapsed();
+		const cause = timeout ?? "transport_error";
+		// Preserve a lost socket or timeout after finish_reason even if the process exits before request_result.
+		if (diskError === null && decoder.raw.length) {
+			try {
+				input.onChunk?.({ kind: "interruption", reason: cause, at_ms: duration_ms });
+			} catch (writeError) {
+				diskError = writeError instanceof Error ? writeError.message : String(writeError);
+			}
+		}
 		if (diskError !== null) {
 			return {
 				status: "fatal_error",
@@ -786,7 +830,6 @@ export async function callCompletionStream(input: StreamingCallInput): Promise<S
 				meta: decoder.meta("persistence_error", duration_ms),
 			};
 		}
-		const cause = timeout ?? "transport_error";
 		const { completion, meta } = decoder.finish(duration_ms, cause);
 		return {
 			status: "transient_error",
