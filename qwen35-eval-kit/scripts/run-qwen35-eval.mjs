@@ -156,7 +156,7 @@ Common options:
   --base-url <url>          Use an already-running external server instead of managing one (needs --server-props or live /props)
   --server-props <file>     server-props JSON for external mode (optional; fetched from /props if omitted)
   --backend-build <text>    Expected build_info (defaults to the live /props build_info)
-  --parallel <n>            Server slots (default from preset/GPU profile)
+  --parallel <n>            Server slots (managed v2 test defaults to 1, Dev uses the device profile)
   --concurrency <n>         Client concurrency (1..parallel, default matches slots)
   --thinking-control <key>  enable_thinking | thinking | reasoning_effort | none (off only)
   --backend <name>          llama.cpp | vllm | sglang | openai-compatible (external)
@@ -408,7 +408,7 @@ function sanitizeBaseUrl(value) {
 	return href;
 }
 
-function resolveServerConfig(values, presets, modelCtx) {
+function resolveServerConfig(values, presets, modelCtx, command) {
 	const defs = presets.defaults;
 	const preset = modelCtx.preset;
 	const requestedGib = parseGpuGib(values.get("gpu"));
@@ -422,10 +422,20 @@ function resolveServerConfig(values, presets, modelCtx) {
 		profile = vramKey ? preset.profiles[vramKey] : null;
 		profileSource = requestedGib !== null ? "explicit --gpu" : detectedGib !== null ? "nvidia-smi" : "preset default";
 	}
-	const parallel = intOption(values, "parallel", profile?.parallel ?? defs.parallel_default, 1, 1024);
+	// A memory profile alone cannot establish answer stability. Scale a managed production run only by request.
+	const streaming = values.get("collection-protocol") !== "text-collect-v1";
+	const serialDefault = streaming && !values.has("base-url") && (command === "preflight" || (values.get("split") ?? "test") === "test");
+	const defaultSlots = serialDefault ? intOption(values, "concurrency", 1, 1, 1024) : (profile?.parallel ?? defs.parallel_default);
+	const parallel = intOption(values, "parallel", defaultSlots, 1, 1024);
 	const concurrency = intOption(values, "concurrency", parallel, 1, parallel);
 	const threads = intOption(values, "threads", profile?.threads ?? defs.threads_default, 1, 1024);
-	const ctxPerSlot = intOption(values, "ctx-per-slot", profile?.ctx_per_slot ?? preset?.ctx_per_slot_default ?? defs.ctx_per_slot_default, 4096, 8000000);
+	const ctxPerSlot = intOption(
+		values,
+		"ctx-per-slot",
+		profile?.ctx_per_slot ?? preset?.ctx_per_slot_default ?? defs.ctx_per_slot_default,
+		streaming ? 2 : 4096,
+		8000000,
+	);
 	const maxTokens = intOption(values, "max-tokens", preset?.max_tokens_default ?? defs.max_tokens_default, 1, 1000000);
 	const batchSize = intOption(values, "batch-size", profile?.batch_size ?? defs.batch_size_default, 1, 65536);
 	const ubatchSize = intOption(values, "ubatch-size", profile?.ubatch_size ?? defs.ubatch_size_default, 1, 65536);
@@ -464,7 +474,8 @@ function resolveServerConfig(values, presets, modelCtx) {
 		ubatch_size: ubatchSize,
 		n_gpu_layers: nGpuLayers,
 		max_tokens: maxTokens,
-		reserve_tokens: reserve,
+		reserve_tokens: streaming ? null : reserve,
+		context_policy: streaming ? "measure-near-limit" : "legacy-reserve",
 		timeout_ms: timeoutMs,
 		retry_backoff_ms: retryBackoffMs,
 		server_start_timeout_ms: serverStartTimeoutMs,
@@ -620,7 +631,7 @@ async function buildPlan(command, values, presets) {
 	const modelCtx = await resolveModelContext(values, presets);
 	const thinking = resolveThinking(values, modelCtx, command === "run" || command === "resume");
 	const sampling = resolveSampling(presets, values, modelCtx);
-	const server = resolveServerConfig(values, presets, modelCtx);
+	const server = resolveServerConfig(values, presets, modelCtx, command);
 	if (values.has("backend") && values.get("backend") !== "llama.cpp" && !values.has("server-props"))
 		throw new Error("External deployments without /props need --server-props from prepare-deployment.mjs");
 	const collectionProtocol = values.get("collection-protocol") ?? "text-collect-v2";

@@ -532,6 +532,46 @@ async function main() {
 		const devBlindPath = join(tmp, "dev_blind.json");
 		writeFileSync(devBlindPath, `${JSON.stringify(devBlindRows, null, 2)}\n`, "utf8");
 		const runsDir = join(tmp, "runs");
+		const classBlind = join(tmp, "synthetic-class.json");
+		writeFileSync(classBlind, JSON.stringify(shape.blind));
+		const formalArgs = [
+			RUNNER_SCRIPT,
+			"run",
+			"--dry-run",
+			"--preset",
+			"qwen3.5-2b",
+			"--gpu",
+			"24",
+			"--thinking",
+			"high",
+			"--split",
+			"test",
+			"--blind",
+			classBlind,
+			"--model-file",
+			fakeModel,
+			"--llama-server",
+			fakeServer,
+			"--runs-dir",
+			runsDir,
+			"--run-id",
+			"test-plan",
+		];
+		const formal = node(formalArgs);
+		const planFormal = formal.status === 0 ? JSON.parse(formal.stdout) : null;
+		check(
+			"runner.formal_default_serial",
+			planFormal?.server.parallel === 1 &&
+				planFormal.server.concurrency === 1 &&
+				planFormal.protocol.phase_b_mode === "active" &&
+				planFormal.client_args.includes("--no-shuffle"),
+			formal.stderr,
+		);
+		const measured = node([...formalArgs, "--parallel", "4", "--concurrency", "2"]);
+		const measuredPlan = measured.status === 0 ? JSON.parse(measured.stdout) : null;
+		check("runner.formal_measured_concurrency", measuredPlan?.server.parallel === 4 && measuredPlan.server.concurrency === 2, measured.stderr);
+		const small = node([...formalArgs, "--ctx-per-slot", "2048", "--max-tokens", "1536"]);
+		check("runner.v2_small_context", small.status === 0 && JSON.parse(small.stdout).server.context_policy === "measure-near-limit", small.stderr);
 		const dryRun = node([
 			RUNNER_SCRIPT,
 			"run",

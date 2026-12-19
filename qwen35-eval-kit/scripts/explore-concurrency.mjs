@@ -1,7 +1,7 @@
 // Blind Dev-only sweep. All arms go through the same launcher, warm-up, storage and seal checks.
 import { spawn, execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -252,7 +252,14 @@ async function metrics(root, runId, gpu, baseline) {
 		}
 	}
 	const peak = gpu.length ? Math.max(...gpu.map((g) => g.peak_mib)) : null;
+	const streams = join(dir, "streams");
+	const streamBytes = existsSync(streams)
+		? readdirSync(streams)
+				.filter((name) => name.endsWith(".jsonl"))
+				.reduce((sum, name) => sum + statSync(join(streams, name)).size, 0)
+		: 0;
 	const stats = {
+		stream_bytes: streamBytes,
 		run_id: runId,
 		thinking: protocol.thinking,
 		concurrency: protocol.concurrency,
@@ -380,6 +387,7 @@ async function main() {
 	write(samplePath, sample);
 	const report = {
 		schema: "edubench-dev-sweep-v1",
+		session_id: randomUUID().slice(0, 12),
 		repeats: opts.repeats,
 		modes: opts.modes,
 		levels: opts.levels,
@@ -400,7 +408,7 @@ async function main() {
 		for (let repeat = 1; repeat <= opts.repeats; repeat++) {
 			let baseline = null;
 			for (const level of opts.levels) {
-				const runId = "dev-" + thinking + "-r" + repeat + "-c" + level;
+				const runId = `dev-${report.session_id}-${thinking}-r${repeat}-c${level}`;
 				console.log(new Date().toISOString(), runId);
 				const gpu = await runArm(
 					[
