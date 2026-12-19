@@ -205,7 +205,14 @@ async function main() {
 				/6\.40? tok\/s/u.test(rec4090.forbidden.np_64) &&
 				/30-minute/u.test(rec4090.forbidden.np_64) &&
 				rec4090?.experimental?.["--backend-sampling"]?.status === "experimental_not_approved" &&
-				rec4090?.experimental?.["--backend-sampling"]?.e3_measured === null,
+				rec4090?.experimental?.["--backend-sampling"]?.e3_measured?.session === "e3-20261219T075728Z" &&
+				rec4090?.experimental?.["--backend-sampling"]?.e3_measured?.sample_rows === 100 &&
+				rec4090?.experimental?.["--backend-sampling"]?.e3_measured?.default_chain_np16?.off?.valid_qps === 0.115 &&
+				rec4090?.experimental?.["--backend-sampling"]?.e3_measured?.default_chain_np16?.high?.raw_agreement_vs_np1 === 0.9531 &&
+				rec4090?.experimental?.["--backend-sampling"]?.e3_measured?.backend_sampling_np16?.off?.speedup_valid_qps_vs_np1 === 4.33 &&
+				rec4090?.experimental?.["--backend-sampling"]?.e3_measured?.backend_sampling_np16?.high?.speedup_valid_qps_vs_np1 === 6.17 &&
+				rec4090?.experimental?.["--backend-sampling"]?.e3_measured?.backend_sampling_np16?.off?.common_accuracy_delta_pp_vs_np1 === -3.66 &&
+				!rec4090.server_args.includes("--backend-sampling"),
 		);
 		const twoB24 = presets.models["qwen3.5-2b"].profiles["24"];
 		check(

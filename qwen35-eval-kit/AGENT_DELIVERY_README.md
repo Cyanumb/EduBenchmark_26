@@ -106,9 +106,9 @@
   - **`--ctx-size` 是总上下文** = `parallel × ctx_per_slot`。上例 `parallel=16, ctx_per_slot=16384 → 262144`。
   - `/props` 中 `default_generation_settings.n_ctx` 是**每槽**上下文，必须 `>= max_tokens + 4096`。
   - `total_slots` 必须等于你启动时的 `--parallel`，且 `>= 客户端 --concurrency`。
-  - **RTX 4090 D 24GB 候选推荐档（Qwen3.5-2B Q4_K_M，b11669，Sampling B；待 E3 实机对照最终确认，非已证最优档）**：`--parallel 16 --ctx-size 262144 --threads 16`，配 `512/128`、`q8_0/q8_0` KV、`--flash-attn on`（其余同上）。`--threads 16` 对齐容器 16 核 CPU 配额；预设 `defaults.threads_default=16`，`qwen3.5-2b` 的 24GB profile 默认解析为该形状，可用 `--threads` 显式覆盖（对比轮次必须一致）。
-  - **禁止在默认 CPU 采样链下使用 `np=64`**：采样配置 B 的 per-token 采样在 64 个活跃槽下被串行放大，实测单槽仅 **6.40 tok/s**（聚合约 412 tok/s），12,288 token 最坏约 32 分钟，必撞 30 分钟请求超时；`np=16` 单槽约 24.43 tok/s、聚合约 390.9 tok/s、12,288 token 最坏约 8.4 分钟，是 E3 完成前的**候选推荐档**，最终最优并发以 E3 六卷实测为准。
-  - **`--backend-sampling` 仅为实验项**：b11669 后端采样在合成探针中把 np=64 单槽拉到 42.07 tok/s（聚合约 2,755 tok/s）、np=16 单槽 125.25 tok/s（聚合约 2,004 tok/s），但未经完整质量/一致性/工具调用/seed 回归及 E3 实测定论，**不是默认推荐配置**，不要直接用于正式评测；预设中在 E3 数据回齐前保留 `e3_measured=null`。
+  - **RTX 4090 D 24GB 默认档（Qwen3.5-2B Q4_K_M，b11669，Sampling B；E3 实测冻结形状，非已证最优档）**：`--parallel 16 --ctx-size 262144 --threads 16`，配 `512/128`、`q8_0/q8_0` KV、`--flash-attn on`（其余同上）。`--threads 16` 对齐容器 16 核 CPU 配额；预设 `defaults.threads_default=16`，`qwen3.5-2b` 的 24GB profile 默认解析为该形状，可用 `--threads` 显式覆盖（对比轮次必须一致）。
+  - **默认 CPU 采样链的 E3 实测（`e3-20261219T075728Z`，100 题盲 Dev、每臂单次对照）**：`np=16` 相对 `np=1` 有效 QPS 仅 Off 0.094→0.115（**1.22×**）/ High 0.024→0.040（**1.66×**），单题 p95 分别由 57.1 s / 58.0 s 恶化到 **478.9 s / 549.5 s**，GPU 平均利用率 25.4% / 19.6%、平均功耗 101.7 W / 92.3 W、峰值显存约 4.1 GiB。High 保持 **95.31%** 原样一致率与 88.31% 准确率；Off 覆盖 88/100、准确率 82.95%、原样一致率 84.34%。因此 `np=16` 是实测冻结形状而非已证最优档；对延迟敏感或单卡独占场景优先 `np=1`。**禁止默认 CPU 采样链下使用 `np=64`**：per-token 采样在 64 个活跃槽下被串行放大，实测单槽仅 **6.40 tok/s**（聚合约 412 tok/s），12,288 token 最坏约 32 分钟，必撞 30 分钟请求超时。
+  - **`--backend-sampling` 仅为显式可选实验项（不设为正式默认）**：E3 实测（`e3-20261219T075728Z`，单次 100 题）在 `np=16` 下把有效 QPS 提升到 Off **0.407**（相对 `np=1` **4.33×**、相对 `np=16` **3.55×**）/ High **0.150**（**6.17×** / **3.72×**），墙钟 216.1 s / 514.1 s，GPU 平均利用率 74.9% / 77.7%，平均功耗 208.2 W / 220.6 W，峰值显存 4,297 / 4,183 MiB；单题 p95 仍高于 `np=1`（139.3 s / 200.5 s）。一致性代价：相对 `np=1` 原样一致率 Off **79.27%**（共同准确率 **-3.66pp**，准确率 82.95%）、High **91.18%**（共同准确率 +1.47pp，准确率 89.61%）；单次对照无法完全分离后端采样与 Sampling B 随机波动。预设 `status` 保持 `experimental_not_approved`、`e3_measured` 已回填实测；未经重复配对验证与终审不得设为默认，也不得与默认档混比。
   - PowerShell 等价写法：
     ```powershell
     & $LlamaServer `
@@ -148,7 +148,7 @@
 
 > **实测提示（Qwen3.5-2B，llama.cpp b11669，本地 Off 选档）**：同配置 100 题主测块中，`--parallel 2` 的有效率由 `np=1` 的 98/100 降至 89–91/100。Qwen3.5 混合架构在提高并发前，请先用 100 题做有效率核验，不要只按吞吐外推。
 
-> **RTX 4090 D 24GB 候选推荐档（Qwen3.5-2B，Sampling B；E3 完成前，非已证最优档）**：`--parallel 16 --ctx-size 262144 --threads 16`（`512/128`、`q8_0/q8_0`、FA on）。默认 CPU 采样链下 **`np=64` 被禁止用于正式评测**：实测单槽 6.40 tok/s，12,288 token 最坏约 32 分钟，会超过 30 分钟请求超时。`--backend-sampling` 仅为实验对照项（E3 数据待回填，未经终审不得作为默认）。
+> **RTX 4090 D 24GB 默认档（Qwen3.5-2B，Sampling B；E3 实测冻结形状，非已证最优档）**：`--parallel 16 --ctx-size 262144 --threads 16`（`512/128`、`q8_0/q8_0`、FA on）。E3 实测（100 题盲 Dev、每臂单次）默认 CPU 采样链下 `np=16` 相对 `np=1` 有效 QPS 仅 Off 1.22× / High 1.66×，单题 p95 延迟 **478.9 s / 549.5 s**，GPU 平均利用率 25.4% / 19.6%；High 保持 95.31% 原样一致率与 88.31% 准确率，Off 原样一致率 84.34%、准确率 82.95%。默认 CPU 采样链下 **`np=64` 被禁止用于正式评测**（单槽 6.40 tok/s，12,288 token 最坏约 32 分钟，必撞 30 分钟请求超时）。`--backend-sampling` 为显式可选实验项（Off 4.33× / High 6.17× 有效 QPS，但 Off 原样一致率 79.27%、共同准确率 -3.66pp），`experimental_not_approved`，不设为正式默认。
 
 | 模型 | Q4_K_M 权重估算 | 8GB | 16GB | 24GB | 48GB | 80GB | 请求超时建议 |
 |---|---:|---|---|---|---|---|---:|
@@ -266,7 +266,7 @@ node "$Kit\qwen35-eval-kit\scripts\check-props.mjs" `
 
 ### 7.1 合成 `preflight`（不读 blind / gold）
 
-启动自有 `llama-server`（或 external 模式）并发 2 条**内置合成数学提示**，自动校验 `/props`，确认 HTTP 200、合法 usage、非 `length` 截断、可见正文/合法 `submit_answer` 工具调用（High 模式还要求出现非空 `reasoning_content`）。随后停服并把报告写到 `$RUNS/<run-id>/analysis/preflight.json`。**注意：当前 preflight 仍是非流式 + 工具探针，不是 v2 SSE 端到端验证**；v2 流式采集、双超时和 Phase B shadow 由正式 `text-run` 验证，最终选档请结合 E3 六卷实机对照。
+启动自有 `llama-server`（或 external 模式）并发 2 条**内置合成数学提示**，自动校验 `/props`，确认 HTTP 200、合法 usage、非 `length` 截断、可见正文/合法 `submit_answer` 工具调用（High 模式还要求出现非空 `reasoning_content`）。随后停服并把报告写到 `$RUNS/<run-id>/analysis/preflight.json`。**注意：当前 preflight 仍是非流式 + 工具探针，不是 v2 SSE 端到端验证**；v2 流式采集、双超时和 Phase B shadow 由正式 `text-run` 验证，最终选档请结合 E3 六卷实机对照（`e3-20261219T075728Z`，实测摘要见 §1.3 与 `configs/qwen35_family_presets.json` 的 `e3_measured`）。
 
 ```bash
 # Qwen3.5 2B Thinking Off
@@ -370,7 +370,7 @@ node "$Kit\qwen35-eval-kit\scripts\run-qwen35-eval.mjs" run `
 - `--phase-b-mode shadow|off`（默认 `shadow`，本 kit 拒绝 `active`）；`--idle-timeout-ms` 默认 15000，且不得大于 `--timeout-ms`。
 - 4090 D 24GB 下 `qwen3.5-2b` 的 24GB profile 自动解析为 `--parallel 16 --ctx-size 262144 --threads 16 --batch-size 512 --ubatch-size 128 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on`；如需调整线程仅用 `--threads` 显式覆盖，并在对比轮次保持一致。
 - v2 会生成 `text-seal-v2` 与 `text-seal-receipt-v2`，`verify-seal-receipt.mjs` / `score` / `compare-predictions` 自动识别封卷版本；续跑时协议族、`--phase-b-mode`、`--idle-timeout-ms`、`--threads` 与保存计划不一致会直接拒绝；已有客户端目录但缺失保存计划时，运行器在启动服务前直接拒绝续跑，绝不重建新计划。
-- `--backend-sampling` 仅为实验项：当前不是默认启动参数，E3 实测与裁决完成前不要加入正式运行命令。
+- `--backend-sampling` 仅为显式可选实验项（E3 实测已回填 `e3_measured`，状态仍为 `experimental_not_approved`）：不是默认启动参数，未经重复配对验证与终审判定不要加入正式运行命令，也不要与默认档结果混比。
 
 ### 8.2 断点续跑
 
@@ -493,7 +493,7 @@ node "$Kit\qwen35-eval-kit\scripts\text-cli-entry.mjs" compare-predictions `
 - **`--ctx-size` 与 `n_ctx`**：服务端 `--ctx-size` 是总上下文（`parallel × 每槽`），`/props` 的 `n_ctx` 是每槽；因此 `parallel` 增大时 `--ctx-size` 同比例增大。`n_ctx >= max_tokens + 4096` 是硬校验，不要把 16384 压小来塞并行。
 - **越界/格式异常不是“模型不会答”**：基础提示词刻意不强制死板格式。v1 使用 `text-recover-v7` 先做 R1 确定性恢复（跨行标题、`最终答案：`/`FINAL_ANSWER:`、粗体、围栏、复述前缀、TeX 词素填空），必要时 R2 极短修复、R3 截断重推。v2 显式启用后使用 `text-free-v3` + `text-recover-v11`，恢复器只对模型原文中的完整结论做格式/包装提取与核验，不计算、不换算、不按 gold 改口径；冲突/弃答/撤销/截断前置拒收。不要手工“帮模型改答案”。
 - **v1/v2 不得混用**：`--collection-protocol` 默认 `text-collect-v1`；v2 必须显式传 `text-collect-v2`。v2 的 `--phase-b-mode` 仅允许 `shadow|off`（默认 `shadow`），不要尝试 `active`；`--idle-timeout-ms` 默认 15000 且 ≤ `--timeout-ms`。续跑或重复已封卷计划的 run-id 时协议参数必须与保存计划一致，已封卷只做只读验签。
-- **4090 D 24GB 并发与线程**：E3 完成前，`--parallel 16 --ctx-size 262144 --threads 16` 为**候选推荐档**（非已证最优档）；默认 CPU 采样链下 `np=64` 实测单槽 6.40 tok/s，12,288 token 会越过 30 分钟超时，禁止用于正式默认。`--backend-sampling` 是未定论的实验项，不是默认推荐，不要私自开启后与默认档混比。
+- **4090 D 24GB 并发与线程**：`--parallel 16 --ctx-size 262144 --threads 16` 为 E3 实测的**默认冻结形状**（非已证最优档）；默认 CPU 采样链下 `np=16` 相对 `np=1` 仅 Off 1.22× / High 1.66× 有效 QPS，p95 单题延迟 478.9 s / 549.5 s，GPU 平均利用率 25.4% / 19.6%；High 保持 95.31% 原样一致率与 88.31% 准确率，Off 原样一致率 84.34%、准确率 82.95%。`np=64` 实测单槽 6.40 tok/s、必撞 30 分钟超时，禁止用于正式默认。`--backend-sampling` 是显式可选实验项（E3：Off 4.33× / High 6.17× 有效 QPS、GPU 平均利用率 74.9% / 77.7%，但 Off 原样一致率 79.27%、共同准确率 -3.66pp），不设为默认，也不要私自开启后与默认档混比。
 - **空输出/截断**：`finish_reason=length` 计入异常/diagnose，不会静默翻倍预算或重发第四次；正式预算 `max_tokens=12288` 保持不变。High 的思考会耗预算，请预留足够上下文与超时。
 - **Windows 环境**：`packages/edubench/bin/edubench` 是 bash 启动器，Windows 请统一用 `node qwen35-eval-kit/scripts/text-cli-entry.mjs` 或 `run-qwen35-eval.mjs`；Windows 可能没有 `sha256sum`，用 `Get-FileHash -Algorithm SHA256`，PowerShell 示例不要使用尖括号占位。
 - **Git 卫生**：正式 `test` 要求代码 commit + clean worktree；`node_modules` 已由 `pi-1.6.0/.gitignore` 忽略；`runs` 必须放在仓库外（默认 `../qwen35-runs`）。独立包内 `.git` 是快照，**不要删除**。不要提交模型、gold、日志或任何运行产物。**完整仓库克隆只在开发机使用；盲测机只放独立包**（上游历史含旧题库/答案数据）。
