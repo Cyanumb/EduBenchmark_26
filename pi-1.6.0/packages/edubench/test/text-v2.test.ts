@@ -680,6 +680,37 @@ describe("text-recover-v9 fill revalidation and terminal independent value extra
 		expect(clean).toMatchObject({ status: "valid", prediction: ["(a+3)(a-3)"] });
 	});
 
+	test("conflicting explicit final conclusions never lock the last value or enter Phase B", () => {
+		const conflictContent = "最终答案：3\n最终答案：4";
+		expect(analyzeCompletion(arithFill, parsedCompletion({ content: conflictContent }))).toMatchObject({
+			status: "conflict",
+		});
+		expect(analyzeCompletionV8(arithFill, parsedCompletion({ content: conflictContent }))).toMatchObject({
+			status: "conflict",
+		});
+		const v9 = analyzeCompletionV9(arithFill, parsedCompletion({ content: conflictContent }));
+		expect(v9).toMatchObject({ status: "conflict" });
+		expect(v9.status).not.toBe("needs_reformat");
+		const headerConflict = analyzeCompletionV9(
+			factorFill,
+			parsedCompletion({ content: "最终选择：m(m-3)\n最终选择：m(m+3)" }),
+		);
+		expect(headerConflict).toMatchObject({ status: "conflict" });
+		expect(headerConflict.status).not.toBe("needs_reformat");
+	});
+
+	test("explicit abstention and retraction never lock valid or enter Phase B", () => {
+		const abstention = analyzeCompletionV9(factorFill, parsedCompletion({ content: "最终答案：无法确定" }));
+		expect(abstention).toMatchObject({ status: "missing_prediction" });
+		expect(abstention.status).not.toBe("needs_reformat");
+		const abstentionBlock = analyzeCompletionV9(factorFill, parsedCompletion({ content: "最终答案：\n无法确定" }));
+		expect(abstentionBlock).toMatchObject({ status: "missing_prediction" });
+		expect(abstentionBlock.status).not.toBe("needs_reformat");
+		const retraction = analyzeCompletionV9(factorFill, parsedCompletion({ content: "最终选择：\n3\n撤回上述答案" }));
+		expect(retraction).toMatchObject({ status: "parse_error" });
+		expect(retraction.status).not.toBe("needs_reformat");
+	});
+
 	test("length limit with partial=false remains truncated before any fill candidate or Phase B decision", () => {
 		const content = "**最终选择：**\n说明\n$m(m-3)$";
 		const v9 = analyzeCompletionV9(factorFill, parsedCompletion({ content, finish_reason: "length" }), {

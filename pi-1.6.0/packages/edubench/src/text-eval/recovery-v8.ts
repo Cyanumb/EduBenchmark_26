@@ -2470,6 +2470,71 @@ function findFillCandidateV9(
 	return null;
 }
 
+function isAbstentionPayloadV9(payload: string): boolean {
+	if (isAbstentionText(payload)) return true;
+	const atoms = payload.split(/[，,。.!！?？;；\s]+/u).filter((atom) => atom.length > 0);
+	return atoms.length > 0 && atoms.every((atom) => isAbstentionText(atom));
+}
+
+/**
+ * Blocks terminal-zone fill recovery when the response explicitly retracts, abstains, or states
+ * conflicting final conclusions. Returning here guarantees no valid lock and no Phase B dispatch.
+ */
+function blockingFillOutcomeV9(
+	question: BlindQuestion,
+	content: string,
+	legacy: RecoveryOutcome,
+): RecoveryOutcomeV8 | null {
+	const globalSignal = scanGlobalConflictSignals(question, content, []);
+	if (globalSignal) {
+		if (globalSignal.kind === "abstention") {
+			return { status: "missing_prediction", detail: globalSignal.detail, evidence: globalSignal.evidence };
+		}
+		if (globalSignal.kind === "retraction") {
+			return { status: "parse_error", detail: globalSignal.detail, evidence: globalSignal.evidence };
+		}
+	}
+	const abstentionEvidence: V8Evidence[] = [];
+	const explicitConclusions: { readonly value: string; readonly evidence: V8Evidence }[] = [];
+	for (const li of splitLinesWithOffsets(content)) {
+		const trimmed = li.line.trim();
+		if (trimmed.length === 0) continue;
+		const header = parseConclusionHeaderV9(trimmed);
+		if (!header || header.payload.length === 0) continue;
+		const span = { start: li.start, end: li.end };
+		const evidence: V8Evidence = {
+			channel: "content",
+			source: "v9_terminal_conclusion_header",
+			span,
+			line: li.index + 1,
+			rules: [...new Set(["v9_terminal_conclusion_header", ...header.rules.map((rule) => `v9_wrapper_${rule}`)])],
+			excerpt: excerptOf(content, span),
+		};
+		if (isAbstentionPayloadV9(header.payload)) {
+			abstentionEvidence.push(evidence);
+			continue;
+		}
+		const normalized = normalizeFillValueV9(question, header.payload);
+		if (normalized.ok && normalized.rule !== "v9_fill_blank_suffix_sentence") {
+			explicitConclusions.push({ value: JSON.stringify([normalized.value]), evidence });
+		}
+	}
+	if (abstentionEvidence.length > 0) {
+		return { status: "missing_prediction", detail: "explicit abstention", evidence: abstentionEvidence };
+	}
+	if (legacy.status === "missing_prediction" && /abstention/u.test(legacy.detail)) {
+		return { status: "missing_prediction", detail: "explicit abstention", evidence: legacyEvidence(legacy) };
+	}
+	if (new Set(explicitConclusions.map((item) => item.value)).size > 1) {
+		return {
+			status: "conflict",
+			detail: "conflicting explicit final conclusions in content",
+			evidence: explicitConclusions.map((item) => item.evidence),
+		};
+	}
+	return null;
+}
+
 /**
  * Runs the deterministic D-stage collector with text-recover-v9. v7/v8 remain available above for
  * read-only replay; v9 revalidates every fill_blank legacy-valid value before locking it.
@@ -2494,6 +2559,8 @@ export function analyzeCompletionV9(
 		}
 		const revalidated = revalidateLegacyFillV9(question, legacy);
 		if (revalidated.kind === "valid") return revalidated.outcome;
+		const blocking = blockingFillOutcomeV9(question, content, legacy);
+		if (blocking) return blocking;
 		const terminal = extractTerminalConclusionFillV9(question, content);
 		if (terminal) return terminal;
 		const candidate = findFillCandidateV9(question, reasoning, content);
@@ -2511,9 +2578,19 @@ export function analyzeCompletionV9(
 			evidence: revalidated.evidence,
 		};
 	}
+	const blocking = blockingFillOutcomeV9(question, content, legacy);
+	if (blocking) return blocking;
+	const v8 = analyzeCompletionV8(question, completion, gate);
+	if (
+		v8.status === "conflict" ||
+		v8.status === "truncated" ||
+		v8.status === "protocol_loss" ||
+		v8.status === "invalid_format"
+	) {
+		return v8;
+	}
 	const terminal = extractTerminalConclusionFillV9(question, content);
 	if (terminal) return terminal;
-	const v8 = analyzeCompletionV8(question, completion, gate);
 	if (v8.status === "valid") {
 		const predictions: string[] = [];
 		const rules = new Set<string>(["v9_fill_revalidated_v8"]);
