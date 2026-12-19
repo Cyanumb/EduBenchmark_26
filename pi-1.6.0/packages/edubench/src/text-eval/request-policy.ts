@@ -1,6 +1,6 @@
 /** Bound transport retries to non-answers. A local context refusal never changes the question or its seed. */
 import { isPlainObject } from "./normalization.ts";
-import { RECOVERY_VERSION_V16 } from "./recovery-v12.ts";
+import { RECOVERY_VERSION_V16, RECOVERY_VERSION_V17 } from "./recovery-v12.ts";
 import type {
 	CompletionRequestBody,
 	ContextBudget,
@@ -8,6 +8,10 @@ import type {
 	RequestResultEvent,
 	TextProtocol,
 } from "./types.ts";
+
+export function supportsServiceRecovery(protocol: Pick<TextProtocol, "recovery_version">): boolean {
+	return protocol.recovery_version === RECOVERY_VERSION_V16 || protocol.recovery_version === RECOVERY_VERSION_V17;
+}
 
 function rejectionBody(raw: string) {
 	try {
@@ -27,7 +31,7 @@ export function contextRefusal(
 	if (status === 413) return true;
 	if (!raw || ![400, 422, 500, 503].includes(status ?? 0)) return false;
 	const body = rejectionBody(raw);
-	const current = !protocol || protocol.recovery_version === RECOVERY_VERSION_V16;
+	const current = !protocol || supportsServiceRecovery(protocol);
 	const message = [body.type, body.code, body.message, body.detail, current ? body.error : null]
 		.filter((item) => typeof item === "string")
 		.join(" ");
@@ -150,8 +154,7 @@ export function retryPlan(
 	if (
 		!protocol.inference ||
 		(previous.base_phase !== "a_solve" && previous.base_phase !== "b_submit") ||
-		(protocol.recovery_version !== RECOVERY_VERSION_V16 &&
-			(previous.base_phase === "b_submit" || result.status === "fatal_error")) ||
+		(!supportsServiceRecovery(protocol) && (previous.base_phase === "b_submit" || result.status === "fatal_error")) ||
 		previous.attempt_no >= protocol.max_requests_per_question ||
 		result.status === "response" ||
 		result.response !== undefined ||

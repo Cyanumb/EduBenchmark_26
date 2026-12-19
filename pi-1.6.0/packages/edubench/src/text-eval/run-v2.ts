@@ -24,7 +24,7 @@ import {
 	type RecoveryOutcomeV8,
 	verifyPhaseBSubmission,
 } from "./recovery-v8.ts";
-import { collectorFor, RECOVERY_VERSION_V16, verifyTranscription } from "./recovery-v12.ts";
+import { collectorFor, verifyTranscription } from "./recovery-v12.ts";
 import {
 	contextRefusal,
 	measurePrompt,
@@ -32,6 +32,7 @@ import {
 	providerRejection,
 	type RetryPlan,
 	retryPlan,
+	supportsServiceRecovery,
 } from "./request-policy.ts";
 import { type RunStore, readStreamRecords, StorageError } from "./storage.ts";
 import type {
@@ -733,7 +734,7 @@ export async function runQuestionV2(
 			if (
 				attempt.result.status === "fatal_error" &&
 				!contextRefusal(attempt.result.http_status, attempt.result.raw_text, store.protocol) &&
-				(store.protocol.recovery_version !== RECOVERY_VERSION_V16 || !providerRejection(attempt.result))
+				(!supportsServiceRecovery(store.protocol) || !providerRejection(attempt.result))
 			) {
 				throw new TextRunFatalError(
 					`Saved fatal request error (${attempt.result.error ?? "unknown"})`,

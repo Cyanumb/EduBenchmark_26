@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { buildPhaseBMessages } from "../src/text-eval/prompts-v2.ts";
 import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recovery-v8.ts";
 import {
-	analyzeCompletionV16 as analyze,
+	analyzeCompletionV17 as analyze,
 	analyzeCompletionV15,
 	collectorFor,
 	verifyTranscription,
@@ -367,6 +367,40 @@ describe("visible commitments and conflicting submissions", () => {
 			expect(phaseBCandidateOf(result)).toBeNull();
 		}
 	});
+});
+
+describe("separate local analysis from an independently confirmed full submission", () => {
+	const labeled = singleQuestion("label", {
+		choices: { A: "Cat", B: "Dog", C: "If the claim were true, it would follow.", D: "Duck" },
+	});
+	const echoed = fillQuestion("echo", { question: "写出一式：n²+3 = ____．" });
+	const probes: Case[] = [
+		[multiple, "**答案 C 错误**。\n**答案**：A, B。\n答案：**AB**", ["A", "B"]],
+		[multiple, "答案 D 是错误的。\n正确选项是 B 和 C。", ["B", "C"]],
+		[single, "答案 A 错误。\n最终答案：C。", ["C"]],
+		[multiple, "答案 C 错误。\n答案：A、C。", null],
+		[multiple, "答案 C 错误。", null],
+		[multiple, "答案 C 错误。最终答案：A、B。最终答案：A。", null],
+		[multiple, "答案 C 错误。更正：我选择 A 和 C。", ["A", "C"]],
+		[multiple, "I will select B. If forced to choose multiple, I would keep B.\n最终答案：B", ["B"]],
+		[single, "I choose D. Since the other statements are false, this is my pick.\n答案：D。", ["D"]],
+		[single, "I choose C. If I had to choose again, I would select C.\n答案：A。", null],
+		[labeled, "I choose A. Dog\n最终答案：A。", null],
+		[labeled, "I choose A. If the claim were true, it would follow.\n最终答案：A。", null],
+		[labeled, "答案：A. Dog", null],
+		[echoed, "### 最终答案\n写出一式：$n^2+3 =$ ____．\n\n**n + 3**", ["n + 3"]],
+		[echoed, "### 最终答案\n写出一式：$n^2+3 =$ ____．", null],
+		[echoed, "### 最终答案\n写出一式：$n^2+3 =$ ____．\n**-3**\n最后填写4。", null],
+	];
+	for (const [q, content, expected] of probes)
+		test(content, () => {
+			const outcome = analyze(q, parsedCompletion({ content }));
+			if (expected) expect(outcome).toMatchObject({ status: "valid", prediction: expected });
+			else {
+				expect(outcome.status).not.toBe("valid");
+				expect(phaseBCandidateOf(outcome)).toBeNull();
+			}
+		});
 });
 
 describe("transcription of an explicit, isolated conclusion", () => {

@@ -12,7 +12,7 @@
 
 1. 盲评机使用分发的 `.tar.gz` 独立包。完整开发仓库含旧题库和历史评分键。保留解包后的 `.git`，将模型、数据和输出放在解包目录之外。
 2. 预检成功只说明服务可按协议工作。用盲 Dev 选并发，正式 Test 不用于调参、筛题或调整等价规则。切换模型、量化、模板、解码、协议或硬件配置后新开一轮。
-3. 默认 `text-collect-v2`、`text-run-v3`、`text-free-v3`、`text-recover-v16`、`text-stream-v1`，Phase B 为 `active`。历史 v10 至 v15 封卷按原规则读取。旧任务续跑使用创建它的包和原计划。显式选 `--collection-protocol text-collect-v1` 才使用旧协议，不能与本轮混跑。
+3. 默认 `text-collect-v2`、`text-run-v3`、`text-free-v3`、`text-recover-v17`、`text-stream-v1`，Phase B 为 `active`。历史 v10 至 v16 封卷按原规则读取。旧任务续跑使用创建它的包和原计划。显式选 `--collection-protocol text-collect-v1` 才使用旧协议，不能与本轮混跑。
 
 新机器依次完成验包、合成自检、模型预检、盲 Dev 选档。先用所选档位跑一小份盲 Dev，确认能封卷、复核收据、估算磁盘和工时，再接受负责人发放的正式盲题及其独立哈希。不要把模型答错、主动放弃或生成到达上限当成重新作答的理由。
 

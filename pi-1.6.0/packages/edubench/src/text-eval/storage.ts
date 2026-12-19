@@ -60,13 +60,18 @@ import {
 	phaseBModeOf,
 	promptFingerprintV2,
 	protocolPromptFieldsV2,
-	RECOVERY_VERSION_V2,
 	RUN_PROTOCOL_VERSION_V2,
 	typeLabelV2,
 } from "./prompts-v2.ts";
 import { parsePhaseBSubmission, phaseBCandidateOf } from "./recovery-v8.ts";
 import { collectorFor, streamingRecovery, verifyTranscription } from "./recovery-v12.ts";
-import { contextRefusal, outputBudget, providerRejection, retryPlan } from "./request-policy.ts";
+import {
+	contextRefusal,
+	outputBudget,
+	providerRejection,
+	retryPlan,
+	supportsServiceRecovery,
+} from "./request-policy.ts";
 import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
@@ -1523,7 +1528,7 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 		}
 		if (
 			meta.fatalError &&
-			protocol.recovery_version === RECOVERY_VERSION_V2 &&
+			supportsServiceRecovery(protocol) &&
 			event.terminal.outcome === "anomaly" &&
 			meta.intentCount === protocol.max_requests_per_question
 		) {

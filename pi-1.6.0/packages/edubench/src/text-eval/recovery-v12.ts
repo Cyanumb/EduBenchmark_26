@@ -26,7 +26,8 @@ export const RECOVERY_VERSION_V13 = "text-recover-v13";
 export const RECOVERY_VERSION_V14 = "text-recover-v14";
 export const RECOVERY_VERSION_V15 = "text-recover-v15";
 export const RECOVERY_VERSION_V16 = "text-recover-v16";
-type Revision = "v12" | "v13" | "v14" | "v16";
+export const RECOVERY_VERSION_V17 = "text-recover-v17";
+type Revision = "v12" | "v13" | "v14" | "v16" | "v17";
 type CompletionGate = { readonly partial?: boolean; readonly protocolErrors?: number };
 
 type Claim = {
@@ -242,7 +243,7 @@ function collectClaims(
 ): Claim[] {
 	const claims: Claim[] = [];
 	// Split only at sentence boundaries, never inside decimals, labels, ordered lists or TeX fractions.
-	const current = version === "v16";
+	const current = version === "v16" || version === "v17";
 	const boundaries = current
 		? STATEMENT_BOUNDARIES
 		: /(?:[。\n！!]|[.．](?=\s|$)|[；;，,](?=\s*(?:最终答案|答案|我选|正确答案|final[ _]answer|answer)))/giu;
@@ -267,6 +268,15 @@ function collectClaims(
 		const originalStart = offset + start;
 		start = end + 1;
 		if (!raw.trim()) continue;
+		// A copied blind stem with the blank still empty is not a submission. Leave the heading pending.
+		if (
+			version === "v17" &&
+			pending !== null &&
+			question.question_type === "fill_blank" &&
+			/[_＿]{2,}/u.test(raw) &&
+			normalizeChoiceDisplayText(raw) === normalizeChoiceDisplayText(question.question)
+		)
+			continue;
 		if (
 			pending !== null &&
 			question.question_type !== "fill_blank" &&
@@ -536,7 +546,7 @@ function analyzeDeclarations(
 	gate?: CompletionGate,
 ): RecoveryOutcomeV8 {
 	const original = completion.content;
-	const current = version === "v16";
+	const current = version === "v16" || version === "v17";
 	const interrupted = gate?.partial === true || completion.finishReason === "length";
 	if (gate?.protocolErrors || /�/u.test(original)) return blocked("stream contains damaged or missing frames");
 	if (
@@ -608,7 +618,25 @@ function analyzeDeclarations(
 		if (!current) return safeLegacyCandidate(question, completion, legacy());
 	}
 	const allClaims = collectClaims(surface.slice(offset - visibleStart), offset, question, revised, version);
+	const finalClaim = allClaims.at(-1);
+	const declaredKeys =
+		version === "v17" && finalClaim && question.question_type !== "fill_blank"
+			? literalClaim(question, finalClaim)
+			: null;
+	const exclusions: V8Evidence[] = [];
 	const claims = allClaims.filter((claim, i) => {
+		// "Answer C is incorrect" describes one excluded option. Never infer the remaining set,
+		// or ignore the contradiction if the independently submitted set includes that same key.
+		if (declaredKeys && claim !== finalClaim) {
+			const verdict = /^(?:选项\s*)?([A-Z])\s*(?:选项|项)?\s*(?:是)?(?:错误|不正确|错)的?$/u.exec(
+				normalizeWidthTrim(claim.payload),
+			);
+			if (verdict && Object.hasOwn(question.choices, verdict[1])) {
+				if (declaredKeys.includes(verdict[1])) return true;
+				exclusions.push(evidence(original, claim.start, claim.end, "v17_excluded_option"));
+				return false;
+			}
+		}
 		// Discussion of the requested form has no value to submit, even if phrased as "the answer should be ...".
 		if (
 			current &&
@@ -673,6 +701,7 @@ function analyzeDeclarations(
 	}
 	const items = [
 		...revisionEvidence,
+		...exclusions,
 		...claims.map((c) =>
 			evidence(
 				original,
@@ -746,6 +775,21 @@ function analyzeDeclarations(
 			) {
 				const option = normalizeChoiceDisplayText(question.choices[prediction[0]]);
 				const annotated = normalizeChoiceDisplayText(labelContinuation[1].replace(/\*\*$/u, ""));
+				// Distinguish the period ending an English selection sentence from a labelled option.
+				// Require a second matching submission. Never waive a mismatch with an actual option text.
+				if (
+					declaredKeys &&
+					claim !== last &&
+					JSON.stringify(prediction) === JSON.stringify(declaredKeys) &&
+					/^\s*I\s+(?:(?:would|will)\s+)?(?:choose|select|pick)\b/iu.test(
+						original.slice(claim.start, claim.end),
+					) &&
+					/^[.]\s+(?:If|Since|When|Given|Although|However|Based on)\s+.+[.!?]\s*$/u.test(
+						labelContinuation[0].trimEnd(),
+					) &&
+					!Object.values(question.choices).some((choice) => normalizeChoiceDisplayText(choice) === annotated)
+				)
+					continue;
 				if (annotated !== option && !markerAt(labelContinuation[1], question.question_type))
 					return blocked("label and option text do not match", items);
 			}
@@ -1038,10 +1082,28 @@ export function analyzeCompletionV16(
 	completion: ParsedCompletion,
 	gate?: CompletionGate,
 ): RecoveryOutcomeV8 {
+	return collectSubmission("v16", question, completion, gate);
+}
+
+/** Separate local judgments and explanations from independently confirmed submissions. */
+export function analyzeCompletionV17(
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: CompletionGate,
+): RecoveryOutcomeV8 {
+	return collectSubmission("v17", question, completion, gate);
+}
+
+function collectSubmission(
+	version: "v16" | "v17",
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: CompletionGate,
+): RecoveryOutcomeV8 {
 	const result = checkOrderedValues(
 		question,
 		completion,
-		analyzeDeclarations("v16", question, completion, gate),
+		analyzeDeclarations(version, question, completion, gate),
 		gate,
 	);
 	const candidate = phaseBCandidateOf(result);
@@ -1108,6 +1170,7 @@ const COLLECTORS = new Map<string, { collect: typeof analyzeCompletionV12; infer
 	[RECOVERY_VERSION_V14, { collect: analyzeCompletionV14, inference: true }],
 	[RECOVERY_VERSION_V15, { collect: analyzeCompletionV15, inference: true }],
 	[RECOVERY_VERSION_V16, { collect: analyzeCompletionV16, inference: true }],
+	[RECOVERY_VERSION_V17, { collect: analyzeCompletionV17, inference: true }],
 ]);
 
 export function streamingRecovery(version: unknown) {

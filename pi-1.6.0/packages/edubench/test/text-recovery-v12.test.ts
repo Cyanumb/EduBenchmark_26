@@ -6,6 +6,7 @@ import {
 	analyzeCompletionV14,
 	analyzeCompletionV15,
 	analyzeCompletionV16,
+	analyzeCompletionV17,
 } from "../src/text-eval/recovery-v12.ts";
 import type { BlindQuestion } from "../src/text-eval/types.ts";
 import { fillQuestion, multipleQuestion, parsedCompletion, singleQuestion, toolCall } from "./text-fixtures.ts";
@@ -126,6 +127,7 @@ describe("blind recovery v12", () => {
 			analyzeCompletionV14,
 			analyzeCompletionV15,
 			analyzeCompletionV16,
+			analyzeCompletionV17,
 		]) {
 			let missed = 0,
 				wrong = 0,

@@ -4,7 +4,7 @@
 
 [组员运行指南](qwen35-eval-kit/AGENT_DELIVERY_README.md) · [变更与验证记录](qwen35-eval-kit/CHANGE_REPORT.md)
 
-统一入口为 `node qwen35-eval-kit/scripts/run-qwen35-eval.mjs`。它支持托管 llama.cpp 和外部兼容服务，固定 no-shuffle，默认使用 `text-collect-v2`、`text-recover-v16` 和经原文核验的 Active 转录。先在盲 Dev 上选择并发，再为每个支持的模式使用独立 run ID。服务故障暂停后先修复端点，用原命令续跑。评分在封卷后离线进行。
+统一入口为 `node qwen35-eval-kit/scripts/run-qwen35-eval.mjs`。它支持托管 llama.cpp 和外部兼容服务，固定 no-shuffle，默认使用 `text-collect-v2`、`text-recover-v17` 和经原文核验的 Active 转录。先在盲 Dev 上选择并发，再为每个支持的模式使用独立 run ID。服务故障暂停后先修复端点，用原命令续跑。评分在封卷后离线进行。
 
 完整仓库包含历史题库和评分键。维护者从干净的修复分支执行 `node qwen35-eval-kit/scripts/package-env-kit.mjs --out-dir ../dist`。盲评机只用白名单独立包，将权重、盲题与运行产物放在包外。评分键留在离线评分机。
 
