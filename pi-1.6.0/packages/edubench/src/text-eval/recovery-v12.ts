@@ -16,6 +16,9 @@ import {
 import type { BlindQuestion, ParsedCompletion, TextProtocol } from "./types.ts";
 
 export const RECOVERY_VERSION_V12 = "text-recover-v12";
+export const RECOVERY_VERSION_V13 = "text-recover-v13";
+type Revision = "v12" | "v13";
+type CompletionGate = { readonly partial?: boolean; readonly protocolErrors?: number };
 
 type Claim = { start: number; end: number; payload: string; closed: boolean; final: boolean };
 const HEADER =
@@ -36,6 +39,9 @@ const EXPLANATION =
 	/[，,。；;]\s*(?:因为|由于|理由(?:是|为)?|原因(?:是|为)?|解析|解释|说明|分析|依据|根据|由题意|because\b|explanation\b)/iu;
 const CONTEXT_CUE =
 	/(?:示例|样例|例子|举例|例如|比如|格式示范|仅供参考|引用|草稿|example|for example|撤回以下答案|撤销|以下作废|如果.{0,30}可以写|^假设|^假如|^如果)[：:。.\s*]*$/iu;
+// The following heading scopes bare values, fenced JSON and even apparent corrections inside the example.
+const EXAMPLE_HEADING =
+	/^[\t >#*_]*(?:(?:(?:here is|below is|this is)\s+)?(?:an?\s+)?(?:sample|example|illustrative|hypothetical|draft|mock)\s+(?:final\s+)?(?:answer|response|submission)|(?:以下是|下面是|仅供参考的|这是一个)?(?:示例|样例|示范|范例|假设)(?:作答|答案|回答|输出))[\t *_]*[：:]/imu;
 const AFTERTHOUGHT =
 	/(?:还要选|(?:实际上|其实)(?:我)?(?:选|不是)|不[，,]\s*应(?:该|当)?是|changed my mind|不是(?:我的)?(?:最终|正确)?答案|以上只是|我撤回|应改为)/iu;
 const INCOMPLETE_FILL =
@@ -57,14 +63,18 @@ function blocked(detail: string, items: readonly V8Evidence[] = []): RecoveryOut
 	return { status: "parse_error", detail, evidence: items };
 }
 
-function markerAt(raw: string, kind: BlindQuestion["question_type"]): { payload: string; final: boolean } | null {
+function markerAt(
+	raw: string,
+	kind: BlindQuestion["question_type"],
+	version: Revision = "v12",
+): { payload: string; final: boolean } | null {
 	const text = raw
 		.trim()
 		.replace(/^(?:(?:#{2,6}|>|[-*])\s+)+/u, "")
 		.replace(/^(?:the|my)\s+(?=(?:final\s+)?(?:answer|choice|decision)\b)/iu, "")
 		.replace(/^(?:我认为|我觉得|在我看来)[，,\s]*/u, "")
 		.replace(/^(?:\*\*|__)(?=(?:我的|最终|最后|正确)?(?:答案|最终答案)(?:是|为|选))/u, "");
-	const heading = text
+	let heading = text
 		.replace(/^(\*\*|__)((?:最终|最后|正确)?(?:选择|答案|结论)|answer selection)\1\s*[:：]\s*/iu, "$2：")
 		.replace(/^(\*\*|__)([^*\n_]{1,25})\1\s*[:：]?\s*/u, (_whole, _mark: string, title: string) =>
 			/(?:答案|结论|answer|choice|应填|故填|最终填写内容)/iu.test(title)
@@ -73,6 +83,16 @@ function markerAt(raw: string, kind: BlindQuestion["question_type"]): { payload:
 					: `${title.trim().replace(/[:：]$/u, "")}：`
 				: _whole,
 		);
+	if (version === "v13") {
+		// Only normalize a label at the start of a declaration. Keep the right-hand side byte-for-byte.
+		heading = heading.replace(/^参考答案(?=\s*[：:为是])/u, "答案");
+		if (kind === "fill_blank") {
+			heading = heading.replace(
+				/^((?:(?:故|因此|所以|综上所述)[，, \t]*)?(?:最终|最后|正确)?)(?:填空(?:题|后)?的?|应填的|所填的|填写的)答案(?=\s*(?:[：:为是]|$))/u,
+				"$1答案",
+			);
+		}
+	}
 	if (/^(?:最终|最后|正确)?(?:答案|结论)$/u.test(heading)) return { payload: "", final: /最终|最后/u.test(heading) };
 	const front = HEADER.exec(heading) ?? (kind === "fill_blank" ? null : SELECT.exec(heading));
 	if (front) return { payload: heading.slice(front[0].length).trim(), final: /(?:最终|最后|final)/iu.test(front[0]) };
@@ -86,7 +106,13 @@ function markerAt(raw: string, kind: BlindQuestion["question_type"]): { payload:
 	return null;
 }
 
-function collectClaims(text: string, offset: number, question: BlindQuestion, revised: boolean): Claim[] {
+function collectClaims(
+	text: string,
+	offset: number,
+	question: BlindQuestion,
+	revised: boolean,
+	version: Revision,
+): Claim[] {
 	const claims: Claim[] = [];
 	// Split only at sentence boundaries, never inside decimals, labels, ordered lists or TeX fractions.
 	const boundaries =
@@ -109,7 +135,7 @@ function collectClaims(text: string, offset: number, question: BlindQuestion, re
 			pending = null;
 			continue;
 		}
-		const parsed = markerAt(raw, question.question_type);
+		const parsed = markerAt(raw, question.question_type, version);
 		if (!parsed && pending === null && !(revised && claims.length === 0 && originalStart === offset)) continue;
 		let payload = (parsed?.payload ?? raw.trim())
 			.split(EXPLANATION, 1)[0]
@@ -232,10 +258,11 @@ function crossCheckChoice(question: BlindQuestion, completion: ParsedCompletion)
 }
 
 /** Preserve original offsets, channels, completion reason and ambiguity. Only explicit corrections supersede claims. */
-export function analyzeCompletionV12(
+function analyzeDeclarations(
+	version: Revision,
 	question: BlindQuestion,
 	completion: ParsedCompletion,
-	gate?: { readonly partial?: boolean; readonly protocolErrors?: number },
+	gate?: CompletionGate,
 ): RecoveryOutcomeV8 {
 	const original = completion.content;
 	const interrupted = gate?.partial === true || completion.finishReason === "length";
@@ -258,6 +285,13 @@ export function analyzeCompletionV12(
 	const visible = original.slice(visibleStart);
 	if (/<\/?think>/iu.test(visible) || (hidden && !visible.trim()))
 		return blocked("unclosed or empty visible thinking boundary");
+	const example = version === "v13" ? EXAMPLE_HEADING.exec(visible) : null;
+	if (example)
+		return blocked("illustrative answer block", [
+			evidence(original, visibleStart + example.index, original.length, "v13_example_heading"),
+		]);
+	if (version === "v13" && !visible.trim() && EXAMPLE_HEADING.test(completion.reasoningContent ?? ""))
+		return blocked("example in reasoning is not a submission");
 	const revisions = [...visible.matchAll(REVISE)].filter((match) => {
 		const follow = visible.slice(match.index + match[0].length);
 		// A model may revise a step ("修正思路") without withdrawing its submission.
@@ -297,7 +331,7 @@ export function analyzeCompletionV12(
 			return blocked("incomplete or non-answer fence");
 		return safeLegacyCandidate(question, completion, legacy());
 	}
-	const allClaims = collectClaims(text, offset, question, revised);
+	const allClaims = collectClaims(text, offset, question, revised, version);
 	const claims = allClaims.filter((claim, i) => {
 		if (i < allClaims.length - 1 && /[?？]$/u.test(claim.payload)) return false;
 		if (i < allClaims.length - 1 && /(?:填空题的答案通常|直接填入表达式|填空题请按空位)/u.test(claim.payload))
@@ -524,6 +558,24 @@ export function analyzeCompletionV12(
 	};
 }
 
+/** Keep the first streaming reliability pilots readable with their recorded declaration grammar. */
+export function analyzeCompletionV12(
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: CompletionGate,
+): RecoveryOutcomeV8 {
+	return analyzeDeclarations("v12", question, completion, gate);
+}
+
+/** Also recognize explicit fill labels and exclude bilingual sample-answer blocks. */
+export function analyzeCompletionV13(
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: CompletionGate,
+): RecoveryOutcomeV8 {
+	return analyzeDeclarations("v13", question, completion, gate);
+}
+
 /** Use the same collector when validating the persisted B request and making the live decision. */
 export function collectorFor(protocol: Pick<TextProtocol, "recovery_version">): typeof analyzeCompletionV12 {
 	switch (protocol.recovery_version) {
@@ -531,8 +583,12 @@ export function collectorFor(protocol: Pick<TextProtocol, "recovery_version">): 
 			return analyzeCompletionV10;
 		case RECOVERY_VERSION_V11:
 			return analyzeCompletionV11;
-		default:
+		case RECOVERY_VERSION_V12:
 			return analyzeCompletionV12;
+		case RECOVERY_VERSION_V13:
+			return analyzeCompletionV13;
+		default:
+			throw new Error("Unknown streaming recovery version");
 	}
 }
 

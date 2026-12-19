@@ -64,7 +64,7 @@ import {
 	typeLabelV2,
 } from "./prompts-v2.ts";
 import { parsePhaseBSubmission, phaseBCandidateOf, RECOVERY_VERSION_V10, RECOVERY_VERSION_V11 } from "./recovery-v8.ts";
-import { collectorFor, verifyTranscription } from "./recovery-v12.ts";
+import { collectorFor, RECOVERY_VERSION_V12, verifyTranscription } from "./recovery-v12.ts";
 import { contextRefusal, outputBudget, retryPlan } from "./request-policy.ts";
 import {
 	ANOMALY_REASONS,
@@ -328,6 +328,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 		}
 		if (
 			value.recovery_version !== RECOVERY_VERSION_V2 &&
+			value.recovery_version !== RECOVERY_VERSION_V12 &&
 			value.recovery_version !== RECOVERY_VERSION_V10 &&
 			value.recovery_version !== RECOVERY_VERSION_V11
 		) {
@@ -432,7 +433,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 		throw new StorageError("Invalid protocol_hash");
 	}
 	const protocol = value as unknown as TextProtocol;
-	if (protocol.recovery_version === RECOVERY_VERSION_V2) {
+	if (protocol.recovery_version === RECOVERY_VERSION_V2 || protocol.recovery_version === RECOVERY_VERSION_V12) {
 		if (protocol.inference?.backend === "openai-compatible" && (decoding.top_k !== 0 || decoding.min_p !== 0))
 			throw new StorageError("Portable OpenAI protocol cannot claim top_k or min_p controls");
 		if (protocol.timeout_ms > 2147483647 || protocol.retry_backoff_ms > 2147483647)

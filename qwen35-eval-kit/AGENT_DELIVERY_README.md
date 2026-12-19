@@ -12,7 +12,7 @@
 
 1. 盲评机使用分发的 `.tar.gz` 独立包。完整开发仓库含旧题库和历史评分键。保留解包后的 `.git`，将模型、数据和输出放在解包目录之外。
 2. 预检成功只说明服务可按协议工作。用盲 Dev 选并发，正式 Test 不用于调参、筛题或调整等价规则。切换模型、量化、模板、解码、协议或硬件配置后新开一轮。
-3. 默认 `text-collect-v2`、`text-run-v3`、`text-free-v3`、`text-recover-v12`、`text-stream-v1`，Phase B 为 `active`。旧协议须显式选 `--collection-protocol text-collect-v1`。历史 v10/v11 封卷按旧规则读取，续跑使用原代码与原计划。
+3. 默认 `text-collect-v2`、`text-run-v3`、`text-free-v3`、`text-recover-v13`、`text-stream-v1`，Phase B 为 `active`。旧协议须显式选 `--collection-protocol text-collect-v1`。历史 v10/v11/v12 封卷按旧规则读取，续跑使用原代码与原计划。
 
 ## 1. 安装与自检
 

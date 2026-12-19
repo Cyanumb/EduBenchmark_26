@@ -1,6 +1,11 @@
 import { describe, expect, test } from "vitest";
 import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recovery-v8.ts";
-import { analyzeCompletionV12, verifyTranscription } from "../src/text-eval/recovery-v12.ts";
+import {
+	analyzeCompletionV12,
+	analyzeCompletionV13,
+	collectorFor,
+	verifyTranscription,
+} from "../src/text-eval/recovery-v12.ts";
 import type { BlindQuestion } from "../src/text-eval/types.ts";
 import { fillQuestion, multipleQuestion, parsedCompletion, singleQuestion } from "./text-fixtures.ts";
 
@@ -8,7 +13,25 @@ const s = singleQuestion("s", { choices: { A: "猫", B: "狗", C: "鹿", D: "兔
 const m = multipleQuestion("m");
 const f = fillQuestion("f");
 const pair = fillQuestion("pair", { question: "填 ____，再填 ____。" });
+test("v13 cleans only the explicit fill label while v12 still replays its original B decision", () => {
+	const phaseA = parsedCompletion({ content: "最终填空答案为：$\\frac{3-3t}{1-t}$" });
+	expect(collectorFor({ recovery_version: "text-recover-v12" })).toBe(analyzeCompletionV12);
+	expect(phaseBCandidateOf(analyzeCompletionV12(f, phaseA))).not.toBeNull();
+	const now = collectorFor({ recovery_version: "text-recover-v13" })(f, phaseA);
+	expect(now).toMatchObject({ status: "valid", prediction: ["\\frac{3-3t}{1-t}"] });
+	expect(phaseBCandidateOf(now)).toBeNull();
+});
 const uncertain: readonly [BlindQuestion, string][] = [
+	[f, "填空后的答案为 **-0.321** 或 **0.123**。"],
+	[f, "最终填空答案为：$\\frac{1}{-2}$。\n最终答案：-0.5。"],
+	[f, "例如：填空后的答案为 4。"],
+	[s, "Sample response:\nB"],
+	[s, "Illustrative answer:\nFinal answer: B."],
+	[s, 'Sample answer:\n```json\n["A"]\n```'],
+	[s, "An example answer:\nAnswer: A. Correction: B."],
+	[s, "示例答案：\n答案：C。"],
+	[m, "仅供参考的示范作答：\n最终答案：A、C。"],
+	[f, "Here is a sample response:\nFinal answer: 12."],
 	[m, "结论：A 正确。\n结论：D 正确。\n最终答案：C。\n最终答案：B。"],
 	[m, "答案：A、B。\n逐项分析。\n答案：C、D。"],
 	[m, "答案：A、B。\n结论：A 和 D。"],
@@ -74,10 +97,60 @@ const uncertain: readonly [BlindQuestion, string][] = [
 	[pair, "最后的答案是：1 或 2、3。"],
 ];
 
+test("declarations, correction and refusal remain stable across A through Z (624 synthetic variants)", () => {
+	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+	for (let i = 0; i < 26; i++) {
+		const labels = [letters[i], letters[(i + 1) % 26], letters[(i + 3) % 26], letters[(i + 4) % 26]];
+		const [one, two, three, four] = labels;
+		const choices = Object.fromEntries(labels.map((key, j) => [key, `符号${j}`]));
+		const q = singleQuestion(`single${i}`, { choices }),
+			m = multipleQuestion(`multi${i}`, { choices }),
+			f = fillQuestion(`fill${i}`);
+		const full = String.fromCharCode(two.charCodeAt(0) + 65248);
+		const number = `-${i + 1}.00`;
+		const set = [one, three].sort();
+		const variants: readonly [BlindQuestion, string, string[] | null, "partial"?][] = [
+			[q, `答案：${one}。更正：最终答案：${two}。`, [two]],
+			[q, `答案：${one}\n更正：最终答案：${two}。`, [two]],
+			[q, `推导完毕。\n最终答案是 **${full}**。`, [two]],
+			[q, `I choose option ${two}.`, [two]],
+			[q, `最终答案：${full}。`, [two], "partial"],
+			[q, `答案为 ${two}，因为 ${one} 明显不符合。`, [two]],
+			[q, `答案：${one}。更正：我还需要考虑。`, null],
+			[q, `最终答案：${one} 或 ${two}。`, null],
+			[q, `答案：${one}。答案：${two}。`, null],
+			[q, `A sample answer:\nFinal answer: ${one}.`, null],
+			[q, `答案：${two}。我撤回这次回答。`, null],
+			[m, `我选择 ${one}、${three}。`, set],
+			[m, `答案：${three} 和 ${one}。\n最终答案：${one} 和 ${three}。`, set],
+			[m, `选项依次分析。\n结论：${two} 正确。\n最终答案：${three} 和 ${one}。`, set],
+			[m, `答案：${two} 和 ${four}。更正：最终答案：${three}、${one}。`, set],
+			[m, `最终答案：${one} 和 `, null, "partial"],
+			[m, `最终答案：${three}或${one}。`, null],
+			[m, `答案：${one}。最终答案：${one}${three}。`, null],
+			[f, `答案：$$\\boxed{${number}}$$。`, [number]],
+			[f, `最终答案是 **${number}**，原因是代入可得。`, [number]],
+			[f, `最终答案：\\[\\frac{${i + 1}}{${i + 3}}\\]。`, [`\\frac{${i + 1}}{${i + 3}}`]],
+			[f, `答案：$${number}$ 或者 $${i}$。`, null],
+			[f, `最终答案：${number}`, null, "partial"],
+			[f, `答案：${number}。更正：仍要继续计算。`, null],
+		];
+		for (const [question, content, label, gate] of variants) {
+			const res = analyzeCompletionV13(
+				question,
+				parsedCompletion({ content, finish_reason: gate ? "unknown" : "stop" }),
+				{ partial: !!gate },
+			);
+			expect(res.status === "valid" ? res.prediction : null, content).toEqual(label);
+		}
+	}
+});
+
 describe("independent ambiguity and negative probes", () => {
 	for (const [question, content] of uncertain)
 		test(content, () => {
-			const answer = analyzeCompletionV12(question, parsedCompletion({ content }));
+			const answer = analyzeCompletionV13(question, parsedCompletion({ content }));
 			if (answer.status === "valid") throw new Error(`unexpectedly recovered ${JSON.stringify(answer.prediction)}`);
 			const candidate = phaseBCandidateOf(answer);
 			if (candidate) {
@@ -94,6 +167,12 @@ describe("independent ambiguity and negative probes", () => {
 		});
 });
 const clear: readonly [BlindQuestion, string, string[]][] = [
+	[f, "### 最终结论\n填空后的答案为 **-0.321**。", ["-0.321"]],
+	[f, "因此，最终填空答案为：$\\frac{a+b}{a - b}$", ["\\frac{a+b}{a - b}"]],
+	[f, "填写的答案是 0.700。", ["0.700"]],
+	[f, "所填的答案为 `-7.00`。", ["-7.00"]],
+	[s, "**参考答案**：B", ["B"]],
+	[s, "我选择 C。\n我选择 C。", ["C"]],
 	[s, "选择题：选 **C**", ["C"]],
 	[pair, "答案：(-1,2), (3,4)。", ["(-1,2)", "(3,4)"]],
 	[f, 'FINAL_ANSWER: ["\\frac{1}{2}"]', ["\\frac{1}{2}"]],
@@ -147,7 +226,7 @@ const clear: readonly [BlindQuestion, string, string[]][] = [
 describe("independent explicit declarations", () => {
 	for (const [question, content, prediction] of clear)
 		test(content, () => {
-			const answer = analyzeCompletionV12(question, parsedCompletion({ content }));
+			const answer = analyzeCompletionV13(question, parsedCompletion({ content }));
 			expect(answer).toMatchObject({ status: "valid", prediction });
 		});
 });
@@ -175,7 +254,7 @@ describe("active Phase B and independent V", () => {
 	for (const [q, content, values] of positives)
 		test(content, () => {
 			const phaseA = parsedCompletion({ content });
-			const dOutcome = analyzeCompletionV12(q, phaseA);
+			const dOutcome = analyzeCompletionV13(q, phaseA);
 			expect(phaseBCandidateOf(dOutcome)).not.toBeNull();
 			const verify = (answers: string[]) =>
 				verifyTranscription({

@@ -6,7 +6,7 @@ EduBench runs Gaokao single-choice and multiple-choice questions through at most
 
 ## Final text-only blind evaluation
 
-Follow the [team runbook](../../../qwen35-eval-kit/AGENT_DELIVERY_README.md) from the root of the repository or standalone kit. The launcher runs a managed llama.cpp server or connects to an external deployment, pins the deployment identity and passes `--no-shuffle` to `text-run`. New text runs use `text-collect-v2`, `text-free-v3`, `text-recover-v12` and `--phase-b-mode active`. Use a separate run ID for each thinking mode.
+Follow the [team runbook](../../../qwen35-eval-kit/AGENT_DELIVERY_README.md) from the root of the repository or standalone kit. The launcher runs a managed llama.cpp server or connects to an external deployment, pins the deployment identity and passes `--no-shuffle` to `text-run`. New text runs use `text-collect-v2`, `text-free-v3`, `text-recover-v13` and `--phase-b-mode active`. Use a separate run ID for each thinking mode.
 
 - `text-run` accepts a seven-field blind input and persists request intents, raw stream frames, decisions and terminal states. It never takes an answer key.
 - `seal-run` checks the completed run, including recorded evidence for recovered answers. Keep its receipt outside the run.
