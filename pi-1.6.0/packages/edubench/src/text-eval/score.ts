@@ -218,6 +218,7 @@ function buildConfig(
 		dataset_version: protocol.dataset_version,
 		dataset_sha256: protocol.dataset_sha256,
 		prompt_version: protocol.prompt_version,
+		...(protocol.collection_protocol !== undefined ? { collection_protocol: protocol.collection_protocol } : {}),
 		decoding: {
 			temperature: protocol.decoding.temperature,
 			top_p: protocol.decoding.top_p,
@@ -398,6 +399,9 @@ function validateConfigShape(config: unknown, blind: BlindDataset, scoring: Reso
 	if (!/^[a-f0-9]{64}$/.test(datasetSha)) throw new ScoringError("config.dataset_sha256 must be a sha256 hex digest");
 	if (datasetSha !== blind.sha256) throw new ScoringError("config.dataset_sha256 does not match blind manifest");
 	requireNonEmptyString(config.prompt_version, "config.prompt_version");
+	if ("collection_protocol" in config) {
+		requireNonEmptyString(config.collection_protocol, "config.collection_protocol");
+	}
 	if (
 		typeof config.decoding !== "string" &&
 		!(isPlainObject(config.decoding) && Object.keys(config.decoding).length > 0)

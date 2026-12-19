@@ -303,6 +303,8 @@ async function textRun(args: string[]): Promise<number> {
 			"idle-timeout-ms": stringOption,
 			"collection-protocol": stringOption,
 			"disable-phase-b": booleanOption,
+			"phase-b-mode": stringOption,
+			"no-reinference": booleanOption,
 			"retry-backoff-ms": stringOption,
 			"backend-build": stringOption,
 			"api-key-env": stringOption,
@@ -382,10 +384,26 @@ async function textRun(args: string[]): Promise<number> {
 				throw new Error("--collection-protocol does not match the saved run protocol");
 			}
 		}
-		if (values["disable-phase-b"] === true) {
-			if (!savedV2) throw new Error("--disable-phase-b requires a text-collect-v2 run");
-			if (saved.protocol.phase_b_enabled === true) {
-				throw new Error("--disable-phase-b does not match the saved run protocol");
+		if (values["disable-phase-b"] === true || values["phase-b-mode"] !== undefined) {
+			if (!savedV2) {
+				throw new Error("--disable-phase-b and --phase-b-mode require a text-collect-v2 run");
+			}
+			if (values["disable-phase-b"] === true && values["phase-b-mode"] !== undefined) {
+				throw new Error("--disable-phase-b cannot be combined with --phase-b-mode");
+			}
+			const requestedMode = values["disable-phase-b"] === true ? "off" : (values["phase-b-mode"] as string);
+			if (requestedMode !== "off" && requestedMode !== "shadow" && requestedMode !== "active") {
+				throw new Error("--phase-b-mode must be off, shadow or active");
+			}
+			const savedMode = saved.protocol.phase_b_mode;
+			if (requestedMode !== savedMode) {
+				throw new Error("--phase-b-mode does not match the saved run protocol");
+			}
+		}
+		if (values["no-reinference"] === true) {
+			if (savedV2) throw new Error("--no-reinference is only supported for legacy v1 runs");
+			if (saved.protocol.no_reinference !== true) {
+				throw new Error("--no-reinference does not match the saved run protocol");
 			}
 		}
 		if (values["idle-timeout-ms"] !== undefined) {
@@ -533,9 +551,31 @@ async function textRun(args: string[]): Promise<number> {
 		throw new Error("--collection-protocol must be text-collect-v2 (or text-collect-v1 for legacy runs)");
 	}
 	const useV2 = collectionProtocolRaw === "text-collect-v2";
-	if (!useV2 && (values["disable-phase-b"] === true || values["idle-timeout-ms"] !== undefined)) {
-		throw new Error("--disable-phase-b and --idle-timeout-ms require --collection-protocol text-collect-v2");
+	if (
+		!useV2 &&
+		(values["disable-phase-b"] === true ||
+			values["phase-b-mode"] !== undefined ||
+			values["idle-timeout-ms"] !== undefined)
+	) {
+		throw new Error(
+			"--disable-phase-b, --phase-b-mode and --idle-timeout-ms require --collection-protocol text-collect-v2",
+		);
 	}
+	if (useV2 && values["no-reinference"] === true) {
+		throw new Error("--no-reinference is only supported for legacy v1 runs");
+	}
+	if (useV2 && values["disable-phase-b"] === true && values["phase-b-mode"] !== undefined) {
+		throw new Error("--disable-phase-b cannot be combined with --phase-b-mode");
+	}
+	const requestedPhaseBMode = values["phase-b-mode"] as string | undefined;
+	if (requestedPhaseBMode !== undefined && !["off", "shadow", "active"].includes(requestedPhaseBMode)) {
+		throw new Error("--phase-b-mode must be off, shadow or active");
+	}
+	const phaseBMode = useV2
+		? values["disable-phase-b"] === true
+			? "off"
+			: ((requestedPhaseBMode as "off" | "shadow" | "active" | undefined) ?? "shadow")
+		: undefined;
 	const idleTimeoutMs = useV2
 		? values["idle-timeout-ms"] !== undefined
 			? parseIntegerOption(values["idle-timeout-ms"] as string, "idle-timeout-ms", 1)
@@ -544,7 +584,7 @@ async function textRun(args: string[]): Promise<number> {
 	if (useV2 && idleTimeoutMs !== undefined && idleTimeoutMs > timeoutMs) {
 		throw new Error("--idle-timeout-ms cannot exceed --timeout-ms");
 	}
-	const phaseBEnabled = useV2 && values["disable-phase-b"] !== true;
+	const phaseBEnabled = useV2 && phaseBMode !== "off";
 	const blind = await loadBlindDataset(blindPath, { split });
 	const expectedSha = values["expected-dataset-sha256"] as string | undefined;
 	if (expectedSha !== undefined) {
@@ -607,10 +647,13 @@ async function textRun(args: string[]): Promise<number> {
 			? {
 					collectionProtocol: "text-collect-v2" as const,
 					phaseBEnabled,
-					phaseBMaxTokens: 128,
+					phaseBMode,
+					phaseBMaxTokens: 64,
 					idleTimeoutMs: idleTimeoutMs ?? 15_000,
 				}
-			: {}),
+			: values["no-reinference"] === true
+				? { noReinference: true }
+				: {}),
 	});
 	const outputRoot = resolve(
 		(values["output-dir"] as string | undefined) ?? (values["output-root"] as string | undefined) ?? "text-runs",

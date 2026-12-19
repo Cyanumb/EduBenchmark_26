@@ -83,8 +83,10 @@ export type TextProtocol = {
 	readonly collection_protocol?: "text-collect-v2";
 	readonly event_version?: "text-stream-v1";
 	readonly phase_b_enabled?: boolean;
+	readonly phase_b_mode?: PhaseBMode;
 	readonly phase_b_max_tokens?: number;
 	readonly idle_timeout_ms?: number;
+	readonly no_reinference?: boolean;
 	readonly max_requests_per_question: 3;
 	readonly retry_backoff_ms: number;
 	readonly timeout_ms: number;
@@ -102,6 +104,7 @@ export type TextProtocol = {
 export type ImmutableProtocolFields = Omit<TextProtocol, "protocol_hash">;
 
 export type BasePhase = "r0" | "r2_repair" | "r3_reinference" | "a_solve" | "b_submit" | "c_continue";
+export type PhaseBMode = "off" | "shadow" | "active";
 export type AttemptPhase = BasePhase | "t_retry";
 export type CollectionStage = "A" | "D" | "B" | "V" | "C" | "FINAL";
 export type RecoveryKind =
@@ -279,6 +282,7 @@ export type PredictionsConfig = {
 	readonly dataset_version: string;
 	readonly dataset_sha256: string;
 	readonly prompt_version: string;
+	readonly collection_protocol?: string | null;
 	readonly decoding: Readonly<Record<string, unknown>>;
 	readonly thinking: string;
 	readonly scoring_version: string;

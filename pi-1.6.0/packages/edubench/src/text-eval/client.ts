@@ -172,6 +172,7 @@ export type StreamStopReason =
 	| "total_timeout"
 	| "transport_error"
 	| "protocol_error"
+	| "persistence_error"
 	| "http_error"
 	| "fatal_error";
 
@@ -293,6 +294,7 @@ export async function callCompletionStream(input: StreamingCallInput): Promise<S
 	let maxTokenGapMs: number | null = null;
 	let transportError: string | null = null;
 	let protocolError: string | null = null;
+	let persistenceError: string | null = null;
 	let rawSse = "";
 	const toolCalls = new Map<number, ToolCallAccumulator>();
 
@@ -320,8 +322,10 @@ export async function callCompletionStream(input: StreamingCallInput): Promise<S
 	const emit = (event: StreamChunkEvent): void => {
 		try {
 			input.onChunk?.(event);
-		} catch {
-			// Persistence callbacks must not break the stream parser; the caller still receives raw_sse.
+		} catch (error) {
+			// Persistence callbacks are a hard failure: never silently lose saved stream fragments.
+			persistenceError = error instanceof Error ? error.message : String(error);
+			controller.abort();
 		}
 	};
 	const recordToken = (
@@ -672,6 +676,17 @@ export async function callCompletionStream(input: StreamingCallInput): Promise<S
 	}
 	cleanup();
 	const duration = Math.round(performance.now() - started);
+	if (persistenceError !== null) {
+		return {
+			status: "fatal_error",
+			http_status: response.status,
+			duration_ms: duration,
+			raw_text: rawSse,
+			error: `stream persistence failed: ${persistenceError}`,
+			meta: meta("persistence_error", duration),
+			raw_sse: rawSse,
+		};
+	}
 	const timedOut = abortReason !== null;
 	if (timedOut || transportError !== null) {
 		const stopReason: StreamStopReason = timedOut

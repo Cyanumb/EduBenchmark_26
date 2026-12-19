@@ -756,22 +756,22 @@ function parseFillPayload(rawPayload: string): CandidateResultV8 {
 		}
 		return { kind: "parse_error", detail: parsed.detail, truncated: true };
 	}
-	// A single clean short value is a visible final fill conclusion (no arithmetic or rewriting).
-	// Sentence-like prose with conclusion/derivation cues is left to candidate/B extraction instead.
+	// D never splits a bare scalar on commas/connectors into multiple blanks. Bare scalar
+	// answers are accepted only as one clean short value, never a sentence/derivation fragment.
+	if (/^[\s`$*#_.-]+$/u.test(payload)) return { kind: "not_answer" };
 	const looksProse =
-		/(?:因此|所以|综上|最终|答案|结论|分别|依次|第一个空|第二个空|因为|推导|解析|说明|理由|分别是|分别为)/u.test(
+		/(?:因此|所以|综上|最终|答案|结论|分别|依次|第一个空|第二个空|因为|推导|解析|说明|理由|分别是|分别为|解为|的解|符合条件|正确选项|故选|应选)/u.test(
 			payload,
-		) || /[。.!！?？]\s*$/u.test(payload);
-	if (!looksProse && payload.length <= 200 && !/\n/u.test(payload) && !/[？?]/u.test(payload)) {
+		) || /[。.!！?？;；]/u.test(payload);
+	if (
+		!looksProse &&
+		payload.length <= 80 &&
+		!/[\r\n，,、;；]/u.test(payload) &&
+		!/\s(?:和|与|及|以及)\s/u.test(payload)
+	) {
 		const cleaned = payload.replace(/^["'“”]+|["'“”]+$/gu, "").trim();
-		if (cleaned.length > 0) {
-			const values = cleaned
-				.split(/\s*(?:、|,|，|;；|\s+和\s+|\s+与\s+)\s*/u)
-				.map((part) => part.trim())
-				.filter((part) => part.length > 0);
-			if (values.length > 0 && payload.length <= 80) {
-				return classifyFillValuesV8(values);
-			}
+		if (cleaned.length > 0 && !/^[\s`$*#_.-]+$/u.test(cleaned)) {
+			return classifyFillValuesV8([cleaned]);
 		}
 	}
 	return { kind: "not_answer" };
@@ -933,8 +933,8 @@ type MarkerParse = {
 };
 
 const MARKER_LABEL =
-	"(?:FINAL_ANSWER|Final[ \\t]+Answer|Correct[ \\t]+Answer|Final[ \\t]+Decision|最终答案|最终结论|正确答案|正确选项|题目答案|参考答案|答案选择|答案|Answer)";
-const CONJUNCTION_PREFIX = "(?:(?:因此|所以|故|综上(?:所述)?|最后|最终)[，,、：:\\s]*)*";
+	"(?:(?:本题|本题目)\\s*)?(?:FINAL_ANSWER|Final[ \\t]+Answer|Correct[ \\t]+Answer|Final[ \\t]+Decision|最终答案|最终结论|正确答案|正确选项|题目答案|参考答案|答案选择|解题结论|答案|Answer)";
+const CONJUNCTION_PREFIX = "(?:(?:因此|所以|故|综上(?:所述)?|最后(?!一行|输出)|最终(?!答案|结论|选))[，,、：:\\s]*)*";
 
 function parseMarkerLine(rawLine: string): MarkerParse | null {
 	const head = stripMarkdownHeadingPrefix(rawLine);
@@ -943,26 +943,30 @@ function parseMarkerLine(rawLine: string): MarkerParse | null {
 	if (text.length === 0) return null;
 	const decorations: string[] = [];
 	if (head.heading) decorations.push("markdown_heading");
-	// Remove leading bold/backtick shell around label only; payload bold handled later.
 	const outer = stripPairedWrappers(text);
 	if (outer.wrappers.length > 0 && outer.text.length > 0) {
 		decorations.push(...outer.wrappers);
 		text = outer.text;
 	}
 	const conjunction = new RegExp(`^${CONJUNCTION_PREFIX}`, "u").exec(text)?.[0] ?? "";
-	const afterConj = text.slice(conjunction.length);
+	let working = text.slice(conjunction.length);
 	if (conjunction.length > 0) decorations.push("leading_conjunction");
+	const leadIn =
+		/^(?:(?:本题|本题目)\s*)?(?:最后一行(?:输出)?(?:为|是)?|最终输出(?:为|是)?|输出(?:为|是)?)\s*[:：]?\s*/u.exec(
+			working,
+		);
+	if (leadIn && leadIn[0].trim().length > 0 && working.slice(leadIn[0].length).trim().length > 0) {
+		working = working.slice(leadIn[0].length).trim();
+		decorations.push("lead_in");
+	}
 	const markerNoColon = new RegExp(
 		`^(?:\\*\\*)?${MARKER_LABEL}(?:\\*\\*)?\\s*(?:(?:[:：])|(?:为|是)\\s*[:：]?)\\s*(?:\\*\\*)?\\s*(.*)$`,
 		"iu",
 	);
-	const m = markerNoColon.exec(afterConj);
+	const m = markerNoColon.exec(working);
 	if (m) {
 		const payload = m[1] ?? "";
-		const labelOnly =
-			/^(?:FINAL_ANSWER|Final[ \t]+Answer|Correct[ \t]+Answer|Final[ \t]+Decision|最终答案|最终结论|正确答案|正确选项|题目答案|参考答案|答案选择|答案|Answer)[ \t]*[:：]?[ \t]*$/iu.test(
-				afterConj,
-			);
+		const labelOnly = new RegExp(`^(?:\\*\\*)?${MARKER_LABEL}(?:\\*\\*)?[ \\t]*[:：]?[ \\t]*$`, "iu").test(working);
 		const wrapper = decorations.length > 0 ? decorations.join("+") : null;
 		return {
 			kind: payload.trim().length === 0 ? "header" : "marker",
@@ -971,10 +975,7 @@ function parseMarkerLine(rawLine: string): MarkerParse | null {
 			rule: labelOnly ? "v8_empty_marker_header" : "v8_visible_marker",
 		};
 	}
-	const headerOnly = new RegExp(
-		`^${CONJUNCTION_PREFIX}(?:\\*\\*)?${MARKER_LABEL}(?:\\*\\*)?[ \\t]*[:：]?[ \\t]*$`,
-		"iu",
-	).exec(text);
+	const headerOnly = new RegExp(`^(?:\\*\\*)?${MARKER_LABEL}(?:\\*\\*)?[ \\t]*[:：]?[ \\t]*$`, "iu").exec(working);
 	if (headerOnly) {
 		return {
 			kind: "header",
@@ -983,10 +984,9 @@ function parseMarkerLine(rawLine: string): MarkerParse | null {
 			rule: "v8_marker_header",
 		};
 	}
-	const crossCue = new RegExp(
-		`^${CONJUNCTION_PREFIX}(?:\\*\\*)?${MARKER_LABEL}(?:\\*\\*)?(?:\\s*(?:是|为|选))?\\s*[:：]\\s*$`,
-		"iu",
-	).exec(text);
+	const crossCue = new RegExp(`^(?:\\*\\*)?${MARKER_LABEL}(?:\\*\\*)?(?:\\s*(?:是|为|选))?\\s*[:：]\\s*$`, "iu").exec(
+		working,
+	);
 	if (crossCue) {
 		return {
 			kind: "cross_cue",
@@ -999,10 +999,11 @@ function parseMarkerLine(rawLine: string): MarkerParse | null {
 		[/^本题选(?:择)?\s*(?:[:：]\s*)?(.*)$/u, "v8_choice_sentence_ben_ti"],
 		[/^(?:最终选择|最终选|因此选|所以选|故选|应选|答案选)\s*(?:[:：]\s*)?(.*)$/u, "v8_choice_sentence"],
 		[/^正确(?:选项|答案)\s*(?:是|为|选|选择)\s*[:：]?\s*(.*)$/u, "v8_correct_sentence"],
+		[/^(?:符合条件|正确)的?选项\s*(?:是|为|应为)\s*[:：]?\s*(.*)$/u, "v8_qualified_option_sentence"],
 		[/^最终答案(?:应该|应当)?(?:是|为|选|选择)\s*[:：]?\s*(.*)$/u, "v8_final_sentence"],
 	];
 	for (const [pattern, rule] of sentencePatterns) {
-		const match = pattern.exec(afterConj);
+		const match = pattern.exec(working);
 		if (match) {
 			return {
 				kind: "sentence",
@@ -1045,6 +1046,204 @@ function isNegativeOrHypotheticalLine(line: string): boolean {
 			t,
 		);
 	return hasTentative && !hasExplicitFinalCue;
+}
+
+type ProseFinalClaim = {
+	readonly line: LineInfo;
+	readonly raw: string;
+	readonly keys: readonly string[];
+	readonly rule: string;
+};
+
+function extractProseFinalCue(line: string): { readonly payload: string; readonly rule: string } | null {
+	const t = line.trim();
+	if (t.length === 0 || /^#(?!#)\s/u.test(t)) return null;
+	if (isExampleIntroLine(t) || isRetractionLine(t) || isNegativeOrHypotheticalLine(t)) return null;
+	if (/(?:如果|若|假设|假如|可能|也许|或许|猜测|暂猜|maybe|probably|possibly|guess)/iu.test(t)) return null;
+	const english =
+		/(?:Final[ \t]+(?:Answer|Decision|Choice)|(?:^|[.!?;]\s*)Answer|(?:^|[.!?;]\s*)Conclusion)[ \t]*[:：]\s*(.+)$/iu.exec(
+			t,
+		);
+	if (english) {
+		const payload = (english[1] ?? "")
+			.replace(/^(?:I\s+(?:will|'ll)\s+)?(?:list|choose|select|go\s+with|pick)\s+/iu, "")
+			.trim();
+		if (payload.length > 0) return { payload, rule: "v8_prose_final_english" };
+	}
+	const chinese =
+		/(?:最终|最后|正确)?(?:答案|结论|解题结论)\s*(?:[:：]|(?:应该|应当)?(?:是|为|选|选择))\s*[:：]?\s*(.+)$/u.exec(t);
+	if (chinese) {
+		const payload = (chinese[1] ?? "").trim();
+		if (payload.length > 0) return { payload, rule: "v8_prose_final_cn" };
+	}
+	const optionSentence = /(?:符合条件|正确)的?选项\s*(?:是|为|应为)\s*[:：]?\s*(.+)$/u.exec(t);
+	if (optionSentence) {
+		const payload = (optionSentence[1] ?? "").trim();
+		if (payload.length > 0) return { payload, rule: "v8_prose_final_cn_option" };
+	}
+	const chooseSentence =
+		/^(?:因此|所以|故|综上(?:所述)?|综合(?:上述|分析)?)[，,：:\s]*(?:我|我们)?\s*(?:选择|选|应选)\s*[:：]?\s*(.+)$/u.exec(
+			t,
+		);
+	if (chooseSentence) {
+		const payload = (chooseSentence[1] ?? "").trim();
+		if (payload.length > 0) return { payload, rule: "v8_prose_final_choose" };
+	}
+	return null;
+}
+
+function extractLeadingChoiceKeys(question: BlindQuestion, payload: string): readonly string[] | null {
+	const info = choiceInfo(question);
+	const text = normalizeWidthTrim(payload).trim();
+	let cursor = 0;
+	const skipFormatting = (): void => {
+		while (cursor < text.length && /[\s*_`"'“”’]/u.test(text[cursor])) cursor++;
+	};
+	const readLabel = (): string | null => {
+		skipFormatting();
+		const optionPrefix = /^(?:选项|option)\s*/iu.exec(text.slice(cursor));
+		if (optionPrefix) cursor += optionPrefix[0].length;
+		skipFormatting();
+		const ch = text[cursor];
+		if (ch === undefined || !/[A-Za-z]/u.test(ch)) return null;
+		const key = info.normalizedToKey.get(normalizeChoiceLabel(ch));
+		if (!key) return null;
+		cursor++;
+		return key;
+	};
+	const first = readLabel();
+	if (first === null) return null;
+	const keys: string[] = [first];
+	while (true) {
+		const saved = cursor;
+		skipFormatting();
+		const separator = /^(?:、|,|，|\/|\||&|\s*(?:和|与|及|以及)\s*|\s+(?:and|or)\s+|\s*(?:或)\s*)/iu.exec(
+			text.slice(cursor),
+		);
+		if (!separator || separator[0].length === 0) {
+			cursor = saved;
+			break;
+		}
+		cursor += separator[0].length;
+		const next = readLabel();
+		if (next === null) {
+			cursor = saved;
+			break;
+		}
+		keys.push(next);
+	}
+	const rest = text.slice(cursor);
+	if (/^[A-Za-z0-9]/u.test(rest)) return null;
+	return [...new Set(keys)];
+}
+
+function collectProseFinalClaims(question: BlindQuestion, content: string): readonly ProseFinalClaim[] {
+	if (question.question_type === "fill_blank" || content.trim().length === 0) return [];
+	const claims: ProseFinalClaim[] = [];
+	for (const li of splitLinesWithOffsets(content)) {
+		const cue = extractProseFinalCue(li.line);
+		if (!cue) continue;
+		const keys = extractLeadingChoiceKeys(question, cue.payload);
+		if (!keys || keys.length === 0) continue;
+		claims.push({ line: li, raw: li.line, keys, rule: cue.rule });
+	}
+	return claims;
+}
+
+type GlobalSignal = {
+	readonly kind: "retraction" | "abstention" | "conflict";
+	readonly detail: string;
+	readonly evidence: readonly V8Evidence[];
+};
+
+function scanGlobalConflictSignals(
+	question: BlindQuestion,
+	content: string,
+	strongValid: readonly Declaration[],
+): GlobalSignal | null {
+	const lines = splitLinesWithOffsets(content);
+	const retractionEvidence: V8Evidence[] = [];
+	const abstentionEvidence: V8Evidence[] = [];
+	for (const li of lines) {
+		const trimmed = li.line.trim();
+		if (trimmed.length === 0) continue;
+		if (isRetractionLine(trimmed)) {
+			retractionEvidence.push({
+				channel: "content",
+				source: "v8_global_retraction_scan",
+				span: lineSpan(li),
+				line: li.index + 1,
+				rules: ["v8_global_retraction_scan"],
+				excerpt: excerptOf(content, lineSpan(li)),
+			});
+		}
+		if (isAbstentionText(trimmed)) {
+			abstentionEvidence.push({
+				channel: "content",
+				source: "v8_global_abstention_scan",
+				span: lineSpan(li),
+				line: li.index + 1,
+				rules: ["v8_global_abstention_scan"],
+				excerpt: excerptOf(content, lineSpan(li)),
+			});
+		}
+	}
+	if (retractionEvidence.length > 0) {
+		return { kind: "retraction", detail: "explicit retraction detected in content", evidence: retractionEvidence };
+	}
+	if (abstentionEvidence.length > 0) {
+		return { kind: "abstention", detail: "explicit abstention detected in content", evidence: abstentionEvidence };
+	}
+	if (question.question_type === "fill_blank") return null;
+	const claims = collectProseFinalClaims(question, content);
+	if (claims.length === 0) return null;
+	const claimEvidence = claims.map((claim) => ({
+		channel: "content" as const,
+		source: claim.rule,
+		span: lineSpan(claim.line),
+		line: claim.line.index + 1,
+		rules: [claim.rule],
+		excerpt: excerptOf(content, lineSpan(claim.line)),
+	}));
+	const invalidSingle = claims.find((claim) => question.question_type === "single_choice" && claim.keys.length !== 1);
+	if (invalidSingle) {
+		return {
+			kind: "conflict",
+			detail: "single_choice final claim contains multiple or no option keys",
+			evidence: claimEvidence,
+		};
+	}
+	const predictions = new Set<string>();
+	for (const declaration of strongValid) {
+		if (declaration.result.kind !== "valid") continue;
+		const normalized =
+			question.question_type === "multiple_choice"
+				? [...new Set(declaration.result.prediction)].sort()
+				: declaration.result.prediction;
+		predictions.add(JSON.stringify(normalized));
+	}
+	for (const claim of claims) {
+		const normalized = question.question_type === "multiple_choice" ? [...new Set(claim.keys)].sort() : claim.keys;
+		predictions.add(JSON.stringify(normalized));
+	}
+	if (predictions.size > 1) {
+		return {
+			kind: "conflict",
+			detail: "final-answer prose claims disagree with declared answer",
+			evidence: [
+				...strongValid.map((declaration) => ({
+					channel: declaration.channel,
+					source: declaration.source,
+					span: declaration.span,
+					line: declaration.line,
+					rules: declaration.rules,
+					excerpt: declaration.channel === "content" ? excerptOf(content, declaration.span) : declaration.raw,
+				})),
+				...claimEvidence,
+			],
+		};
+	}
+	return null;
 }
 
 function classifyVisiblePayload(question: BlindQuestion, rawPayload: string): CandidateResultV8 {
@@ -1225,15 +1424,15 @@ function parseStandaloneContent(
 				}
 			}
 		}
-		// Terminal bare key / bold key / labelled option full-text line.
-		if (lineIndex === lastNonEmptyIndex) {
-			const candidate =
-				question.question_type === "fill_blank" ? parseFillPayload(trimmed) : parseChoicePayload(question, trimmed);
+		// Terminal bare key / bold key / labelled option full-text line. Fill blanks are never
+		// auto-locked from a short last line; they need an explicit marker, JSON array or tool call.
+		if (lineIndex === lastNonEmptyIndex && question.question_type !== "fill_blank") {
+			const candidate = parseChoicePayload(question, trimmed);
 			if (candidate.kind === "valid" && candidate.clean) {
 				addContentDeclaration(declarations, question, li, trimmed, "v8_standalone_last_line", null);
 				continue;
 			}
-			if (question.question_type !== "fill_blank" && candidate.kind === "invalid_format") {
+			if (candidate.kind === "invalid_format") {
 				const looksLikeOptionLine = /^[A-Za-z][.、．:：]/u.test(unwrapWholeDecorations(trimmed).text);
 				if (looksLikeOptionLine) {
 					addContentDeclaration(declarations, question, li, trimmed, "v8_standalone_option_mismatch", null);
@@ -1380,6 +1579,13 @@ function extractReasoningConclusion(
 	};
 }
 
+function isDecorativeFillFragment(value: string): boolean {
+	const t = normalizeWidthTrim(value);
+	if (t.length === 0) return true;
+	// Pure markdown bold markers, math delimiters, punctuation or decoration are not fill answers.
+	return /^[\s*_#`~>|\\/.,;:!?$、，。；：！？—–\-=+()[\]{}<>《》〈〉「」『』“”"'‘’]+$/u.test(t);
+}
+
 function findFillCandidate(reasoning: string | null, content: string): PhaseBCandidate | null {
 	const source = content.trim().length > 0 ? content : (reasoning ?? "");
 	const channel: PhaseBCandidate["channel"] = content.trim().length > 0 ? "content" : "reasoning_content";
@@ -1402,12 +1608,13 @@ function findFillCandidate(reasoning: string | null, content: string): PhaseBCan
 			);
 		if (!cue) continue;
 		let payload = (cue[1] ?? "").trim();
+		if (isDecorativeFillFragment(payload)) continue;
 		payload = payload.replace(
 			/^(?:依次|分别|依次为|分别为|第一(?:个)?空|第二(?:个)?空|第一个是|第二个是|[一二三四五六七八九十]+空)\s*[:：]?\s*/u,
 			"",
 		);
 		payload = stripTrailingSentencePunctuation(payload);
-		if (payload.length === 0 || payload.length > 160) continue;
+		if (payload.length === 0 || payload.length > 160 || isDecorativeFillFragment(payload)) continue;
 		const roughParts = payload
 			.split(/\s*(?:、|,|，|;；|和|与|及|以及)\s*/u)
 			.map((part) => part.trim())
@@ -1468,6 +1675,7 @@ function addCandidateValues(
 ): PhaseBCandidate | null {
 	const values = parts.map((part) => part.trim()).filter((part) => part.length > 0);
 	if (values.length === 0) return null;
+	if (values.some((value) => isDecorativeFillFragment(value))) return null;
 	// Reject values that are themselves explanatory clauses rather than explicit answer values.
 	if (
 		values.some(
@@ -1539,6 +1747,20 @@ export function analyzeCompletionV8(question: BlindQuestion, completion: ParsedC
 		excerpt: d.channel === "content" ? excerptOf(content, d.span) : d.raw,
 	});
 	const strong = declarations.filter((d) => d.strength === "strong" && d.result.kind === "valid");
+	const globalSignal = scanGlobalConflictSignals(question, content, strong);
+	if (globalSignal) {
+		if (globalSignal.kind === "abstention") {
+			return {
+				status: "missing_prediction",
+				detail: globalSignal.detail,
+				evidence: globalSignal.evidence,
+			};
+		}
+		if (globalSignal.kind === "retraction") {
+			return { status: "parse_error", detail: globalSignal.detail, evidence: globalSignal.evidence };
+		}
+		return { status: "conflict", detail: globalSignal.detail, evidence: globalSignal.evidence };
+	}
 	const ifValid = (items: readonly Declaration[]): RecoveryOutcomeV8 | null => {
 		if (items.length === 0) return null;
 		const predictions = new Map<string, readonly string[]>();
@@ -1727,48 +1949,150 @@ export type ParsedPhaseBSubmission =
 	| { readonly kind: "undetermined"; readonly detail: string }
 	| { readonly kind: "invalid"; readonly detail: string };
 
-/** Parses and schema-checks the small Phase B transcription JSON object. */
+function jsonTextHasDuplicateKeys(text: string): boolean {
+	let index = 0;
+	const skipWhitespace = (): void => {
+		while (index < text.length && /[\t\n\r ]/u.test(text[index])) index++;
+	};
+	const parseString = (): string => {
+		const start = index;
+		index++;
+		while (index < text.length) {
+			if (text[index] === "\\") {
+				index += 2;
+				continue;
+			}
+			if (text[index] === '"') {
+				index++;
+				return JSON.parse(text.slice(start, index)) as string;
+			}
+			index++;
+		}
+		return "";
+	};
+	const parseValue = (): boolean => {
+		skipWhitespace();
+		const ch = text[index];
+		if (ch === "{") {
+			index++;
+			skipWhitespace();
+			const keys = new Set<string>();
+			if (text[index] === "}") {
+				index++;
+				return false;
+			}
+			while (index < text.length) {
+				skipWhitespace();
+				if (text[index] !== '"') return false;
+				const key = parseString();
+				if (keys.has(key)) return true;
+				keys.add(key);
+				skipWhitespace();
+				if (text[index] !== ":") return false;
+				index++;
+				if (parseValue()) return true;
+				skipWhitespace();
+				if (text[index] === ",") {
+					index++;
+					continue;
+				}
+				if (text[index] === "}") {
+					index++;
+					return false;
+				}
+				return false;
+			}
+			return false;
+		}
+		if (ch === "[") {
+			index++;
+			skipWhitespace();
+			if (text[index] === "]") {
+				index++;
+				return false;
+			}
+			while (index < text.length) {
+				if (parseValue()) return true;
+				skipWhitespace();
+				if (text[index] === ",") {
+					index++;
+					continue;
+				}
+				if (text[index] === "]") {
+					index++;
+					return false;
+				}
+				return false;
+			}
+			return false;
+		}
+		if (ch === '"') {
+			parseString();
+			return false;
+		}
+		while (index < text.length && !/[\s,\]}]/u.test(text[index])) index++;
+		return false;
+	};
+	return parseValue();
+}
+
+/** Parses the strict Phase B JSON envelope: one object, no prose/fences/thinking, no duplicate keys. */
 export function parsePhaseBSubmission(question: BlindQuestion, content: string): ParsedPhaseBSubmission {
 	const text = content.trim();
 	if (text.length === 0) return { kind: "invalid", detail: "empty Phase B content" };
+	if (!text.startsWith("{") || !text.endsWith("}")) {
+		return { kind: "invalid", detail: "Phase B content must be exactly one JSON object without prose or fences" };
+	}
 	let raw: unknown;
 	try {
 		raw = JSON.parse(text) as unknown;
 	} catch {
 		return { kind: "invalid", detail: "Phase B content is not valid JSON" };
 	}
+	if (jsonTextHasDuplicateKeys(text)) return { kind: "invalid", detail: "Phase B JSON has duplicate object keys" };
 	if (!isPlainObject(raw)) return { kind: "invalid", detail: "Phase B result must be a JSON object" };
-	const keys = new Set(Object.keys(raw));
+	const keys = Object.keys(raw);
+	const status = raw.status;
+	if (status === "undetermined") {
+		if (keys.length !== 1) return { kind: "invalid", detail: "undetermined Phase B object must contain only status" };
+		return { kind: "undetermined", detail: "Phase B returned status=undetermined" };
+	}
+	if (status !== "answered") {
+		return { kind: "invalid", detail: "Phase B status must be answered or undetermined" };
+	}
+	if (keys.length !== 2 || !("answers" in raw)) {
+		return { kind: "invalid", detail: "answered Phase B object must contain only status and answers" };
+	}
+	const answers = raw.answers;
+	if (
+		!Array.isArray(answers) ||
+		answers.length === 0 ||
+		answers.length > 16 ||
+		!answers.every((value) => typeof value === "string")
+	) {
+		return { kind: "invalid", detail: "answers must be a non-empty string array (max 16)" };
+	}
+	if (answers.some((value) => normalizeWidthTrim(value).length === 0)) {
+		return { kind: "invalid", detail: "blank Phase B answer value" };
+	}
+	if (answers.some((value) => value === "UNDETERMINED")) {
+		return { kind: "invalid", detail: "UNDETERMINED cannot appear in the answered branch" };
+	}
 	if (question.question_type === "single_choice") {
-		if (keys.size !== 1 || !("answer" in raw))
-			return { kind: "invalid", detail: "single_choice Phase B must contain only answer" };
-		const answer = raw.answer;
-		if (typeof answer !== "string") return { kind: "invalid", detail: "answer must be a string" };
-		if (answer === "UNDETERMINED")
-			return { kind: "undetermined", detail: "single_choice Phase B returned UNDETERMINED" };
+		if (answers.length !== 1) return { kind: "invalid", detail: "single_choice requires exactly one answer key" };
+		const answer = answers[0];
 		if (!(answer in question.choices)) return { kind: "invalid", detail: "answer is not a legal option key" };
 		return { kind: "prediction", prediction: [answer] };
-	}
-	if (keys.size !== 1 || !("answers" in raw)) return { kind: "invalid", detail: "Phase B must contain only answers" };
-	const answers = raw.answers;
-	if (!Array.isArray(answers) || answers.length === 0 || !answers.every((v) => typeof v === "string")) {
-		return { kind: "invalid", detail: "answers must be a non-empty string array" };
-	}
-	if (answers.length === 1 && answers[0] === "UNDETERMINED") {
-		return { kind: "undetermined", detail: "multiple/fill Phase B returned UNDETERMINED" };
 	}
 	if (question.question_type === "multiple_choice") {
 		const optionKeys = new Set(Object.keys(question.choices));
 		const unique = [...new Set(answers as string[])];
 		if (unique.length !== answers.length) return { kind: "invalid", detail: "duplicate option keys" };
-		if (!unique.every((key) => optionKeys.has(key)))
+		if (!unique.every((key) => optionKeys.has(key))) {
 			return { kind: "invalid", detail: "answers contain a non-option key" };
+		}
 		return { kind: "prediction", prediction: unique.sort() };
 	}
-	if ((answers as string[]).some((v) => normalizeWidthTrim(v).length === 0))
-		return { kind: "invalid", detail: "blank fill value" };
-	if ((answers as string[]).some((v) => v === "UNDETERMINED"))
-		return { kind: "invalid", detail: "UNDETERMINED cannot be mixed with values" };
 	return { kind: "prediction", prediction: [...(answers as string[])] };
 }
 
@@ -1794,7 +2118,20 @@ export function verifyPhaseBSubmission(input: {
 	readonly phaseA: ParsedCompletion;
 	readonly dOutcome: RecoveryOutcomeV8;
 	readonly submission: ParsedPhaseBSubmission;
+	readonly phaseB?: {
+		readonly finishReason: string;
+		readonly partial?: boolean;
+		readonly reasoningContent?: string | null;
+	};
 }): PhaseBResult {
+	if (input.phaseB) {
+		if (input.phaseB.partial === true || input.phaseB.finishReason !== "stop") {
+			return { status: "rejected", detail: "V: Phase B response was truncated, partial, or not a normal stop" };
+		}
+		if ((input.phaseB.reasoningContent ?? "").trim().length > 0) {
+			return { status: "rejected", detail: "V: Phase B response contains extra thinking content" };
+		}
+	}
 	if (input.submission.kind === "undetermined") {
 		return { status: "undetermined", detail: "Phase B returned UNDETERMINED; keep original Phase A anomaly" };
 	}
@@ -1826,8 +2163,24 @@ export function verifyPhaseBSubmission(input: {
 		) {
 			return { status: "rejected", detail: "V: candidate span is outside original Phase A channel" };
 		}
-		const spanText = normalizeWidthTrim(original.slice(candidate.span.start, candidate.span.end));
+		const spanRaw = original.slice(candidate.span.start, candidate.span.end);
+		const spanText = normalizeWidthTrim(spanRaw);
 		if (spanText.length === 0) return { status: "rejected", detail: "V: empty Phase A evidence span" };
+		if (
+			isExampleIntroLine(spanText) ||
+			isRetractionLine(spanText) ||
+			isAbstentionText(spanText) ||
+			/(?:示例|样例|例如|假设|猜测|可能|也许|撤回|撤销|作废|无法确定|UNDETERMINED|example|retract|guess|maybe|probably)/iu.test(
+				spanText,
+			)
+		) {
+			return { status: "rejected", detail: "V: candidate span is example, hypothetical, retracted, or uncertain" };
+		}
+		if (
+			!/(?:答案|结论|选择|应选|选项|选|FINAL|Final|Answer|Conclusion|correct|option|choose|select)/iu.test(spanText)
+		) {
+			return { status: "rejected", detail: "V: candidate span lacks a final-answer conclusion cue" };
+		}
 		for (const key of valid.prediction) {
 			const keyPattern = new RegExp(`(?:^|[^A-Za-z])${key}(?:$|[^A-Za-z])`, "u");
 			if (!keyPattern.test(spanText)) {
@@ -1848,7 +2201,30 @@ export function verifyPhaseBSubmission(input: {
 			return { status: "rejected", detail: "V: Phase B fill values/order differ from anchored D candidate" };
 		}
 		const original = candidate.channel === "content" ? input.phaseA.content : (input.phaseA.reasoningContent ?? "");
+		if (
+			candidate.span.start < 0 ||
+			candidate.span.end > original.length ||
+			candidate.span.start >= candidate.span.end
+		) {
+			return { status: "rejected", detail: "V: fill candidate span is outside original Phase A channel" };
+		}
 		const spanText = original.slice(candidate.span.start, candidate.span.end);
+		if (normalizeWidthTrim(spanText).length === 0) {
+			return { status: "rejected", detail: "V: empty fill evidence span" };
+		}
+		if (
+			isExampleIntroLine(spanText) ||
+			isRetractionLine(spanText) ||
+			isAbstentionText(spanText.trim()) ||
+			/(?:示例|样例|例如|假设|猜测|可能|也许|撤回|撤销|作废|无法确定|UNDETERMINED|example|retract|guess|maybe|probably)/iu.test(
+				spanText,
+			)
+		) {
+			return { status: "rejected", detail: "V: fill span is example, hypothetical, retracted, or uncertain" };
+		}
+		if (!/(?:答案|结论|分别|依次|解为|值为|是|为|[:：])/u.test(spanText)) {
+			return { status: "rejected", detail: "V: fill candidate span lacks a conclusion cue" };
+		}
 		let cursor = 0;
 		for (const value of valid.prediction) {
 			const found = spanText.indexOf(value, cursor);

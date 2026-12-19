@@ -1,12 +1,12 @@
 /**
- * text-run-v3 runner: streaming Phase A, deterministic D, optional constrained Phase B and V gate.
- * Independent R3/reinference is disabled; every attempt is event-sourced before the physical call.
+ * text-run-v3 runner: streaming Phase A, deterministic D, optional shadow/active Phase B and V gate.
+ * No independent R3/reinference and no uncertain transport retries exist in this state machine.
+ * Every physical attempt is event-sourced before the call; persisted stream fragments are rebuilt on resume.
  */
 
-import { setTimeout as delay } from "node:timers/promises";
 import { callCompletionStream, type StreamingCallResult } from "./client.ts";
 import { TextRunFatalError } from "./errors.ts";
-import { sha256Hex } from "./normalization.ts";
+import { isPlainObject, sha256Hex } from "./normalization.ts";
 import { deriveSeed, requestSha256 } from "./prompts.ts";
 import {
 	buildAPromptMessages,
@@ -14,6 +14,7 @@ import {
 	buildV2ARequestBody,
 	buildV2BRequestBody,
 	phaseBBudget,
+	phaseBModeOf,
 } from "./prompts-v2.ts";
 import {
 	analyzeCompletionV8,
@@ -21,8 +22,7 @@ import {
 	type RecoveryOutcomeV8,
 	verifyPhaseBSubmission,
 } from "./recovery-v8.ts";
-import type { RunStore } from "./storage.ts";
-import { StorageError } from "./storage.ts";
+import { type RunStore, readStreamRecords, StorageError } from "./storage.ts";
 import type {
 	AnomalyReason,
 	BlindQuestion,
@@ -189,6 +189,78 @@ function anomalyFromOutcomeV2(
 	}
 }
 
+type StreamRecordEntry = {
+	readonly record: unknown;
+};
+
+function unwrapStreamRecord(entry: unknown): unknown {
+	if (isPlainObject(entry) && "record" in entry) return (entry as StreamRecordEntry).record;
+	return entry;
+}
+
+function reconstructPartialCompletion(records: readonly unknown[]): ParsedCompletion | null {
+	let content = "";
+	let reasoningContent = "";
+	let rawSse = "";
+	let finishReason: string | null = null;
+	let usage: unknown = null;
+	let tokenCount = 0;
+	for (const entry of records) {
+		const record = unwrapStreamRecord(entry);
+		if (!isPlainObject(record)) continue;
+		if (record.kind === "token") {
+			const delta = typeof record.delta === "string" ? record.delta : "";
+			if (record.channel === "content" && delta.length > 0) {
+				content += delta;
+				tokenCount++;
+			} else if (record.channel === "reasoning_content" && delta.length > 0) {
+				reasoningContent += delta;
+				tokenCount++;
+			}
+		} else if (record.kind === "sse_chunk" && typeof record.text === "string") {
+			rawSse += record.text;
+		} else if (record.kind === "finish" && typeof record.finish_reason === "string") {
+			finishReason = record.finish_reason;
+		} else if (record.kind === "usage") {
+			usage = record.usage;
+		}
+	}
+	if (tokenCount === 0 || (content.length === 0 && reasoningContent.length === 0)) return null;
+	return {
+		finishReason: finishReason ?? "unknown",
+		content,
+		reasoningContent: reasoningContent.length > 0 ? reasoningContent : null,
+		toolCalls: [],
+		usage,
+		systemFingerprint: null,
+		raw: {
+			id: "chatcmpl-recovered-stream",
+			object: "chat.completion",
+			recovered_from_stream_records: records.length,
+			usage,
+			choices: [
+				{
+					index: 0,
+					finish_reason: finishReason,
+					message: {
+						role: "assistant",
+						content,
+						reasoning_content: reasoningContent.length > 0 ? reasoningContent : null,
+						tool_calls: [],
+					},
+				},
+			],
+			_stream: {
+				recovered_from_stream: true,
+				record_count: records.length,
+				token_events: tokenCount,
+				finish_reason: finishReason,
+				raw_sse_chars: rawSse.length,
+			},
+		},
+	};
+}
+
 async function loadAttemptsV2(questionId: string, store: RunStore): Promise<AttemptViewV2[]> {
 	const events = store.eventsFor(questionId);
 	const intents = new Map<string, RequestIntentEvent>();
@@ -205,40 +277,81 @@ async function loadAttemptsV2(questionId: string, store: RunStore): Promise<Atte
 	for (const intent of ordered) {
 		if (results.has(intent.attempt_id)) continue;
 		const stage: CollectionStage = intent.base_phase === "b_submit" ? "B" : "A";
-		const result = store.appendResult({
-			question_id: questionId,
-			attempt_id: intent.attempt_id,
-			phase: intent.phase,
-			base_phase: intent.base_phase,
-			status: "interrupted",
-			http_status: null,
-			duration_ms: 0,
-			error: "unresolved v2 request intent recovered on resume",
-			collection_stage: stage,
-			recovery_kind: "none",
-		});
+		const records = await readStreamRecords(store.runDir, intent.attempt_id);
+		const reconstructed = reconstructPartialCompletion(records);
+		let result: RequestResultEvent;
+		if (reconstructed !== null) {
+			// The attempt produced persisted SSE token fragments before the crash: rebuild the partial
+			// completion from the sidecar and let D/V decide, never silently resend or discard it.
+			result = store.appendResult({
+				question_id: questionId,
+				attempt_id: intent.attempt_id,
+				phase: intent.phase,
+				base_phase: intent.base_phase,
+				status: "response",
+				http_status: 200,
+				duration_ms: 0,
+				response: reconstructed,
+				partial: true,
+				stream_meta: {
+					recovered_from_stream: true,
+					stream_records: records.length,
+					content_chars: reconstructed.content.length,
+					reasoning_chars: reconstructed.reasoningContent?.length ?? 0,
+				},
+				error: "rebuilt partial response from persisted stream fragments after resume",
+				collection_stage: stage,
+				recovery_kind: "none",
+			});
+			store.appendDecision({
+				question_id: questionId,
+				attempt_id: intent.attempt_id,
+				stage,
+				action: "recover_unresolved_intent",
+				outcome: "recovered_partial",
+				source: null,
+				detail: {
+					phase: intent.phase,
+					base_phase: intent.base_phase,
+					stream_records: records.length,
+					content_chars: reconstructed.content.length,
+					reasoning_chars: reconstructed.reasoningContent?.length ?? 0,
+				},
+				collection_stage: stage,
+				recovery_kind: "none",
+			});
+		} else {
+			result = store.appendResult({
+				question_id: questionId,
+				attempt_id: intent.attempt_id,
+				phase: intent.phase,
+				base_phase: intent.base_phase,
+				status: "interrupted",
+				http_status: null,
+				duration_ms: 0,
+				error: "unresolved v2 request intent recovered on resume with no persisted stream fragments",
+				collection_stage: stage,
+				recovery_kind: "none",
+			});
+			store.appendDecision({
+				question_id: questionId,
+				attempt_id: intent.attempt_id,
+				stage,
+				action: "recover_unresolved_intent",
+				outcome: "interrupted_no_stream_fragments",
+				source: null,
+				detail: { phase: intent.phase, base_phase: intent.base_phase, stream_records: records.length },
+				collection_stage: stage,
+				recovery_kind: "none",
+			});
+		}
 		results.set(intent.attempt_id, result);
-		store.appendDecision({
-			question_id: questionId,
-			attempt_id: intent.attempt_id,
-			stage: stage,
-			action: "recover_unresolved_intent",
-			outcome: "interrupted",
-			source: null,
-			detail: { phase: intent.phase, base_phase: intent.base_phase },
-			collection_stage: stage,
-			recovery_kind: "none",
-		});
 	}
 	return ordered.map((intent) => {
 		const result = results.get(intent.attempt_id);
 		if (!result) throw new StorageError(`Missing v2 result for attempt ${intent.attempt_id}`);
 		return { intent, result };
 	});
-}
-
-function isRetryEligibleTransport(result: RequestResultEvent): boolean {
-	return result.status === "transport_error" && result.http_status === null && result.response === undefined;
 }
 
 function buildV2RequestBodyForAttempt(input: {
@@ -266,8 +379,8 @@ function buildV2RequestBodyForAttempt(input: {
 	}
 	const messages = buildPhaseBMessages({
 		question: input.question,
-		reasoningContent: input.aCompletion.reasoningContent,
-		content: input.aCompletion.content,
+		phaseA: input.aCompletion,
+		candidate: input.aOutcome.candidate,
 	});
 	return {
 		seed,
@@ -276,7 +389,7 @@ function buildV2RequestBodyForAttempt(input: {
 			question: input.question,
 			messages,
 			seed,
-			maxTokens: phaseBBudget(input.question, input.store.protocol.phase_b_max_tokens ?? 128),
+			maxTokens: phaseBBudget(input.question, input.store.protocol.phase_b_max_tokens ?? 64),
 		}),
 	};
 }
@@ -286,13 +399,11 @@ async function sendAttemptV2(input: {
 	readonly store: RunStore;
 	readonly options: RunV2Options;
 	readonly pendingAction: "a_solve" | "b_submit";
-	readonly isRetry: boolean;
-	readonly retryOf: string | null;
 	readonly attemptNo: number;
 	readonly aCompletion: ParsedCompletion | null;
 	readonly aOutcome: RecoveryOutcomeV8 | null;
 }): Promise<AttemptViewV2> {
-	const { question, store, options, pendingAction, isRetry, retryOf, attemptNo } = input;
+	const { question, store, options, pendingAction, attemptNo } = input;
 	const request = buildV2RequestBodyForAttempt({
 		question,
 		store,
@@ -302,18 +413,14 @@ async function sendAttemptV2(input: {
 	});
 	const attemptId = `${sha256Hex(question.id).slice(0, 12)}-a${attemptNo}`;
 	const stage: CollectionStage = pendingAction === "b_submit" ? "B" : "A";
-	const baseRecoveryKind: RecoveryKind = isRetry
-		? "transport_retry"
-		: pendingAction === "b_submit"
-			? "constrained_submit"
-			: "none";
+	const baseRecoveryKind: RecoveryKind = pendingAction === "b_submit" ? "constrained_submit" : "none";
 	const intent = store.appendIntent({
 		question_id: question.id,
 		attempt_id: attemptId,
 		attempt_no: attemptNo,
-		phase: isRetry ? "t_retry" : pendingAction,
+		phase: pendingAction,
 		base_phase: pendingAction,
-		retry_of: isRetry ? retryOf : null,
+		retry_of: null,
 		seed: request.seed,
 		enable_thinking: pendingAction === "a_solve" && store.protocol.thinking === "high",
 		request_sha256: requestSha256(request.body),
@@ -371,10 +478,6 @@ async function sendAttemptV2(input: {
 			recovery_kind: baseRecoveryKind,
 		});
 	} else if (streamResult.completion !== null && streamResult.partial) {
-		// Stream stalled/timed out after receiving tokens: persist the partial completion under a
-		// response result with partial=true and the timeout reason, so D can inspect it and sealing
-		// covers the retained prefix. The terminal validator allows request_failed when all
-		// responses for the question are partial/technical only.
 		result = store.appendResult({
 			question_id: question.id,
 			attempt_id: attemptId,
@@ -416,9 +519,8 @@ async function sendAttemptV2(input: {
 }
 
 /**
- * Runs one v2 question: streaming A -> D -> (optional, once) B -> V. Never reschedules R3/reinference,
- * never sends more than protocol.max_requests_per_question physical attempts, and replays saved events
- * without resending an existing attempt.
+ * Runs one v2 question: streaming A -> D -> optional shadow/active B -> V. Every saved attempt is
+ * replayed without resending; unresolved intents rebuild persisted stream fragments before D/V.
  */
 export async function runQuestionV2(
 	question: BlindQuestion,
@@ -430,23 +532,21 @@ export async function runQuestionV2(
 	if (store.protocol.phase_b_enabled === undefined) {
 		throw new StorageError("v2 protocol is missing phase_b_enabled");
 	}
+	const phaseBMode = phaseBModeOf(store.protocol);
 	const attempts = await loadAttemptsV2(question.id, store);
 	const maxRequests = store.protocol.max_requests_per_question;
-	const phaseBEnabled = store.protocol.phase_b_enabled === true;
 	let cursor = 0;
 	let attemptsUsed = 0;
 	let pendingAction: "a_solve" | "b_submit" = "a_solve";
-	let isRetry = false;
-	let retryOf: string | null = null;
 	let aCompletion: ParsedCompletion | null = null;
 	let aOutcome: RecoveryOutcomeV8 | null = null;
 	let bAttempted = false;
 	let aPartial = false;
-	const retriedPhases = new Set<"a_solve" | "b_submit">();
 	let terminal: TerminalState | null = null;
+
 	const decision = (input: {
 		readonly attemptId: string | null;
-		readonly stage: "A" | "D" | "B" | "V" | "FINAL";
+		readonly stage: "A" | "D" | "B" | "V" | "C" | "FINAL";
 		readonly action: string;
 		readonly outcome: string | null;
 		readonly source: string | null;
@@ -466,6 +566,7 @@ export async function runQuestionV2(
 			recovery_kind: input.recoveryKind,
 		});
 	};
+
 	const finalizeAnomalyFromA = (input: {
 		readonly outcome: RecoveryOutcomeV8;
 		readonly stage: TerminalState["stage"];
@@ -518,6 +619,41 @@ export async function runQuestionV2(
 		});
 	};
 
+	const shadowTerminal = (input: {
+		readonly gateOutcome: string;
+		readonly gateDetail?: unknown;
+		readonly attemptId: string | null;
+	}): TerminalState => {
+		if (!aOutcome || aOutcome.status !== "needs_reformat") {
+			throw new StorageError("Shadow Phase B terminal requires a D needs_reformat outcome");
+		}
+		decision({
+			attemptId: input.attemptId,
+			stage: "FINAL",
+			action: "terminal_anomaly",
+			outcome: "needs_reformat",
+			source: "v2_d_needs_reformat_shadow",
+			detail: {
+				shadow: true,
+				gate_outcome: input.gateOutcome,
+				gate_detail: input.gateDetail ?? null,
+				d_detail: aOutcome.detail,
+				terminal_effect: "none",
+			},
+			stageForEvent: "FINAL",
+			recoveryKind: "none",
+		});
+		return anomalyTerminalV2({
+			questionId: question.id,
+			reason: "parse_error",
+			attempted: true,
+			source: "v2_d_needs_reformat_shadow",
+			stage: "D",
+			attemptsUsed,
+			recoveryKind: "none",
+		});
+	};
+
 	while (terminal === null) {
 		let attempt: AttemptViewV2 | undefined;
 		const existing = attempts[cursor];
@@ -525,12 +661,8 @@ export async function runQuestionV2(
 			if (existing.intent.base_phase !== pendingAction) {
 				throw new StorageError("Saved v2 event log does not match the deterministic A/B state machine");
 			}
-			const retryAttempt = existing.intent.phase === "t_retry";
-			if (retryAttempt !== isRetry) {
-				throw new StorageError("Saved v2 retry phase does not match the deterministic state machine");
-			}
-			if (isRetry && existing.intent.retry_of !== retryOf) {
-				throw new StorageError("Saved v2 retry_of link does not match the deterministic state machine");
+			if (existing.intent.phase !== existing.intent.base_phase) {
+				throw new StorageError("Saved v2 event log contains a disabled transport retry");
 			}
 			cursor++;
 			attemptsUsed++;
@@ -551,7 +683,7 @@ export async function runQuestionV2(
 					source: null,
 					detail: { attemptsUsed },
 					stageForEvent: "FINAL",
-					recoveryKind: isRetry ? "transport_retry" : "none",
+					recoveryKind: "none",
 				});
 				if (aCompletion === null || aOutcome === null) {
 					terminal = anomalyTerminalV2({
@@ -561,28 +693,23 @@ export async function runQuestionV2(
 						source: "v2_request_budget_exhausted",
 						stage: "none",
 						attemptsUsed,
-						recoveryKind: isRetry ? "transport_retry" : "none",
+						recoveryKind: "none",
 					});
 				} else {
 					terminal = finalizeAnomalyFromA({
 						outcome: aOutcome,
-						stage: pendingAction === "b_submit" ? "B" : "A",
-						recoveryKind: isRetry ? "transport_retry" : "none",
+						stage: pendingAction === "b_submit" ? "B" : "D",
+						recoveryKind: "none",
 						preferRequestFailed: aPartial,
 					});
 				}
 				break;
-			}
-			if (isRetry && store.protocol.retry_backoff_ms > 0) {
-				await delay(Math.min(store.protocol.retry_backoff_ms * 2 ** Math.max(0, attemptsUsed), 4000));
 			}
 			attempt = await sendAttemptV2({
 				question,
 				store,
 				options,
 				pendingAction,
-				isRetry,
-				retryOf,
 				attemptNo: attemptsUsed + 1,
 				aCompletion,
 				aOutcome,
@@ -600,8 +727,6 @@ export async function runQuestionV2(
 		const stageLetter: CollectionStage = pendingAction === "b_submit" ? "B" : "A";
 		const isPartialResponse = result.status === "response" && result.partial === true;
 		if (result.status !== "response") {
-			// Transport/protocol failures. T retry is allowed only once per base phase and only when
-			// the request definitely produced no response (pre-response transport failure).
 			decision({
 				attemptId: attempt.intent.attempt_id,
 				stage: pendingAction === "b_submit" ? "B" : "A",
@@ -610,37 +735,9 @@ export async function runQuestionV2(
 				source: null,
 				detail: { error: result.error ?? null, http_status: result.http_status },
 				stageForEvent: stageLetter,
-				recoveryKind: isRetry ? "transport_retry" : "none",
+				recoveryKind: "none",
 			});
-			const canRetry =
-				!isRetry &&
-				!retriedPhases.has(pendingAction) &&
-				attemptsUsed < maxRequests &&
-				isRetryEligibleTransport(result);
-			if (canRetry) {
-				retriedPhases.add(pendingAction);
-				isRetry = true;
-				retryOf = attempt.intent.attempt_id;
-				continue;
-			}
 			if (aCompletion === null || aOutcome === null) {
-				const partialRetained = result.response ?? null;
-				if (partialRetained && result.partial === true) {
-					aCompletion = partialRetained;
-					aOutcome = analyzeCompletionV8(question, partialRetained);
-					aPartial = true;
-					if (aOutcome.status === "valid") {
-						terminal = validTerminalV2({
-							questionId: question.id,
-							prediction: aOutcome.prediction,
-							source: aOutcome.source,
-							stage: "D",
-							attemptsUsed,
-							recoveryKind: "deterministic",
-						});
-						break;
-					}
-				}
 				terminal = anomalyTerminalV2({
 					questionId: question.id,
 					reason: "request_failed",
@@ -648,16 +745,19 @@ export async function runQuestionV2(
 					source: "v2_request_failed_no_response",
 					stage: "none",
 					attemptsUsed,
-					recoveryKind: isRetry ? "transport_retry" : "none",
+					recoveryKind: "none",
+				});
+			} else if (phaseBMode === "shadow" && pendingAction === "b_submit") {
+				terminal = shadowTerminal({
+					gateOutcome: result.status,
+					gateDetail: { error: result.error ?? null, http_status: result.http_status },
+					attemptId: attempt.intent.attempt_id,
 				});
 			} else {
-				// A completed visibly, but B had a transport failure. Use A's deterministic anomaly.
-				isRetry = false;
-				retryOf = null;
 				terminal = finalizeAnomalyFromA({
 					outcome: aOutcome,
 					stage: "B",
-					recoveryKind: "transport_retry",
+					recoveryKind: "none",
 					sourceOverride: "v2_phase_b_transport_failed",
 					reasonOverride: "parse_error",
 				});
@@ -668,8 +768,6 @@ export async function runQuestionV2(
 		const completion = result.response;
 		if (!completion) throw new StorageError("v2 response result is missing completion");
 		if (pendingAction === "a_solve") {
-			isRetry = false;
-			retryOf = null;
 			aCompletion = completion;
 			aPartial = isPartialResponse;
 			aOutcome = analyzeCompletionV8(question, completion);
@@ -701,7 +799,7 @@ export async function runQuestionV2(
 			}
 			const canPhaseB =
 				aOutcome.status === "needs_reformat" &&
-				phaseBEnabled &&
+				phaseBMode !== "off" &&
 				!bAttempted &&
 				attemptsUsed < maxRequests &&
 				!isPartialResponse;
@@ -713,6 +811,7 @@ export async function runQuestionV2(
 					outcome: "needs_reformat",
 					source: null,
 					detail: {
+						phase_b_mode: phaseBMode,
 						candidate_kind: aOutcome.candidate.kind,
 						candidate_channel: aOutcome.candidate.channel,
 						candidate_keys: aOutcome.candidate.candidateKeys,
@@ -722,8 +821,6 @@ export async function runQuestionV2(
 					recoveryKind: "constrained_submit",
 				});
 				pendingAction = "b_submit";
-				isRetry = false;
-				retryOf = null;
 				continue;
 			}
 			terminal = finalizeAnomalyFromA({
@@ -737,14 +834,63 @@ export async function runQuestionV2(
 			break;
 		}
 
-		// Phase B response: parse -> V -> terminal. B is attempted at most once.
+		// Phase B response: strict envelope checks -> parse -> V -> shadow/active terminal.
 		bAttempted = true;
 		if (!aCompletion || !aOutcome || aOutcome.status !== "needs_reformat") {
 			throw new StorageError("v2 Phase B response exists without a D candidate from Phase A");
 		}
-		const previousIsRetry = isRetry;
-		isRetry = false;
-		retryOf = null;
+		const bEnvelopeReject = isPartialResponse
+			? "Phase B response is partial/truncated"
+			: completion.finishReason !== "stop"
+				? `Phase B finish_reason is ${completion.finishReason}`
+				: (completion.reasoningContent ?? "").trim().length > 0
+					? "Phase B response contains extra thinking content"
+					: null;
+		if (bEnvelopeReject !== null) {
+			decision({
+				attemptId: attempt.intent.attempt_id,
+				stage: "B",
+				action: "parse_phase_b",
+				outcome: "rejected_envelope",
+				source: null,
+				detail: {
+					detail: bEnvelopeReject,
+					finish_reason: completion.finishReason,
+					partial: isPartialResponse,
+					has_reasoning: (completion.reasoningContent ?? "").trim().length > 0,
+				},
+				stageForEvent: "B",
+				recoveryKind: "constrained_submit",
+			});
+			if (phaseBMode === "shadow") {
+				terminal = shadowTerminal({
+					gateOutcome: "rejected_envelope",
+					gateDetail: { detail: bEnvelopeReject },
+					attemptId: attempt.intent.attempt_id,
+				});
+			} else {
+				decision({
+					attemptId: attempt.intent.attempt_id,
+					stage: "V",
+					action: "verify_phase_b",
+					outcome: "rejected",
+					source: null,
+					detail: { detail: bEnvelopeReject },
+					stageForEvent: "V",
+					recoveryKind: "constrained_submit",
+				});
+				terminal = anomalyTerminalV2({
+					questionId: question.id,
+					reason: "parse_error",
+					attempted: true,
+					source: "v2_phase_b_response_rejected",
+					stage: "B",
+					attemptsUsed,
+					recoveryKind: "constrained_submit",
+				});
+			}
+			break;
+		}
 		const parsedB = parsePhaseBSubmission(question, completion.content);
 		decision({
 			attemptId: attempt.intent.attempt_id,
@@ -754,8 +900,11 @@ export async function runQuestionV2(
 			source: null,
 			detail:
 				parsedB.kind === "invalid"
-					? { detail: parsedB.detail }
-					: { prediction: parsedB.kind === "prediction" ? parsedB.prediction : null },
+					? { detail: parsedB.detail, shadow: phaseBMode === "shadow" }
+					: {
+							prediction: parsedB.kind === "prediction" ? parsedB.prediction : null,
+							shadow: phaseBMode === "shadow",
+						},
 			stageForEvent: "B",
 			recoveryKind: "constrained_submit",
 		});
@@ -765,6 +914,11 @@ export async function runQuestionV2(
 				phaseA: aCompletion,
 				dOutcome: aOutcome,
 				submission: parsedB,
+				phaseB: {
+					finishReason: completion.finishReason,
+					partial: isPartialResponse,
+					reasoningContent: completion.reasoningContent,
+				},
 			});
 			decision({
 				attemptId: attempt.intent.attempt_id,
@@ -774,11 +928,29 @@ export async function runQuestionV2(
 				source: verified.status === "accepted" ? "v2_phase_b_verified" : null,
 				detail:
 					verified.status === "accepted"
-						? { gate: verified.gate, prediction: verified.prediction }
-						: { detail: verified.detail },
+						? {
+								gate: verified.gate,
+								...(phaseBMode === "shadow"
+									? { shadow_prediction: verified.prediction }
+									: { prediction: verified.prediction }),
+								shadow: phaseBMode === "shadow",
+								terminal_effect: phaseBMode === "shadow" ? "none" : "valid",
+							}
+						: { detail: verified.detail, shadow: phaseBMode === "shadow" },
 				stageForEvent: "V",
 				recoveryKind: "constrained_submit",
 			});
+			if (phaseBMode === "shadow") {
+				terminal = shadowTerminal({
+					gateOutcome: verified.status,
+					gateDetail:
+						verified.status === "accepted"
+							? { gate: verified.gate, shadow_prediction: verified.prediction }
+							: { detail: verified.detail },
+					attemptId: attempt.intent.attempt_id,
+				});
+				break;
+			}
 			if (verified.status === "accepted") {
 				terminal = validTerminalV2({
 					questionId: question.id,
@@ -813,6 +985,24 @@ export async function runQuestionV2(
 		}
 		if (parsedB.kind === "undetermined") {
 			decision({
+				attemptId: attempt.intent.attempt_id,
+				stage: "V",
+				action: "verify_phase_b",
+				outcome: "undetermined",
+				source: null,
+				detail: { detail: parsedB.detail, d_detail: aOutcome.detail, shadow: phaseBMode === "shadow" },
+				stageForEvent: "V",
+				recoveryKind: "constrained_submit",
+			});
+			if (phaseBMode === "shadow") {
+				terminal = shadowTerminal({
+					gateOutcome: "undetermined",
+					gateDetail: { detail: parsedB.detail },
+					attemptId: attempt.intent.attempt_id,
+				});
+				break;
+			}
+			decision({
 				attemptId: null,
 				stage: "FINAL",
 				action: "terminal_anomaly",
@@ -834,18 +1024,36 @@ export async function runQuestionV2(
 			break;
 		}
 		decision({
+			attemptId: attempt.intent.attempt_id,
+			stage: "V",
+			action: "verify_phase_b",
+			outcome: "invalid",
+			source: null,
+			detail: { detail: parsedB.detail, shadow: phaseBMode === "shadow" },
+			stageForEvent: "V",
+			recoveryKind: "constrained_submit",
+		});
+		if (phaseBMode === "shadow") {
+			terminal = shadowTerminal({
+				gateOutcome: "invalid",
+				gateDetail: { detail: parsedB.detail },
+				attemptId: attempt.intent.attempt_id,
+			});
+			break;
+		}
+		decision({
 			attemptId: null,
 			stage: "FINAL",
 			action: "terminal_anomaly",
 			outcome: "invalid_format",
 			source: "v2_phase_b_invalid_format",
-			detail: { detail: parsedB.detail, previous_transport_retry: previousIsRetry },
+			detail: { detail: parsedB.detail },
 			stageForEvent: "FINAL",
 			recoveryKind: "constrained_submit",
 		});
 		terminal = anomalyTerminalV2({
 			questionId: question.id,
-			reason: "invalid_format",
+			reason: "parse_error",
 			attempted: true,
 			source: "v2_phase_b_invalid_format",
 			stage: "B",

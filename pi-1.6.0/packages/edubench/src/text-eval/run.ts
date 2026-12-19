@@ -306,6 +306,7 @@ export async function runQuestion(
 	if (existingTerminal) return existingTerminal;
 	const attempts = await loadAttempts(question.id, store);
 	const maxRequests = store.protocol.max_requests_per_question;
+	const noReinference = store.protocol.no_reinference === true;
 	const evidence: EvidenceFlags = { invalidFormat: false, parseError: false, missingPrediction: false };
 	let consumableSeen = false;
 	let pendingAction: BasePhase = "r0";
@@ -569,16 +570,26 @@ export async function runQuestion(
 			evidence.parseError = true;
 			if (!isReinference && !r3Used && attemptsUsed < maxRequests) {
 				r3Used = true;
-				fragment = null;
-				pendingAction = "r3_reinference";
-				isRetry = false;
-				retryOf = null;
-				transientFailuresOnAction = 0;
-				decision(currentAttemptId, "R1", "schedule_r3", outcome.status, null, {
-					detail: outcome.detail,
-					...declarationDetail,
-				});
-				continue;
+				if (noReinference) {
+					// v1-first/safe: record the counterfactual R3 trigger but never send an independent
+					// reinference request, preserving first-attempt-only attribution for E2.
+					decision(currentAttemptId, "R1", "would_reinfer", outcome.status, null, {
+						detail: outcome.detail,
+						disabled_by: "no_reinference",
+						...declarationDetail,
+					});
+				} else {
+					fragment = null;
+					pendingAction = "r3_reinference";
+					isRetry = false;
+					retryOf = null;
+					transientFailuresOnAction = 0;
+					decision(currentAttemptId, "R1", "schedule_r3", outcome.status, null, {
+						detail: outcome.detail,
+						...declarationDetail,
+					});
+					continue;
+				}
 			}
 			decision(currentAttemptId, isReinference ? "R3" : "R1", "analyze", outcome.status, null, {
 				detail: outcome.detail,

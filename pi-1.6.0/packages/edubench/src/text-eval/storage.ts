@@ -34,6 +34,7 @@ import {
 } from "./prompts.ts";
 import {
 	buildAPromptMessages,
+	buildPhaseBMessages,
 	buildV2ARequestBody,
 	buildV2BRequestBody,
 	COLLECTION_PROTOCOL_V2,
@@ -44,12 +45,14 @@ import {
 	PHASE_B_SYSTEM,
 	PROMPT_VERSION_V2,
 	phaseBBudget,
+	phaseBModeOf,
 	promptFingerprintV2,
 	protocolPromptFieldsV2,
 	RECOVERY_VERSION_V2,
 	RUN_PROTOCOL_VERSION_V2,
 	typeLabelV2,
 } from "./prompts-v2.ts";
+import { analyzeCompletionV8 } from "./recovery-v8.ts";
 import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
@@ -60,6 +63,8 @@ import {
 	type DecodingConfig,
 	type EventBase,
 	type ImmutableProtocolFields,
+	type ParsedCompletion,
+	type PhaseBMode,
 	type PredictionSplit,
 	type RecoveryDecisionEvent,
 	type RequestIntentEvent,
@@ -104,8 +109,10 @@ export type BuildProtocolInput = {
 	readonly serverPropsSha256?: string | null;
 	readonly collectionProtocol?: "text-collect-v2";
 	readonly phaseBEnabled?: boolean;
+	readonly phaseBMode?: PhaseBMode;
 	readonly phaseBMaxTokens?: number;
 	readonly idleTimeoutMs?: number;
+	readonly noReinference?: boolean;
 };
 
 export function generateRunId(now: Date = new Date()): string {
@@ -125,16 +132,22 @@ export function buildProtocol(input: BuildProtocolInput): TextProtocol {
 	const decoding: DecodingConfig = { ...input.decoding, presence_penalty: input.decoding.presence_penalty ?? 0 };
 	const v2 = input.collectionProtocol === COLLECTION_PROTOCOL_V2;
 	const promptFields = v2 ? protocolPromptFieldsV2() : protocolPromptFields();
+	const phaseBMode: PhaseBMode | undefined = v2
+		? (input.phaseBMode ?? (input.phaseBEnabled === false ? "off" : "shadow"))
+		: undefined;
 	const v2Extra = v2
 		? {
-				phase_b_enabled: input.phaseBEnabled ?? true,
+				phase_b_enabled: phaseBMode !== "off",
+				phase_b_mode: phaseBMode,
 				phase_b_max_tokens: input.phaseBMaxTokens ?? PHASE_B_MAX_TOKENS_CAP,
 				idle_timeout_ms: input.idleTimeoutMs ?? IDLE_TIMEOUT_DEFAULT_MS,
 			}
 		: {};
+	const noReinferenceExtra = !v2 && input.noReinference === true ? { no_reinference: true } : {};
 	const immutable: ImmutableProtocolFields = {
 		...promptFields,
 		...v2Extra,
+		...noReinferenceExtra,
 		run_id: input.runId,
 		split: input.split,
 		model_id: input.modelId,
@@ -178,6 +191,7 @@ function immutableFields(protocol: TextProtocol): ImmutableProtocolFields {
 		prompt_sha256: protocol.prompt_sha256,
 		tool_schema_sha256: protocol.tool_schema_sha256,
 		recovery_version: protocol.recovery_version,
+		...(protocol.no_reinference === true ? { no_reinference: true } : {}),
 		max_requests_per_question: protocol.max_requests_per_question,
 		retry_backoff_ms: protocol.retry_backoff_ms,
 		timeout_ms: protocol.timeout_ms,
@@ -196,6 +210,7 @@ function immutableFields(protocol: TextProtocol): ImmutableProtocolFields {
 		collection_protocol: protocol.collection_protocol,
 		event_version: protocol.event_version,
 		phase_b_enabled: protocol.phase_b_enabled,
+		phase_b_mode: protocol.phase_b_mode,
 		phase_b_max_tokens: protocol.phase_b_max_tokens,
 		idle_timeout_ms: protocol.idle_timeout_ms,
 	};
@@ -257,6 +272,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 			"collection_protocol",
 			"event_version",
 			"phase_b_enabled",
+			"phase_b_mode",
 			"phase_b_max_tokens",
 			"idle_timeout_ms",
 		] as const) {
@@ -298,10 +314,16 @@ export function validateProtocol(value: unknown): TextProtocol {
 			throw new StorageError("Unsupported collection_protocol");
 		if (value.event_version !== EVENT_VERSION_V2) throw new StorageError("Unsupported event_version");
 		if (typeof value.phase_b_enabled !== "boolean") throw new StorageError("Invalid phase_b_enabled");
+		if (value.phase_b_mode !== "off" && value.phase_b_mode !== "shadow" && value.phase_b_mode !== "active") {
+			throw new StorageError("Invalid phase_b_mode");
+		}
+		if (value.phase_b_enabled !== (value.phase_b_mode !== "off")) {
+			throw new StorageError("phase_b_enabled must match phase_b_mode");
+		}
 		if (
 			!Number.isInteger(value.phase_b_max_tokens) ||
 			(value.phase_b_max_tokens as number) < 1 ||
-			(value.phase_b_max_tokens as number) > 128
+			(value.phase_b_max_tokens as number) > PHASE_B_MAX_TOKENS_CAP
 		) {
 			throw new StorageError("Invalid phase_b_max_tokens");
 		}
@@ -324,6 +346,9 @@ export function validateProtocol(value: unknown): TextProtocol {
 			throw new StorageError("Saved prompt or tool schema fingerprint does not match this build");
 		}
 		if (value.recovery_version !== RECOVERY_VERSION) throw new StorageError("Unsupported recovery_version");
+	}
+	if ("no_reinference" in value && typeof value.no_reinference !== "boolean") {
+		throw new StorageError("Invalid no_reinference");
 	}
 	if (value.max_requests_per_question !== MAX_REQUESTS_PER_QUESTION) {
 		throw new StorageError("Unsupported max_requests_per_question");
@@ -1001,7 +1026,7 @@ function validateIntentRequest(
 	event: RequestIntentEvent,
 	protocol: TextProtocol,
 	question: BlindQuestion,
-	previousRequest?: CompletionRequestBody,
+	priorEvents?: readonly RunEvent[],
 ): void {
 	if (typeof event.attempt_id !== "string" || event.attempt_id.length === 0) {
 		throw new StorageError("Invalid attempt_id in request intent");
@@ -1014,7 +1039,7 @@ function validateIntentRequest(
 		throw new StorageError("Request body hash does not match request_sha256");
 	}
 	if (isV2Protocol(protocol)) {
-		validateV2IntentRequest(event, protocol, question, previousRequest);
+		validateV2IntentRequest(event, protocol, question, priorEvents);
 		return;
 	}
 	const seed = deriveSeed(question.id);
@@ -1077,11 +1102,14 @@ function validateV2IntentRequest(
 	event: RequestIntentEvent,
 	protocol: TextProtocol,
 	question: BlindQuestion,
-	previousRequest?: CompletionRequestBody,
+	priorEvents?: readonly RunEvent[],
 ): void {
 	const seed = deriveSeed(question.id);
 	const request = event.request as unknown as CompletionRequestBody;
 	const basePhase = event.base_phase;
+	if (event.phase === "t_retry") {
+		throw new StorageError("t_retry is disabled in text-run-v3; uncertain transport retries are forbidden");
+	}
 	if (basePhase === "c_continue") {
 		throw new StorageError("c_continue is disabled in text-run-v3; no unproven prefix continuation");
 	}
@@ -1102,10 +1130,26 @@ function validateV2IntentRequest(
 		return;
 	}
 	if (basePhase === "b_submit") {
-		if (event.phase === "t_retry" && previousRequest !== undefined) {
-			if (canonicalJson(request) !== canonicalJson(previousRequest)) {
-				throw new StorageError("Transport retry must repeat the previous B request body verbatim");
-			}
+		if (phaseBModeOf(protocol) === "off") {
+			throw new StorageError("v2 B request is forbidden when phase_b_mode is off");
+		}
+		if (event.phase !== "b_submit") {
+			throw new StorageError("v2 B request must use phase b_submit (t_retry disabled)");
+		}
+		const aResult = (priorEvents ?? []).find(
+			(candidate): candidate is Extract<RunEvent, { type: "request_result" }> =>
+				candidate.type === "request_result" &&
+				candidate.base_phase === "a_solve" &&
+				candidate.status === "response" &&
+				candidate.response !== undefined,
+		);
+		if (!aResult || !aResult.response || aResult.partial === true) {
+			throw new StorageError("v2 B request requires a complete saved Phase A response");
+		}
+		const aCompletion = aResult.response as ParsedCompletion;
+		const dOutcome = analyzeCompletionV8(question, aCompletion);
+		if (dOutcome.status !== "needs_reformat") {
+			throw new StorageError("v2 B request requires a D needs_reformat candidate from the saved Phase A response");
 		}
 		const messages = request.messages;
 		if (!Array.isArray(messages) || messages.length !== 2) {
@@ -1124,18 +1168,21 @@ function validateV2IntentRequest(
 		) {
 			throw new StorageError("v2 B request messages are malformed or use the wrong system prompt");
 		}
-		if (
-			!userMessage.content.includes("阶段A已生成并持久化的原答记录（user_summary）") ||
-			!userMessage.content.includes("### reasoning_content") ||
-			!userMessage.content.includes("### content") ||
-			!userMessage.content.startsWith(`题型：${typeLabelV2(question.question_type)}`)
-		) {
-			throw new StorageError("v2 B request is missing the frozen user_summary evidence structure");
+		const expectedMessages = buildPhaseBMessages({
+			question,
+			phaseA: aCompletion,
+			candidate: dOutcome.candidate,
+		});
+		if (canonicalJson(request.messages) !== canonicalJson(expectedMessages)) {
+			throw new StorageError("v2 B request does not match the anchored candidate evidence excerpt");
+		}
+		if (!String(userMessage.content).startsWith(`题型：${typeLabelV2(question.question_type)}`)) {
+			throw new StorageError("v2 B request is missing the frozen user_summary structure");
 		}
 		const expected = buildV2BRequestBody({
 			model_id: protocol.model_id,
 			question,
-			messages,
+			messages: expectedMessages,
 			seed,
 			maxTokens: phaseBBudget(question, protocol.phase_b_max_tokens ?? PHASE_B_MAX_TOKENS_CAP),
 		});
@@ -1161,7 +1208,6 @@ type StreamingValidator = {
 	readonly activeByQuestion: Map<string, RunEvent[]>;
 	readonly events: RunEvent[];
 	readonly rawResponsesHash: ReturnType<typeof createHash>;
-	readonly lastIntentRequestByQuestion: Map<string, CompletionRequestBody>;
 	intentCount: number;
 	resultCount: number;
 	responseCount: number;
@@ -1229,7 +1275,8 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 					(priorEvent) =>
 						priorEvent.type === "request_result" &&
 						priorEvent.base_phase === "a_solve" &&
-						priorEvent.status === "response",
+						priorEvent.status === "response" &&
+						priorEvent.partial !== true,
 				);
 				if (!hasSavedAResponse) {
 					throw new StorageError("v2 b_submit requires a saved Phase A response");
@@ -1254,8 +1301,7 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 		} else if (event.phase !== event.base_phase || event.retry_of !== null) {
 			throw new StorageError("Non-retry request phase must equal base_phase and have retry_of null");
 		}
-		validateIntentRequest(event, protocol, question, validator.lastIntentRequestByQuestion.get(event.question_id));
-		validator.lastIntentRequestByQuestion.set(event.question_id, event.request);
+		validateIntentRequest(event, protocol, question, validator.activeByQuestion.get(event.question_id));
 		meta.intentCount++;
 		meta.openIntentCount++;
 		meta.lastAttemptId = event.attempt_id;
@@ -1412,7 +1458,6 @@ async function readEventsStreaming(
 		activeByQuestion: new Map(),
 		events: [],
 		rawResponsesHash,
-		lastIntentRequestByQuestion: new Map(),
 		intentCount: 0,
 		resultCount: 0,
 		responseCount: 0,
@@ -1592,6 +1637,7 @@ export type SealRecordV2 = SealRecordBase & {
 	readonly collection_protocol: "text-collect-v2";
 	readonly event_version: "text-stream-v1";
 	readonly phase_b_enabled: boolean;
+	readonly phase_b_mode: PhaseBMode;
 	readonly idle_timeout_ms: number;
 	readonly streams_sha256: string;
 };
@@ -1671,6 +1717,7 @@ async function computeSealRecord(runDir: string, store: RunStore, sealedAt: stri
 			collection_protocol: COLLECTION_PROTOCOL_V2,
 			event_version: EVENT_VERSION_V2,
 			phase_b_enabled: protocol.phase_b_enabled === true,
+			phase_b_mode: phaseBModeOf(protocol),
 			idle_timeout_ms: protocol.idle_timeout_ms ?? IDLE_TIMEOUT_DEFAULT_MS,
 			streams_sha256: await computeStreamsSha256(runDir),
 		};
@@ -1753,6 +1800,7 @@ export type SealReceiptRecordV2 = Omit<SealReceiptRecordV1, "receipt_version"> &
 	readonly receipt_version: "text-seal-receipt-v2";
 	readonly collection_protocol: "text-collect-v2";
 	readonly event_version: "text-stream-v1";
+	readonly phase_b_mode: PhaseBMode;
 	readonly streams_sha256: string;
 };
 
@@ -1787,6 +1835,7 @@ function buildReceiptRecord(seal: SealRecord, sealSha256: string, now: Date = ne
 			receipt_version: "text-seal-receipt-v2",
 			collection_protocol: seal.collection_protocol,
 			event_version: seal.event_version,
+			phase_b_mode: seal.phase_b_mode,
 			streams_sha256: seal.streams_sha256,
 		};
 	}

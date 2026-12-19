@@ -7,8 +7,17 @@ import { afterEach, describe, expect, test } from "vitest";
 import { parseBlindDataset } from "../src/text-eval/blind.ts";
 import { runTextCommand } from "../src/text-eval/cli.ts";
 import { callCompletionStream, type StreamChunkEvent } from "../src/text-eval/client.ts";
-import { comparePredictionFiles } from "../src/text-eval/compare.ts";
-import { PHASE_B_SYSTEM, phaseBResponseSchema } from "../src/text-eval/prompts-v2.ts";
+import { comparePredictionDocuments, comparePredictionFiles } from "../src/text-eval/compare.ts";
+import { sha256Hex } from "../src/text-eval/normalization.ts";
+import { deriveSeed, requestSha256 } from "../src/text-eval/prompts.ts";
+import {
+	buildAPromptMessages,
+	buildPhaseBMessages,
+	buildV2ARequestBody,
+	PHASE_B_SYSTEM,
+	phaseBModeOf,
+	phaseBResponseSchema,
+} from "../src/text-eval/prompts-v2.ts";
 import { analyzeCompletionV8, parsePhaseBSubmission, verifyPhaseBSubmission } from "../src/text-eval/recovery-v8.ts";
 import { runTextBatch } from "../src/text-eval/run.ts";
 import { runQuestionV2 } from "../src/text-eval/run-v2.ts";
@@ -185,6 +194,7 @@ function v2Protocol(input: {
 	readonly blindSha: string;
 	readonly count: number;
 	readonly phaseBEnabled?: boolean;
+	readonly phaseBMode?: "off" | "shadow" | "active";
 	readonly idleTimeoutMs?: number;
 	readonly timeoutMs?: number;
 	readonly modelVersion?: string;
@@ -223,7 +233,8 @@ function v2Protocol(input: {
 		serverPropsSha256: input.serverPropsSha256 ?? null,
 		collectionProtocol: "text-collect-v2",
 		phaseBEnabled: input.phaseBEnabled ?? true,
-		phaseBMaxTokens: 128,
+		phaseBMode: input.phaseBMode ?? (input.phaseBEnabled === false ? "off" : "active"),
+		phaseBMaxTokens: 64,
 		idleTimeoutMs: input.idleTimeoutMs ?? 1000,
 	});
 }
@@ -233,6 +244,7 @@ async function makeV2Run(input: {
 	readonly baseUrl: string;
 	readonly thinking?: "off" | "high";
 	readonly phaseBEnabled?: boolean;
+	readonly phaseBMode?: "off" | "shadow" | "active";
 	readonly idleTimeoutMs?: number;
 	readonly timeoutMs?: number;
 }) {
@@ -244,7 +256,8 @@ async function makeV2Run(input: {
 		thinking: input.thinking ?? "off",
 		blindSha: blind.sha256,
 		count: blind.questions.length,
-		phaseBEnabled: input.phaseBEnabled ?? true,
+		phaseBEnabled: input.phaseBEnabled ?? input.phaseBMode !== "off",
+		phaseBMode: input.phaseBMode ?? (input.phaseBEnabled === false ? "off" : "active"),
 		idleTimeoutMs: input.idleTimeoutMs ?? 1000,
 		timeoutMs: input.timeoutMs ?? 5000,
 	});
@@ -435,6 +448,71 @@ describe("text-recover-v8 deterministic D patterns (8 external blind sample shap
 			status: "invalid_format",
 		});
 	});
+
+	test("E1/W007/M085 markers, bare fill no split/no last-line lock, S021/M100 conflicts, dollar/decoration rejection", () => {
+		const single = makeRecoveryQuestion("single");
+		const multi: BlindQuestion = {
+			...makeRecoveryQuestion("multiple"),
+			id: "v8-multi-conflict",
+		};
+		const fill = makeRecoveryQuestion("fill");
+		expect(
+			analyzeCompletionV8(single, parsedCompletion({ content: "推导完成。\n\n本题最终答案为：B" })),
+		).toMatchObject({ status: "valid", prediction: ["B"], source: "v8_visible_marker" });
+		expect(
+			analyzeCompletionV8(
+				single,
+				parsedCompletion({
+					content: '分析完成。\n\n综上所述，正确答案是 **B**\n\n最后一行：FINAL_ANSWER: ["B"]',
+				}),
+			),
+		).toMatchObject({ status: "valid", prediction: ["B"], source: "v8_visible_marker" });
+		expect(
+			analyzeCompletionV8(
+				multi,
+				parsedCompletion({
+					content: '初步结论：\nFINAL_ANSWER: ["A","B","C"]\n\n最终答案：\nFINAL_ANSWER: ["A","B","C","D"]',
+				}),
+			),
+		).toMatchObject({ status: "conflict" });
+		expect(
+			analyzeCompletionV8(
+				single,
+				parsedCompletion({
+					content: "最终答案：A\n\n最后修正：Final decision: A, B, C, D.\n\n正确答案是 A、B",
+				}),
+			),
+		).toMatchObject({ status: "conflict" });
+		expect(
+			analyzeCompletionV8(single, parsedCompletion({ content: "分析完成。\n\n最终答案：\n$$" })).status,
+		).not.toBe("valid");
+		expect(analyzeCompletionV8(fill, parsedCompletion({ content: "**结论：**\n方程的解为 $x=3$。" }))).toMatchObject({
+			status: "parse_error",
+		});
+		expect(analyzeCompletionV8(fill, parsedCompletion({ content: "计算完成。\n\n最终答案：$$" })).status).not.toBe(
+			"valid",
+		);
+		expect(analyzeCompletionV8(fill, parsedCompletion({ content: "最终答案：x=1，y=2" }))).toMatchObject({
+			status: "valid",
+			prediction: ["x=1，y=2"],
+		});
+		expect(analyzeCompletionV8(fill, parsedCompletion({ content: "计算完成。\n\n42" }))).toMatchObject({
+			status: "parse_error",
+		});
+		expect(
+			analyzeCompletionV8(fill, parsedCompletion({ content: '最终答案：\nFINAL_ANSWER: ["42"]' })),
+		).toMatchObject({ status: "valid", prediction: ["42"] });
+		expect(
+			analyzeCompletionV8(single, parsedCompletion({ content: 'FINAL_ANSWER: ["B"]\n\n我撤回上述答案，不作答。' })),
+		).toMatchObject({ status: "parse_error" });
+		expect(analyzeCompletionV8(single, parsedCompletion({ content: "示例：答案为 C。" }))).toMatchObject({
+			status: "parse_error",
+		});
+		expect(analyzeCompletionV8(single, parsedCompletion({ content: "示例：答案为 C。\n\n答案：B" }))).toMatchObject({
+			status: "valid",
+			prediction: ["B"],
+		});
+	});
 });
 
 describe("Phase B / V verification gate", () => {
@@ -451,21 +529,21 @@ describe("Phase B / V verification gate", () => {
 		expect(d.status).toBe("needs_reformat");
 		if (d.status !== "needs_reformat") throw new Error("expected candidate");
 		expect(d.candidate.candidateValues).toEqual(["30", "42"]);
-		const good = parsePhaseBSubmission(q, '{"answers":["30","42"]}');
+		const good = parsePhaseBSubmission(q, '{"status":"answered","answers":["30","42"]}');
 		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: good })).toMatchObject({
 			status: "accepted",
 			prediction: ["30", "42"],
 			gate: "V_verified",
 		});
-		const guessed = parsePhaseBSubmission(q, '{"answers":["30","43"]}');
+		const guessed = parsePhaseBSubmission(q, '{"status":"answered","answers":["30","43"]}');
 		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: guessed })).toMatchObject({
 			status: "rejected",
 		});
-		const swapped = parsePhaseBSubmission(q, '{"answers":["42","30"]}');
+		const swapped = parsePhaseBSubmission(q, '{"status":"answered","answers":["42","30"]}');
 		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: swapped })).toMatchObject({
 			status: "rejected",
 		});
-		const undetermined = parsePhaseBSubmission(q, '{"answers":["UNDETERMINED"]}');
+		const undetermined = parsePhaseBSubmission(q, '{"status":"undetermined"}');
 		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: undetermined })).toMatchObject({
 			status: "undetermined",
 		});
@@ -478,22 +556,108 @@ describe("Phase B / V verification gate", () => {
 		expect(d.status).toBe("needs_reformat");
 		if (d.status !== "needs_reformat") throw new Error("expected choice candidate");
 		expect(d.candidate.candidateKeys).toEqual(["B", "D"]);
-		const good = parsePhaseBSubmission(q, '{"answers":["D","B"]}');
+		const good = parsePhaseBSubmission(q, '{"status":"answered","answers":["D","B"]}');
 		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: good })).toMatchObject({
 			status: "accepted",
 			prediction: ["B", "D"],
 		});
-		const bad = parsePhaseBSubmission(q, '{"answers":["B","C"]}');
+		const bad = parsePhaseBSubmission(q, '{"status":"answered","answers":["B","C"]}');
 		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: bad })).toMatchObject({
 			status: "rejected",
 		});
 		const single = makeRecoveryQuestion("single");
-		const singleSchema = phaseBResponseSchema(single) as { properties: { answer: { enum: string[] } } };
-		expect(singleSchema.properties.answer.enum).toEqual(["A", "B", "C", "D", "UNDETERMINED"]);
+		const singleSchema = phaseBResponseSchema(single) as {
+			oneOf: readonly {
+				properties: Record<string, unknown>;
+				required: readonly string[];
+				additionalProperties?: boolean;
+			}[];
+		};
+		expect(singleSchema.oneOf).toHaveLength(2);
+		expect(singleSchema.oneOf[0]).toMatchObject({
+			properties: {
+				status: { const: "answered" },
+				answers: { type: "array", items: { type: "string", enum: ["A", "B", "C", "D"] } },
+			},
+			required: ["status", "answers"],
+			additionalProperties: false,
+		});
+		expect(singleSchema.oneOf[1]).toMatchObject({
+			properties: { status: { const: "undetermined" } },
+			required: ["status"],
+			additionalProperties: false,
+		});
 		expect(phaseBResponseSchema(q)).toBeTruthy();
-		expect(parsePhaseBSubmission(single, '{"answer":"Z"}')).toMatchObject({ kind: "invalid" });
+		expect(parsePhaseBSubmission(single, '{"status":"answered","answers":["Z"]}')).toMatchObject({ kind: "invalid" });
 		expect(parsePhaseBSubmission(single, "not json")).toMatchObject({ kind: "invalid" });
-		expect(parsePhaseBSubmission(single, '{"answer":"UNDETERMINED"}')).toMatchObject({ kind: "undetermined" });
+		expect(parsePhaseBSubmission(single, '{"status":"undetermined"}')).toMatchObject({ kind: "undetermined" });
+		expect(parsePhaseBSubmission(single, '{"status":"undetermined","answers":["A"]}')).toMatchObject({
+			kind: "invalid",
+		});
+		expect(parsePhaseBSubmission(single, '{"status":"answered","answers":["A"],"status":"answered"}')).toMatchObject({
+			kind: "invalid",
+		});
+		expect(parsePhaseBSubmission(single, '```json\n{"status":"undetermined"}\n```')).toMatchObject({
+			kind: "invalid",
+		});
+		expect(parsePhaseBSubmission(single, '{"status":"answered","answers":["A"]} trailing')).toMatchObject({
+			kind: "invalid",
+		});
+	});
+
+	test("Phase B prompt sends only numbered candidate evidence excerpt and V rejects truncated/thinking envelopes", () => {
+		const q: BlindQuestion = {
+			...makeRecoveryQuestion("multiple"),
+			id: "pb-excerpt-only",
+			question: "UNIQUE_STEM_QUESTION 不应进入 Phase B 提示词（ ）",
+			choices: {
+				A: "UNIQUE_OPTION_TEXT_A 不应出现",
+				B: "UNIQUE_OPTION_TEXT_B 不应出现",
+				C: "UNIQUE_OPTION_TEXT_C 不应出现",
+				D: "UNIQUE_OPTION_TEXT_D 不应出现",
+			},
+		};
+		const phaseA = parsedCompletion({
+			content:
+				"EARLY_SECRET_REASONING 不应出现\n但实际不是 A。\n综合上述，最终应选选项 B 与选项 D。\nAFTER_SECRET_REASONING 不应出现",
+		});
+		const d = analyzeCompletionV8(q, phaseA);
+		expect(d.status).toBe("needs_reformat");
+		if (d.status !== "needs_reformat") throw new Error("expected choice candidate");
+		const messages = buildPhaseBMessages({ question: q, phaseA, candidate: d.candidate });
+		const user = messages[1].content;
+		expect(user).toContain("### 候选证据片段");
+		expect(user).toContain("[L3 chars");
+		expect(user).toContain("但实际不是 A。");
+		expect(user).toContain("综合上述，最终应选选项 B 与选项 D。 [候选]");
+		expect(user).not.toContain("UNIQUE_STEM_QUESTION");
+		expect(user).not.toContain("UNIQUE_OPTION_TEXT_A");
+		expect(user).not.toContain("EARLY_SECRET_REASONING");
+		expect(user).not.toContain("AFTER_SECRET_REASONING");
+		expect(messages[0].content).not.toContain("题目：");
+		const good = parsePhaseBSubmission(q, '{"status":"answered","answers":["B","D"]}');
+		expect(verifyPhaseBSubmission({ question: q, phaseA, dOutcome: d, submission: good })).toMatchObject({
+			status: "accepted",
+			prediction: ["B", "D"],
+		});
+		expect(
+			verifyPhaseBSubmission({
+				question: q,
+				phaseA,
+				dOutcome: d,
+				submission: good,
+				phaseB: { finishReason: "length", partial: true },
+			}),
+		).toMatchObject({ status: "rejected" });
+		expect(
+			verifyPhaseBSubmission({
+				question: q,
+				phaseA,
+				dOutcome: d,
+				submission: good,
+				phaseB: { finishReason: "stop", reasoningContent: "extra thinking" },
+			}),
+		).toMatchObject({ status: "rejected" });
 	});
 });
 
@@ -728,6 +892,43 @@ describe("streaming SSE client and dual timeouts", () => {
 		expect(result.completion?.content.length).toBeGreaterThan(0);
 		expect(result.error).toContain("total timeout");
 	});
+
+	test("onChunk persistence failure aborts the stream and returns an explicit fatal_error", async () => {
+		const server = await startStreamingServer(async ({ res }) => {
+			res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
+			res.write(sse(completionChunk({ role: "assistant", content: "hello" })));
+			await delay(2000);
+			if (!res.writableEnded) res.end();
+		});
+		const started = performance.now();
+		const result = await callCompletionStream({
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			body: {
+				model: "test-model",
+				messages: [{ role: "user", content: "hi" }],
+				temperature: 0,
+				top_p: 1,
+				top_k: 1,
+				min_p: 0,
+				presence_penalty: 0,
+				max_tokens: 32,
+				stream: true,
+				seed: 1,
+				chat_template_kwargs: { enable_thinking: false },
+			},
+			idleTimeoutMs: 1000,
+			totalTimeoutMs: 3000,
+			onChunk: (event) => {
+				if (event.kind === "token") throw new Error("disk full while appending stream");
+			},
+		});
+		expect(result.status).toBe("fatal_error");
+		if (result.status !== "fatal_error") throw new Error("expected fatal persistence error");
+		expect(result.meta.stop_reason).toBe("persistence_error");
+		expect(result.error).toContain("disk full");
+		expect(performance.now() - started).toBeLessThan(1500);
+	});
 });
 
 describe("text-run-v3 protocol isolation, runner, sealing and receipt", () => {
@@ -775,7 +976,37 @@ describe("text-run-v3 protocol isolation, runner, sealing and receipt", () => {
 		});
 		expect(v2.protocol_hash).not.toBe(v1.protocol_hash);
 		const tampered = { ...v2, phase_b_enabled: false };
-		expect(() => validateProtocol(tampered)).toThrow(/hash/i);
+		expect(() => validateProtocol(tampered)).toThrow(/match|hash/i);
+		expect(() => validateProtocol({ ...v2, phase_b_mode: "shadow" })).toThrow(/hash/i);
+		expect(phaseBModeOf(v2)).toBe("active");
+		expect(() => validateProtocol({ ...v2, phase_b_max_tokens: 65 })).toThrow(/phase_b_max_tokens/);
+		const defaultMode = buildProtocol({
+			runId: "20261219T000000Z-defaultmode",
+			split: "dev",
+			modelId: "test-model",
+			modelVersion: "test-v1",
+			datasetVersion: "x",
+			datasetSha256: blind.sha256,
+			datasetCount: 1,
+			thinking: "off",
+			decoding: {
+				temperature: 0.2,
+				top_p: 0.95,
+				top_k: 40,
+				min_p: 0.05,
+				presence_penalty: 0,
+				max_tokens: 512,
+				seed_mode: "sha256-id-v1",
+			},
+			concurrency: 1,
+			backendBuild: null,
+			baseUrl: "http://127.0.0.1:1/v1",
+			retryBackoffMs: 0,
+			timeoutMs: 5000,
+			codeCommit: null,
+			collectionProtocol: "text-collect-v2",
+		});
+		expect(defaultMode).toMatchObject({ phase_b_enabled: true, phase_b_mode: "shadow", phase_b_max_tokens: 64 });
 	});
 
 	test("v2 streaming runner accepts D, records stages/recovery_kind, seals with v2 receipt and detects tamper", async () => {
@@ -881,7 +1112,7 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 			reply: (_body, index) =>
 				index === 0
 					? sseBody({ content: "先分别计算两个空。\n第一项为 30。\n第二项为 42。\n最终两个空分别是 30 和 42。" })
-					: sseBody({ content: '{"answers":["30","42"]}' }),
+					: sseBody({ content: '{"status":"answered","answers":["30","42"]}' }),
 		});
 		const q: BlindQuestion = {
 			...fillQuestion("v2-pb-fill"),
@@ -911,15 +1142,18 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 			top_k: 1,
 			min_p: 0,
 			presence_penalty: 0,
-			max_tokens: 128,
+			max_tokens: 64,
 			chat_template_kwargs: { enable_thinking: false },
 		});
 		expect(phaseB.tools).toBeUndefined();
 		expect(phaseB.response_format).toMatchObject({ type: "json_schema" });
 		const messages = phaseB.messages as { role: string; content: string }[];
 		expect(messages[0].content).toBe(PHASE_B_SYSTEM);
-		expect(messages[1].content).toContain("阶段A已生成并持久化的原答记录（user_summary）");
+		expect(messages[1].content).toContain("阶段A原文中的候选证据片段");
+		expect(messages[1].content).toContain("### 候选证据片段");
 		expect(messages[1].content).toContain("最终两个空分别是 30 和 42。");
+		expect(messages[1].content).not.toContain("先分别计算两个空");
+		expect(messages[1].content).not.toContain("第一项为 30");
 		expect(messages[1].content).not.toContain("题目：计算");
 		const events = fixture.store.events;
 		expect(events.some((e) => e.type === "recovery_decision" && e.collection_stage === "B")).toBe(true);
@@ -932,7 +1166,7 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 			reply: (_body, index) =>
 				index === 0
 					? sseBody({ content: "先分别计算两个空。\n第一项为 30。\n第二项为 42。\n最终两个空分别是 30 和 42。" })
-					: sseBody({ content: '{"answers":["UNDETERMINED"]}' }),
+					: sseBody({ content: '{"status":"undetermined"}' }),
 		});
 		const q: BlindQuestion = {
 			...fillQuestion("v2-pb-undet"),
@@ -957,7 +1191,7 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 			reply: (_body, index) =>
 				index === 0
 					? sseBody({ content: "先分别计算两个空。\n第一项为 30。\n第二项为 42。\n最终两个空分别是 30 和 42。" })
-					: sseBody({ content: '{"answers":["30","43"]}' }),
+					: sseBody({ content: '{"status":"answered","answers":["30","43"]}' }),
 		});
 		const guessFixture = await makeV2Run({ questions: [q], baseUrl: guessServer.baseUrl });
 		const guessTerminal = await runQuestionV2(q, guessFixture.store, {
@@ -1097,6 +1331,273 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 		expect(fixture.store.events.some((e) => e.type === "recovery_decision" && e.stage === "B")).toBe(false);
 		expect(fixture.store.events.some((e) => e.type === "recovery_decision" && e.stage === "R3")).toBe(false);
 	});
+
+	test("shadow Phase B sends the transcription request but never changes the D anomaly terminal", async () => {
+		const server = await startSseReplyServer({
+			reply: (_body, index) =>
+				index === 0
+					? sseBody({ content: "先分别计算两个空。\n第一项为 30。\n第二项为 42。\n最终两个空分别是 30 和 42。" })
+					: sseBody({ content: '{"status":"answered","answers":["30","42"]}' }),
+		});
+		const q: BlindQuestion = {
+			...fillQuestion("v2-shadow-fill"),
+			question: "计算：第一个空是 ______，第二个空是 ______。",
+			choices: {},
+		};
+		const fixture = await makeV2Run({ questions: [q], baseUrl: server.baseUrl, phaseBMode: "shadow" });
+		const terminal = await runQuestionV2(q, fixture.store, {
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(terminal).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "parse_error",
+			source: "v2_d_needs_reformat_shadow",
+			stage: "D",
+			attempts_used: 2,
+			recovery_kind: "none",
+		});
+		expect(server.requests).toHaveLength(2);
+		const events = fixture.store.events;
+		const verify = events.find((e) => e.type === "recovery_decision" && e.action === "verify_phase_b") as
+			| { outcome?: string; detail?: Record<string, unknown> }
+			| undefined;
+		expect(verify).toMatchObject({ outcome: "accepted" });
+		expect(verify?.detail).toMatchObject({
+			shadow: true,
+			shadow_prediction: ["30", "42"],
+			terminal_effect: "none",
+		});
+		expect(events.some((e) => e.type === "terminal" && e.terminal?.outcome === "valid")).toBe(false);
+	});
+
+	test("active Phase B strictly rejects truncated, fenced, duplicate-key and extra-thinking responses", async () => {
+		const q: BlindQuestion = {
+			...fillQuestion("v2-b-reject"),
+			question: "计算：第一个空是 ______，第二个空是 ______。",
+			choices: {},
+		};
+		const cases: readonly {
+			readonly name: string;
+			readonly reply: string;
+			readonly source: string;
+			readonly stage: string;
+		}[] = [
+			{
+				name: "truncated-envelope",
+				reply: sseBody({
+					content: '{"status":"answered","answers":["30","42"]',
+					finishReason: "length",
+				}),
+				source: "v2_phase_b_response_rejected",
+				stage: "B",
+			},
+			{
+				name: "fenced-json",
+				reply: sseBody({
+					content: '```json\n{"status":"answered","answers":["30","42"]}\n```',
+				}),
+				source: "v2_phase_b_invalid_format",
+				stage: "B",
+			},
+			{
+				name: "duplicate-keys",
+				reply: sseBody({
+					content: '{"status":"answered","status":"answered","answers":["30","42"]}',
+				}),
+				source: "v2_phase_b_invalid_format",
+				stage: "B",
+			},
+			{
+				name: "extra-thinking",
+				reply: sseBody({
+					content: '{"status":"answered","answers":["30","42"]}',
+					reasoningContent: "hidden extra reasoning",
+				}),
+				source: "v2_phase_b_response_rejected",
+				stage: "B",
+			},
+		];
+		for (const testCase of cases) {
+			const server = await startSseReplyServer({
+				reply: (_body, index) =>
+					index === 0
+						? sseBody({
+								content: "先分别计算两个空。\n第一项为 30。\n第二项为 42。\n最终两个空分别是 30 和 42。",
+							})
+						: testCase.reply,
+			});
+			const fixture = await makeV2Run({ questions: [q], baseUrl: server.baseUrl });
+			const terminal = await runQuestionV2(q, fixture.store, {
+				baseUrl: server.baseUrl,
+				apiKey: null,
+				concurrency: 1,
+			});
+			expect(terminal, testCase.name).toMatchObject({
+				outcome: "anomaly",
+				anomaly_reason: "parse_error",
+				source: testCase.source,
+				stage: testCase.stage,
+				attempts_used: 2,
+				recovery_kind: "constrained_submit",
+			});
+			expect(server.requests, testCase.name).toHaveLength(2);
+			expect(
+				fixture.store.events.some((e) => e.type === "recovery_decision" && e.action === "verify_phase_b"),
+				testCase.name,
+			).toBe(true);
+		}
+	});
+
+	test("resume rebuilds an unresolved intent from persisted stream fragments and never resends", async () => {
+		const q = makeRecoveryQuestion("single");
+		const fixture = await makeV2Run({ questions: [q], baseUrl: "http://127.0.0.1:9/v1" });
+		const seed = deriveSeed(q.id);
+		const body = buildV2ARequestBody({
+			model_id: fixture.protocol.model_id,
+			thinking: fixture.protocol.thinking,
+			decoding: fixture.protocol.decoding,
+			messages: buildAPromptMessages(q),
+			seed,
+		});
+		const attemptId = `${sha256Hex(q.id).slice(0, 12)}-a1`;
+		fixture.store.appendIntent({
+			question_id: q.id,
+			attempt_id: attemptId,
+			attempt_no: 1,
+			phase: "a_solve",
+			base_phase: "a_solve",
+			retry_of: null,
+			seed,
+			enable_thinking: false,
+			request_sha256: requestSha256(body),
+			request: body,
+			collection_stage: "A",
+			recovery_kind: "none",
+		});
+		fixture.store.appendStreamRecord(attemptId, {
+			kind: "sse_chunk",
+			text: 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+			at_ms: 0,
+		});
+		fixture.store.appendStreamRecord(attemptId, {
+			kind: "token",
+			channel: "content",
+			delta: 'FINAL_ANSWER: ["B"]',
+			index: null,
+			at_ms: 1,
+		});
+		fixture.store.appendStreamRecord(attemptId, { kind: "done", at_ms: 2 });
+		await fixture.store.flush();
+		const reopened = await RunStore.open(fixture.runDir, { repairTail: true });
+		const server = await startSseReplyServer({
+			reply: () => {
+				throw new Error("resume must not resend an unresolved intent");
+			},
+		});
+		const terminal = await runQuestionV2(q, reopened, {
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(terminal).toMatchObject({
+			outcome: "valid",
+			prediction: ["B"],
+			attempts_used: 1,
+			stage: "D",
+		});
+		expect(server.requests).toHaveLength(0);
+		const result = reopened.events.find((e): e is RequestResultEvent => e.type === "request_result");
+		expect(result).toMatchObject({
+			status: "response",
+			partial: true,
+			stream_meta: { recovered_from_stream: true },
+		});
+		expect(result?.response?.raw).toMatchObject({ _stream: { recovered_from_stream: true } });
+		expect(
+			reopened.events.some(
+				(e) =>
+					e.type === "recovery_decision" &&
+					e.action === "recover_unresolved_intent" &&
+					e.outcome === "recovered_partial",
+			),
+		).toBe(true);
+		expect(reopened.events.filter((e) => e.type === "request_intent")).toHaveLength(1);
+	});
+
+	test("resume marks an unresolved intent without fragments interrupted and does not resend", async () => {
+		const q = makeRecoveryQuestion("single");
+		const fixture = await makeV2Run({ questions: [q], baseUrl: "http://127.0.0.1:9/v1" });
+		const seed = deriveSeed(q.id);
+		const body = buildV2ARequestBody({
+			model_id: fixture.protocol.model_id,
+			thinking: fixture.protocol.thinking,
+			decoding: fixture.protocol.decoding,
+			messages: buildAPromptMessages(q),
+			seed,
+		});
+		const attemptId = `${sha256Hex(q.id).slice(0, 12)}-a1`;
+		fixture.store.appendIntent({
+			question_id: q.id,
+			attempt_id: attemptId,
+			attempt_no: 1,
+			phase: "a_solve",
+			base_phase: "a_solve",
+			retry_of: null,
+			seed,
+			enable_thinking: false,
+			request_sha256: requestSha256(body),
+			request: body,
+			collection_stage: "A",
+			recovery_kind: "none",
+		});
+		await fixture.store.flush();
+		const reopened = await RunStore.open(fixture.runDir, { repairTail: true });
+		const server = await startSseReplyServer({
+			reply: () => {
+				throw new Error("resume must not resend an unresolved intent");
+			},
+		});
+		const terminal = await runQuestionV2(q, reopened, {
+			baseUrl: server.baseUrl,
+			apiKey: null,
+			concurrency: 1,
+		});
+		expect(terminal).toMatchObject({
+			outcome: "anomaly",
+			anomaly_reason: "request_failed",
+			source: "v2_request_failed_no_response",
+			attempts_used: 1,
+		});
+		expect(server.requests).toHaveLength(0);
+		expect(
+			reopened.events.some(
+				(e) =>
+					e.type === "recovery_decision" &&
+					e.action === "recover_unresolved_intent" &&
+					e.outcome === "interrupted_no_stream_fragments",
+			),
+		).toBe(true);
+	});
+
+	test("stream persistence failure in the v2 runner fails fatal instead of silently dropping stream records", async () => {
+		const server = await startSseReplyServer({
+			reply: () => sseBody({ content: 'FINAL_ANSWER: ["B"]' }),
+		});
+		const q = makeRecoveryQuestion("single");
+		const fixture = await makeV2Run({ questions: [q], baseUrl: server.baseUrl });
+		const original = fixture.store.appendStreamRecord.bind(fixture.store);
+		fixture.store.appendStreamRecord = () => {
+			throw new Error("disk full on stream sidecar");
+		};
+		await expect(
+			runQuestionV2(q, fixture.store, { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 }),
+		).rejects.toThrow(/disk full|fatal|persistence/i);
+		fixture.store.appendStreamRecord = original;
+		expect(fixture.store.terminals.size).toBe(0);
+		expect(fixture.store.events.some((e) => e.type === "request_result" && e.status === "fatal_error")).toBe(true);
+	});
 });
 
 function intentStages(fixture: Awaited<ReturnType<typeof makeV2Run>>): string[] {
@@ -1164,6 +1665,7 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: false,
+			phase_b_mode: "off",
 			idle_timeout_ms: 1000,
 		});
 		const receiptPath = join(root, "cli-receipt.json");
@@ -1260,15 +1762,66 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 		expect(comparison.experiment).toBe("E2");
 		expect(comparison.config_diff).toMatchObject({
 			different_protocol_hash: true,
+			different_collection_protocol: true,
+			base_collection_protocol: "text-collect-v1",
+			target_collection_protocol: "text-collect-v2",
 			different_prompt_version: true,
 			different_recovery_version: true,
 			base_prompt_version: "text-prompt-v3",
 			target_prompt_version: "text-free-v1",
 			base_recovery_version: "text-recover-v7",
 			target_recovery_version: "text-recover-v8",
+			cross_protocol_identity: true,
 		});
 		expect(comparison.common_size).toBe(2);
 		expect(comparison.delta.direction).toBe("target_minus_base");
+		await expect(
+			comparePredictionFiles({
+				basePath: v1Scored.predictionsPath,
+				targetPath: v2Scored.predictionsPath,
+				blindPath,
+			}),
+		).rejects.toThrow(/collection_protocol|E2/i);
+		const v2Doc = JSON.parse(await readFile(v2Scored.predictionsPath, "utf8")) as Record<string, unknown>;
+		const v2Config = v2Doc.config as Record<string, unknown>;
+		const collectionOnlyBase = {
+			...v2Doc,
+			config: { ...v2Config, collection_protocol: "text-collect-v1" },
+		};
+		expect(() => comparePredictionDocuments(collectionOnlyBase, v2Doc, blind)).toThrow(/collection_protocol|E2/i);
+		const collectionOnly = comparePredictionDocuments(collectionOnlyBase, v2Doc, blind, undefined, {
+			allowCrossProtocol: true,
+		});
+		expect(collectionOnly.config_diff).toMatchObject({
+			different_collection_protocol: true,
+			different_prompt_version: false,
+			different_recovery_version: false,
+			cross_protocol_identity: true,
+		});
+		const reversedV2 = {
+			...v2Doc,
+			predictions: [...(v2Doc.predictions as unknown[])].reverse(),
+		};
+		expect(() =>
+			comparePredictionDocuments(v2Doc, reversedV2, blind, undefined, {
+				allowCrossProtocol: true,
+			}),
+		).toThrow(/order|id sets/i);
+		const otherGoldPath = join(root, "gold-other.json");
+		await writeFile(otherGoldPath, goldText(questions.map((q) => goldRecord(q, ["A"]))));
+		const v2OtherGold = await scoreTextRun({
+			runDir: v2RunDir,
+			goldPath: otherGoldPath,
+			outDir: join(root, "v2-pred-other-gold"),
+		});
+		await expect(
+			comparePredictionFiles({
+				basePath: v1Scored.predictionsPath,
+				targetPath: v2OtherGold.predictionsPath,
+				blindPath,
+				experiment: "E2",
+			}),
+		).rejects.toThrow(/gold/i);
 		const compareOut = join(root, "compare-e2.json");
 		expect(
 			await runTextCommand("compare-predictions", [
@@ -1298,5 +1851,66 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 				experiment: "E3",
 			}),
 		).rejects.toThrow(/E2/);
+	});
+
+	test("v1 --no-reinference sends one request, records would_reinfer and never sends R3", async () => {
+		const server = await startMockServer(() => ({
+			status: 200,
+			body: completionOf({ content: "推导到一半，尚未得到答案", finish_reason: "length" }),
+		}));
+		cleanup.push(() => server.close());
+		const root = await mkdtemp(join(tmpdir(), "edubench-v1-noreinfer-"));
+		cleanup.push(() => rm(root, { recursive: true, force: true }));
+		const blindPath = join(root, "blind.json");
+		await writeFile(blindPath, JSON.stringify([makeRecoveryQuestion("single")]));
+		const outputDir = join(root, "runs");
+		const code = await runTextCommand("text-run", [
+			"--no-shuffle",
+			"--blind",
+			blindPath,
+			"--split",
+			"dev",
+			"--model",
+			"test-model",
+			"--model-version",
+			"test-v1",
+			"--dataset-version",
+			"blind-v1-noreinfer",
+			"--base-url",
+			server.baseUrl,
+			"--thinking",
+			"off",
+			"--concurrency",
+			"1",
+			"--max-tokens",
+			"512",
+			"--timeout-ms",
+			"5000",
+			"--retry-backoff-ms",
+			"0",
+			"--output-dir",
+			outputDir,
+			"--no-reinference",
+		]);
+		expect(code).toBe(0);
+		expect(server.requests).toHaveLength(1);
+		const entries = await readdir(outputDir);
+		const runDir = join(outputDir, entries[0]);
+		const protocol = JSON.parse(await readFile(join(runDir, "protocol.json"), "utf8")) as Record<string, unknown>;
+		expect(protocol).toMatchObject({
+			run_protocol_version: "text-run-v2",
+			recovery_version: "text-recover-v7",
+			no_reinference: true,
+		});
+		const lines = (await readFile(join(runDir, "events.jsonl"), "utf8"))
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as Record<string, unknown>);
+		expect(lines.some((event) => event.type === "request_intent" && event.phase === "r3_reinference")).toBe(false);
+		const wouldReinfer = lines.find(
+			(event) => event.type === "recovery_decision" && event.action === "would_reinfer",
+		) as { detail?: { disabled_by?: string; detail?: string } } | undefined;
+		expect(wouldReinfer?.detail).toMatchObject({ disabled_by: "no_reinference" });
+		expect(lines.filter((event) => event.type === "request_intent")).toHaveLength(1);
 	});
 });

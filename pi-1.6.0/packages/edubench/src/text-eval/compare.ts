@@ -60,6 +60,8 @@ export type RunComparisonSide = {
 export type ComparisonConfigDiff = {
 	readonly base_protocol_version: string;
 	readonly target_protocol_version: string;
+	readonly base_collection_protocol: string;
+	readonly target_collection_protocol: string;
 	readonly base_protocol_hash: string;
 	readonly target_protocol_hash: string;
 	readonly base_prompt_version: string;
@@ -67,9 +69,11 @@ export type ComparisonConfigDiff = {
 	readonly base_recovery_version: string | null;
 	readonly target_recovery_version: string | null;
 	readonly different_protocol_version: boolean;
+	readonly different_collection_protocol: boolean;
 	readonly different_protocol_hash: boolean;
 	readonly different_prompt_version: boolean;
 	readonly different_recovery_version: boolean;
+	readonly cross_protocol_identity: boolean;
 };
 
 export type ScoringAuditBinding = {
@@ -160,9 +164,77 @@ function commonMetrics(
 	};
 }
 
+function collectionProtocolOf(config: { readonly [key: string]: unknown }): string {
+	const value = config.collection_protocol;
+	if (typeof value === "string" && value.trim().length > 0) return value.trim();
+	// Legacy text-predictions-v1 documents omitted collection_protocol; they are v1 collection runs.
+	return "text-collect-v1";
+}
+
+function protocolIdentityOf(config: {
+	readonly protocol_version: string;
+	readonly collection_protocol?: string | null;
+	readonly prompt_version: string;
+	readonly recovery_version?: string | null;
+}): string {
+	return canonicalJson({
+		protocol_version: config.protocol_version,
+		collection_protocol: collectionProtocolOf(config as unknown as { readonly [key: string]: unknown }),
+		prompt_version: config.prompt_version,
+		recovery_version: typeof config.recovery_version === "string" ? config.recovery_version : null,
+	});
+}
+
 function deltaPp(base: number | null, target: number | null): number | null {
 	if (base === null || target === null) return null;
 	return (target - base) * 100;
+}
+
+function comparisonConfigDiff(
+	baseConfig: Record<string, unknown>,
+	targetConfig: Record<string, unknown>,
+): ComparisonConfigDiff {
+	const baseRecovery = typeof baseConfig.recovery_version === "string" ? baseConfig.recovery_version : null;
+	const targetRecovery = typeof targetConfig.recovery_version === "string" ? targetConfig.recovery_version : null;
+	const baseProtocolHash = typeof baseConfig.protocol_hash === "string" ? baseConfig.protocol_hash : "";
+	const targetProtocolHash = typeof targetConfig.protocol_hash === "string" ? targetConfig.protocol_hash : "";
+	const baseProtocolVersion = typeof baseConfig.protocol_version === "string" ? baseConfig.protocol_version : "";
+	const targetProtocolVersion = typeof targetConfig.protocol_version === "string" ? targetConfig.protocol_version : "";
+	const baseCollectionProtocol = collectionProtocolOf(baseConfig);
+	const targetCollectionProtocol = collectionProtocolOf(targetConfig);
+	const basePromptVersion = typeof baseConfig.prompt_version === "string" ? baseConfig.prompt_version : "";
+	const targetPromptVersion = typeof targetConfig.prompt_version === "string" ? targetConfig.prompt_version : "";
+	const crossProtocolIdentity =
+		canonicalJson({
+			protocol_version: baseProtocolVersion,
+			collection_protocol: baseCollectionProtocol,
+			prompt_version: basePromptVersion,
+			recovery_version: baseRecovery,
+		}) !==
+		canonicalJson({
+			protocol_version: targetProtocolVersion,
+			collection_protocol: targetCollectionProtocol,
+			prompt_version: targetPromptVersion,
+			recovery_version: targetRecovery,
+		});
+	return {
+		base_protocol_version: baseProtocolVersion,
+		target_protocol_version: targetProtocolVersion,
+		base_collection_protocol: baseCollectionProtocol,
+		target_collection_protocol: targetCollectionProtocol,
+		base_protocol_hash: baseProtocolHash,
+		target_protocol_hash: targetProtocolHash,
+		base_prompt_version: basePromptVersion,
+		target_prompt_version: targetPromptVersion,
+		base_recovery_version: baseRecovery,
+		target_recovery_version: targetRecovery,
+		different_protocol_version: baseProtocolVersion !== targetProtocolVersion,
+		different_collection_protocol: baseCollectionProtocol !== targetCollectionProtocol,
+		different_protocol_hash: baseProtocolHash !== targetProtocolHash,
+		different_prompt_version: basePromptVersion !== targetPromptVersion,
+		different_recovery_version: baseRecovery !== targetRecovery,
+		cross_protocol_identity: crossProtocolIdentity,
+	};
 }
 
 /** Validates two Predictions documents for comparability and computes common-valid-sample metrics. */
@@ -187,8 +259,10 @@ export function comparePredictionDocuments(
 			throw new ComparisonError("Predictions dataset fingerprint mismatch");
 	}
 	if (base.split !== target.split) throw new ComparisonError("Cannot compare predictions from different splits");
-	if (!allowCrossProtocol && base.config.protocol_version !== target.config.protocol_version) {
-		throw new ComparisonError("Cannot compare predictions with different protocol_version");
+	if (!allowCrossProtocol && protocolIdentityOf(base.config) !== protocolIdentityOf(target.config)) {
+		throw new ComparisonError(
+			"Cannot compare predictions across collection_protocol/prompt_version/recovery_version without --experiment E2",
+		);
 	}
 	if (base.config.dataset_version !== target.config.dataset_version) {
 		throw new ComparisonError("Cannot compare predictions with different dataset_version");
@@ -266,6 +340,10 @@ export function comparePredictionDocuments(
 			macro_by_type_pp: deltaPp(baseCommon.macro_by_type, targetCommon.macro_by_type),
 			by_type_pp: byTypePp,
 		},
+		config_diff: comparisonConfigDiff(
+			base.config as unknown as Record<string, unknown>,
+			target.config as unknown as Record<string, unknown>,
+		),
 		audit_binding: null,
 	};
 }
@@ -471,33 +549,9 @@ export async function comparePredictionFiles(input: {
 	}
 	const allowCrossProtocol = input.experiment === "E2";
 	const comparison = comparePredictionDocuments(baseRaw, targetRaw, blind, scoring, { allowCrossProtocol });
-	const baseConfig = isPlainObject(baseRaw) && isPlainObject(baseRaw.config) ? baseRaw.config : {};
-	const targetConfig = isPlainObject(targetRaw) && isPlainObject(targetRaw.config) ? targetRaw.config : {};
-	const baseRecovery = typeof baseConfig.recovery_version === "string" ? baseConfig.recovery_version : null;
-	const targetRecovery = typeof targetConfig.recovery_version === "string" ? targetConfig.recovery_version : null;
-	const baseProtocolHash = typeof baseConfig.protocol_hash === "string" ? baseConfig.protocol_hash : "";
-	const targetProtocolHash = typeof targetConfig.protocol_hash === "string" ? targetConfig.protocol_hash : "";
-	const baseProtocolVersion = typeof baseConfig.protocol_version === "string" ? baseConfig.protocol_version : "";
-	const targetProtocolVersion = typeof targetConfig.protocol_version === "string" ? targetConfig.protocol_version : "";
-	const basePromptVersion = typeof baseConfig.prompt_version === "string" ? baseConfig.prompt_version : "";
-	const targetPromptVersion = typeof targetConfig.prompt_version === "string" ? targetConfig.prompt_version : "";
-	const configDiff: ComparisonConfigDiff = {
-		base_protocol_version: baseProtocolVersion,
-		target_protocol_version: targetProtocolVersion,
-		base_protocol_hash: baseProtocolHash,
-		target_protocol_hash: targetProtocolHash,
-		base_prompt_version: basePromptVersion,
-		target_prompt_version: targetPromptVersion,
-		base_recovery_version: baseRecovery,
-		target_recovery_version: targetRecovery,
-		different_protocol_version: baseProtocolVersion !== targetProtocolVersion,
-		different_protocol_hash: baseProtocolHash !== targetProtocolHash,
-		different_prompt_version: basePromptVersion !== targetPromptVersion,
-		different_recovery_version: baseRecovery !== targetRecovery,
-	};
 	return {
 		...comparison,
-		...(input.experiment === undefined ? {} : { experiment: input.experiment, config_diff: configDiff }),
+		...(input.experiment === undefined ? {} : { experiment: input.experiment }),
 		audit_binding: {
 			base_audit_sha256: baseAudit.auditSha256,
 			target_audit_sha256: targetAudit.auditSha256,
@@ -559,7 +613,7 @@ export function formatComparisonMarkdown(result: PredictionComparison): string {
 		"",
 		`Delta (${result.delta.label}, target minus base): overall ${formatPp(result.delta.accuracy_pp)}, macro ${formatPp(result.delta.macro_by_type_pp)}.`,
 	);
-	if (result.experiment || result.config_diff) {
+	if (result.experiment) {
 		const diff = result.config_diff;
 		lines.push(
 			"",
@@ -567,7 +621,7 @@ export function formatComparisonMarkdown(result: PredictionComparison): string {
 		);
 		if (diff) {
 			lines.push(
-				`Config diff: protocol_version=${diff.base_protocol_version} -> ${diff.target_protocol_version} (${diff.different_protocol_version ? "changed" : "same"}), protocol_hash=${diff.base_protocol_hash.slice(0, 12)}... -> ${diff.target_protocol_hash.slice(0, 12)}... (${diff.different_protocol_hash ? "changed" : "same"}), prompt=${diff.base_prompt_version} -> ${diff.target_prompt_version}, recovery=${diff.base_recovery_version ?? "null"} -> ${diff.target_recovery_version ?? "null"}.`,
+				`Config diff: protocol_version=${diff.base_protocol_version} -> ${diff.target_protocol_version} (${diff.different_protocol_version ? "changed" : "same"}), collection_protocol=${diff.base_collection_protocol} -> ${diff.target_collection_protocol} (${diff.different_collection_protocol ? "changed" : "same"}), protocol_hash=${diff.base_protocol_hash.slice(0, 12)}... -> ${diff.target_protocol_hash.slice(0, 12)}... (${diff.different_protocol_hash ? "changed" : "same"}), prompt=${diff.base_prompt_version} -> ${diff.target_prompt_version}, recovery=${diff.base_recovery_version ?? "null"} -> ${diff.target_recovery_version ?? "null"}, cross_protocol_identity=${diff.cross_protocol_identity}.`,
 			);
 		}
 	}
