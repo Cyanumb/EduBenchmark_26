@@ -177,7 +177,7 @@ async function main() {
 			v2Ref?.collection_protocol === "text-collect-v2" &&
 				v2Ref?.run_protocol_version === "text-run-v3" &&
 				v2Ref?.prompt_version === "text-free-v3" &&
-				v2Ref?.recovery_version === "text-recover-v17" &&
+				v2Ref?.recovery_version === "text-recover-v18" &&
 				v2Ref?.event_version === "text-stream-v1" &&
 				v2Ref?.phase_b_default_mode === "active" &&
 				JSON.stringify(v2Ref?.phase_b_allowed_modes) === JSON.stringify(["active", "shadow", "off"]),
@@ -620,7 +620,7 @@ async function main() {
 					plan.protocol?.family === "v2" &&
 					plan.protocol?.run_protocol_version === "text-run-v3" &&
 					plan.protocol?.prompt_version === "text-free-v3" &&
-					plan.protocol?.recovery_version === "text-recover-v17" &&
+					plan.protocol?.recovery_version === "text-recover-v18" &&
 					plan.protocol?.phase_b_mode === "active" &&
 					plan.protocol?.idle_timeout_ms === 15000 &&
 					plan.protocol?.queue_timeout_ms === 120000 &&
@@ -730,7 +730,7 @@ async function main() {
 					plan.protocol?.family === "v2" &&
 					plan.protocol?.run_protocol_version === "text-run-v3" &&
 					plan.protocol?.prompt_version === "text-free-v3" &&
-					plan.protocol?.recovery_version === "text-recover-v17" &&
+					plan.protocol?.recovery_version === "text-recover-v18" &&
 					plan.protocol?.event_version === "text-stream-v1" &&
 					plan.protocol?.phase_b_mode === "shadow" &&
 					plan.protocol?.idle_timeout_ms === 15000,

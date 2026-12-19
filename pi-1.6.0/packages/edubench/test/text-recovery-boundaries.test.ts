@@ -3,7 +3,7 @@ import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recov
 import {
 	analyzeCompletionV12,
 	analyzeCompletionV15,
-	analyzeCompletionV17,
+	analyzeCompletionV18,
 	collectorFor,
 	verifyTranscription,
 } from "../src/text-eval/recovery-v12.ts";
@@ -158,7 +158,7 @@ test("declarations, correction and refusal remain stable across A through Z (624
 			[f, `答案：${number}。更正：仍要继续计算。`, null],
 		];
 		for (const [question, content, label, gate] of variants) {
-			for (const recover of [analyzeCompletionV15, analyzeCompletionV17]) {
+			for (const recover of [analyzeCompletionV15, analyzeCompletionV18]) {
 				const res = recover(question, parsedCompletion({ content, finish_reason: gate ? "unknown" : "stop" }), {
 					partial: !!gate,
 				});
@@ -266,17 +266,17 @@ describe("independent explicit declarations", () => {
 		test(content, () => {
 			const answer = analyzeCompletionV15(question, parsedCompletion({ content }));
 			expect(answer).toMatchObject({ status: "valid", prediction });
-			expect(analyzeCompletionV17(question, parsedCompletion({ content }))).toMatchObject({
+			expect(analyzeCompletionV18(question, parsedCompletion({ content }))).toMatchObject({
 				status: "valid",
 				prediction,
 			});
 		});
 });
-describe("v17: independent ambiguity and negative probes", () => {
+describe("v18: independent ambiguity and negative probes", () => {
 	for (const [question, content] of uncertain)
 		test(content, () => {
 			const phaseA = parsedCompletion({ content });
-			const answer = analyzeCompletionV17(question, phaseA);
+			const answer = analyzeCompletionV18(question, phaseA);
 			// An explicit negation followed by the replacement is a revision in v16.
 			if (content === "答案：D。不，应该是 C。") {
 				expect(answer).toMatchObject({ status: "valid", prediction: ["C"] });

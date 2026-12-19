@@ -27,7 +27,8 @@ export const RECOVERY_VERSION_V14 = "text-recover-v14";
 export const RECOVERY_VERSION_V15 = "text-recover-v15";
 export const RECOVERY_VERSION_V16 = "text-recover-v16";
 export const RECOVERY_VERSION_V17 = "text-recover-v17";
-type Revision = "v12" | "v13" | "v14" | "v16" | "v17";
+export const RECOVERY_VERSION_V18 = "text-recover-v18";
+type Revision = "v12" | "v13" | "v14" | "v16" | "v17" | "v18";
 type CompletionGate = { readonly partial?: boolean; readonly protocolErrors?: number };
 
 type Claim = {
@@ -39,6 +40,8 @@ type Claim = {
 	natural?: boolean;
 	displayed?: readonly string[];
 	slotLabel?: boolean;
+	equation?: string;
+	repeatedSubject?: boolean;
 };
 const HEADER =
 	/^(?:(?:因此|所以|故|综上(?:所述)?|由此可知|那么|thus|therefore)[，,、:：\s]*)?(?:(?:本题|此题|我(?:们)?)(?:会|的)?\s*)?(?:(?:(?:最终|最后|正确)?的?答案|正确的?选项|最终选择|最终正确的?选项|最终结论|最终输出|最终填写内容|结论|选择题(?=[:：]))|(?:final[ _]+)?(?:answer(?: selection)?|choice|decision)|correct\s+(?:answer|option)|故填|应填|填入)\s*(?:(?:应当|应该|应)?(?:是|为|有|选择|选(?!项))|is\b|[：:])\s*[:：]?\s*/iu;
@@ -234,6 +237,23 @@ function numberedBlanks(q: BlindQuestion, raw: string) {
 	return literalFillValues(q, values.join("、"));
 }
 
+// A heading can be separated from the submitted value by a repeat of the format instruction.
+// Never skip text containing a possible answer, example or alternative.
+const FORMAT_INSTRUCTION =
+	/^(?:填空题|本题|题目)?(?:要求|请|需要|应)?按(?:照)?(?:各)?空(?:位|格)?(?:的)?顺序(?:逐一|依次)?(?:写出|给出|填写|填入)(?:每个空(?:位)?的?)?(?:最终)?(?:答案|值|结果)(?:[，,]\s*(?:无需|不必|不要)(?:重复|填写|写出)?单位)?[：:]?$/u;
+const ASSIGNMENT = /^([A-Za-z](?:\([A-Za-z]\))?)\s*=\s*([^=]+)$/u;
+const CONDITIONAL_PREFIX = /^\s*(?:若|如果|假如|假设|倘若|if\b)[^，,]*[，,]\s*$/iu;
+
+/** Preserve a submitted function or equation verbatim. Never derive a formula from the work above it. */
+function declaredEquation(q: BlindQuestion, payload: string): string | undefined {
+	if (blankCount(q) !== 1 || !/(?:解析式|表达式|关系式|等式|方程|函数式|\bequation\b|\bformula\b)/iu.test(q.question))
+		return;
+	const text = displayValue(payload);
+	const m = text && ASSIGNMENT.exec(text);
+	if (!m || /[，、；;]|未知|待求|未给出|\bor\b|或/iu.test(text) || !literalFillValues(q, m[2])) return;
+	return text;
+}
+
 function collectClaims(
 	text: string,
 	offset: number,
@@ -243,7 +263,7 @@ function collectClaims(
 ): Claim[] {
 	const claims: Claim[] = [];
 	// Split only at sentence boundaries, never inside decimals, labels, ordered lists or TeX fractions.
-	const current = version === "v16" || version === "v17";
+	const current = version === "v16" || version === "v17" || version === "v18";
 	const boundaries = current
 		? STATEMENT_BOUNDARIES
 		: /(?:[。\n！!]|[.．](?=\s|$)|[；;，,](?=\s*(?:最终答案|答案|我选|正确答案|final[ _]answer|answer)))/giu;
@@ -251,7 +271,7 @@ function collectClaims(
 	let pending: number | null = null;
 	for (const boundary of [...text.matchAll(boundaries), { index: text.length, 0: "" }]) {
 		const end = boundary.index;
-		const raw = current
+		let raw = current
 			? text.slice(start, end).replace(/^[ \t]*#{2,6}[ \t]+/u, (heading) => " ".repeat(heading.length))
 			: text.slice(start, end);
 		const slot = current && question.question_type === "fill_blank" && SLOT_LABEL.test(raw.trim());
@@ -268,9 +288,15 @@ function collectClaims(
 		const originalStart = offset + start;
 		start = end + 1;
 		if (!raw.trim()) continue;
+		if (version === "v18") {
+			raw = raw.replace(/^(\s*)[一二三四五六七八九十\d]+[、)）]\s*(?=(?:最后|最终)(?:答案|结论))/u, (x) =>
+				" ".repeat(x.length),
+			);
+			if (pending !== null && FORMAT_INSTRUCTION.test(raw.trim())) continue;
+		}
 		// A copied blind stem with the blank still empty is not a submission. Leave the heading pending.
 		if (
-			version === "v17" &&
+			(version === "v17" || version === "v18") &&
 			pending !== null &&
 			question.question_type === "fill_blank" &&
 			/[_＿]{2,}/u.test(raw) &&
@@ -394,9 +420,36 @@ function collectClaims(
 		const claimStart = pending ?? originalStart;
 		if (pending !== null && question.question_type === "fill_blank") {
 			const labeled = /^(?:(?:因式分解|化简|计算|运算)(?:后)?的?)?结果(?:是|为)\s*[:：]?\s*(.+)$/u.exec(payload);
-			if (labeled && DISPLAY.test(labeled[1])) payload = labeled[1];
+			if (
+				labeled &&
+				(DISPLAY.test(labeled[1]) ||
+					(version === "v18" &&
+						/^[\d.+−\-*/^() xX]+$/u.test(labeled[1]) &&
+						!INCOMPLETE_FILL.test(labeled[1]) &&
+						literalFillValues(question, labeled[1])))
+			)
+				payload = labeled[1];
 		}
 		let slotLabel = false;
+		let equation: string | undefined;
+		let repeatedSubject = false;
+		if (version === "v18" && question.question_type === "fill_blank" && blankCount(question) === 1) {
+			// Match the entire echoed subject, including every numeral. Only presentation whitespace
+			// is optional in that prefix. Do not normalize any character of the actual written value.
+			const sentence = /^(.{2,150}(?:是|为|等于))\s*(\S.*)$/u.exec(payload);
+			const stem = question.question.split(/[_＿]{2,}/u, 1)[0];
+			if (
+				sentence &&
+				/[\u4e00-\u9fff]/u.test(sentence[1]) &&
+				stem.length < question.question.length &&
+				stem.replace(/\s+/gu, "").endsWith(sentence[1].replace(/\s+/gu, "")) &&
+				(DISPLAY.test(sentence[2]) || NUMBER_TOKEN.test(sentence[2])) &&
+				literalFillValues(question, sentence[2])
+			) {
+				payload = sentence[2];
+				repeatedSubject = true;
+			}
+		}
 		if (current && question.question_type === "fill_blank" && payload.includes("=")) {
 			// A named blank can repeat its own label. A different label or an equality chain is not a value.
 			const assignment = /^([A-Za-z])\s*=\s*([^=]+)$/u.exec(displayValue(payload) ?? payload);
@@ -405,6 +458,7 @@ function collectClaims(
 				payload = assignment[2].trim();
 				slotLabel = true;
 			}
+			if (version === "v18" && !name && !slotLabel) equation = declaredEquation(question, payload);
 		}
 		if (/^[*]{2}[A-Z]$/u.test(payload) && boundary[0] === "." && /^[^。\n]*\*\*/u.test(text.slice(start)))
 			payload = payload.slice(2);
@@ -412,6 +466,7 @@ function collectClaims(
 		const prefix = text.slice(claimStart - offset, originalStart - offset + raw.length - payload.length);
 		if (
 			payload &&
+			!equation &&
 			/结论/u.test(prefix) &&
 			(question.question_type === "fill_blank"
 				? !literalFillValues(question, payload)
@@ -435,6 +490,8 @@ function collectClaims(
 			final: parsed?.final ?? false,
 			natural: parsed?.natural || slotLabel,
 			slotLabel,
+			equation,
+			repeatedSubject,
 		});
 		pending = null;
 	}
@@ -444,6 +501,7 @@ function collectClaims(
 }
 
 function literalClaim(q: BlindQuestion, claim: Claim): readonly string[] | null {
+	if (claim.equation) return [claim.equation];
 	if (claim.displayed) return claim.displayed;
 	const raw = claim.payload.replace(/^选项\s*[:：]\s*/u, "");
 	if (!raw || /[?？]/u.test(raw) || ALTERNATIVE.test(raw)) return null;
@@ -546,7 +604,7 @@ function analyzeDeclarations(
 	gate?: CompletionGate,
 ): RecoveryOutcomeV8 {
 	const original = completion.content;
-	const current = version === "v16" || version === "v17";
+	const current = version === "v16" || version === "v17" || version === "v18";
 	const interrupted = gate?.partial === true || completion.finishReason === "length";
 	if (gate?.protocolErrors || /�/u.test(original)) return blocked("stream contains damaged or missing frames");
 	if (
@@ -620,11 +678,24 @@ function analyzeDeclarations(
 	const allClaims = collectClaims(surface.slice(offset - visibleStart), offset, question, revised, version);
 	const finalClaim = allClaims.at(-1);
 	const declaredKeys =
-		version === "v17" && finalClaim && question.question_type !== "fill_blank"
+		(version === "v17" || version === "v18") && finalClaim && question.question_type !== "fill_blank"
 			? literalClaim(question, finalClaim)
 			: null;
 	const exclusions: V8Evidence[] = [];
 	const claims = allClaims.filter((claim, i) => {
+		if (version === "v18" && finalClaim?.final && claim !== finalClaim && declaredKeys) {
+			// A conditional branch may describe a different question. Only an independent, unqualified
+			// final submission can supersede such a branch. Other actual answers remain in the comparison.
+			const scope =
+				original
+					.slice(Math.max(offset, claim.start - 240), claim.start)
+					.split(/[。！!\n；;]/u)
+					.at(-1) ?? "";
+			if (CONDITIONAL_PREFIX.test(scope)) {
+				exclusions.push(evidence(original, claim.start, claim.end, "v18_conditional_branch"));
+				return false;
+			}
+		}
 		// "Answer C is incorrect" describes one excluded option. Never infer the remaining set,
 		// or ignore the contradiction if the independently submitted set includes that same key.
 		if (declaredKeys && claim !== finalClaim) {
@@ -707,7 +778,15 @@ function analyzeDeclarations(
 				original,
 				c.start,
 				c.end,
-				c.slotLabel ? "v16_question_slot_label" : c.natural ? "v16_visible_declaration" : "v12_visible_declaration",
+				c.repeatedSubject
+					? "v18_repeated_blank_subject"
+					: c.equation
+						? "v18_literal_equation"
+						: c.slotLabel
+							? "v16_question_slot_label"
+							: c.natural
+								? "v16_visible_declaration"
+								: "v12_visible_declaration",
 			),
 		),
 	];
@@ -733,6 +812,9 @@ function analyzeDeclarations(
 		return { status: "missing_prediction", detail: "explicit abstention", evidence: items };
 	if (
 		uncertain ||
+		(version === "v18" &&
+			(CONDITIONAL_PREFIX.test(previous.split(/[。！!；;]/u).at(-1) ?? "") ||
+				/(?:另(?:写|填|提交|给出|一(?:个|种))|再次提交)(?:一个|一种)?(?:最终)?(?:答案|选择|结果)/u.test(tail))) ||
 		(current ? negatedDeclaration(question, claims[claims.length - 1], finalContext) : NEGATED.test(finalContext)) ||
 		(current && RETRACTION.test(original.slice(first.start))) ||
 		(current && (WITHDRAWN.test(tail) || /(?:我认为|我觉得)是(?:这个|那个|一个|某个|一种)/u.test(tail))) ||
@@ -808,13 +890,20 @@ function analyzeDeclarations(
 				bare.startsWith("[") ||
 				(question.question_type !== "fill_blank" && /^(?:\*\*)?[A-Z](?:[、,A-Z ]*[A-Z])?(?:\*\*)?$/u.test(bare));
 			if (!explicitOther) continue;
-			const other = literalClaim(question, { ...last, displayed: undefined, payload: bare });
+			const other = literalClaim(question, { ...last, displayed: undefined, equation: undefined, payload: bare });
 			if (!other || JSON.stringify(other) !== JSON.stringify(prediction))
 				return blocked("trailing submission conflicts with declaration", items);
 		}
 	}
 	if (!prediction || values.some((v) => !v)) {
 		if (interrupted) return incomplete;
+		if (
+			version === "v18" &&
+			question.question_type === "fill_blank" &&
+			blankCount(question) === 1 &&
+			ASSIGNMENT.test(displayValue(last.payload) ?? "")
+		)
+			return blocked("unverified equation or incompatible blank label", items);
 		if (current && question.question_type === "fill_blank" && ORDERED_LIST.test(tail) && !revised && !hidden) {
 			// Earlier ordered lists or assignments may veto a transcription even when the final line is clean.
 			const preceding = original.slice(offset, last.start);
@@ -1094,8 +1183,17 @@ export function analyzeCompletionV17(
 	return collectSubmission("v17", question, completion, gate);
 }
 
+/** Recognize a visible result after format guidance and isolate earlier hypothetical option branches. */
+export function analyzeCompletionV18(
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: CompletionGate,
+): RecoveryOutcomeV8 {
+	return collectSubmission("v18", question, completion, gate);
+}
+
 function collectSubmission(
-	version: "v16" | "v17",
+	version: "v16" | "v17" | "v18",
 	question: BlindQuestion,
 	completion: ParsedCompletion,
 	gate?: CompletionGate,
@@ -1171,6 +1269,7 @@ const COLLECTORS = new Map<string, { collect: typeof analyzeCompletionV12; infer
 	[RECOVERY_VERSION_V15, { collect: analyzeCompletionV15, inference: true }],
 	[RECOVERY_VERSION_V16, { collect: analyzeCompletionV16, inference: true }],
 	[RECOVERY_VERSION_V17, { collect: analyzeCompletionV17, inference: true }],
+	[RECOVERY_VERSION_V18, { collect: analyzeCompletionV18, inference: true }],
 ]);
 
 export function streamingRecovery(version: unknown) {

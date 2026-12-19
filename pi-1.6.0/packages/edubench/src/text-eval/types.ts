@@ -109,7 +109,8 @@ export type TextProtocol = {
 		| "text-recover-v14"
 		| "text-recover-v15"
 		| "text-recover-v16"
-		| "text-recover-v17";
+		| "text-recover-v17"
+		| "text-recover-v18";
 	readonly inference?: InferenceRuntime;
 	readonly collection_protocol?: "text-collect-v2";
 	readonly event_version?: "text-stream-v1";

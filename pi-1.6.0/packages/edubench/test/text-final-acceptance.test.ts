@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { buildPhaseBMessages } from "../src/text-eval/prompts-v2.ts";
 import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recovery-v8.ts";
 import {
-	analyzeCompletionV17 as analyze,
+	analyzeCompletionV18 as analyze,
 	analyzeCompletionV15,
 	collectorFor,
 	verifyTranscription,
@@ -391,6 +391,78 @@ describe("separate local analysis from an independently confirmed full submissio
 		[echoed, "### 最终答案\n写出一式：$n^2+3 =$ ____．\n\n**n + 3**", ["n + 3"]],
 		[echoed, "### 最终答案\n写出一式：$n^2+3 =$ ____．", null],
 		[echoed, "### 最终答案\n写出一式：$n^2+3 =$ ____．\n**-3**\n最后填写4。", null],
+	];
+	for (const [q, content, expected] of probes)
+		test(content, () => {
+			const outcome = analyze(q, parsedCompletion({ content }));
+			if (expected) expect(outcome).toMatchObject({ status: "valid", prediction: expected });
+			else {
+				expect(outcome.status).not.toBe("valid");
+				expect(phaseBCandidateOf(outcome)).toBeNull();
+			}
+		});
+});
+
+describe("scope of a visible final section", () => {
+	const repeated = fillQuestion("repeated", { question: "请统计，从中抽到编号是 3 的倍数的概率是 ____。" });
+	const expression = fillQuestion("expr", { question: "请写出一个函数的解析式，可以是 ____。" });
+	const named = fillQuestion("named", { question: "函数值 k = ____。" });
+	const probes: Case[] = [
+		[fill, "### 4. 最终结论\n填空题要求按空位顺序写出答案，无需单位。\n\n**2/9**", ["2/9"]],
+		[fill, "**三、最终答案**\n请按空位顺序写出最终答案。\n$-4.00$", ["-4.00"]],
+		[fill, "### 最终结论\n\n计算结果为 0。", ["0"]],
+		[fill, "### 最终结论\n化简后的结果是 -1/3。", ["-1/3"]],
+		[fill, "答案：2。\n### 最终结论\n计算结果为 4。", null],
+		[fill, "最终结论\n按空位顺序写出答案，示例：17。", null],
+		[fill, "### 最终结论\n计算结果为 1 或 2。", null],
+		[fill, "### 最终结论\n计算结果为 1 +。", null],
+		[fill, "### 最终结论\n计算结果为 1，2，3。", null],
+		[fill, "### 最终结论\n计算结果为不知道。", null],
+		[fill, "### 最终结论\n计算结果为 2。更正：", null],
+		[expression, "因此有多种写法。\n答案：**$y=x^2+1$**", ["y=x^2+1"]],
+		[expression, "最后答案：$g(t) = -2t + 3$", ["g(t) = -2t + 3"]],
+		[expression, "最终答案：\\boxed{y = \\frac{4}{x}}。", ["y = \\frac{4}{x}"]],
+		[expression, "答案：$y=x+1$。最终答案：$y=x-1$。", null],
+		[expression, "答案：x=1=3。", null],
+		[expression, "答案：$y=x+$", null],
+		[expression, "计算过程：\ny=x+1\n还要比较两种情况。", null],
+		[expression, "答案：y=1 或 y=2。", null],
+		[expression, "最终答案：y=未知。", null],
+		[named, "答案：$y=3$", null],
+		[named, "答案：$k=-2.00$", ["-2.00"]],
+		[
+			single,
+			"如果问的是前一种情况，答案应该是 A 或 D。\n如果选择多项，答案应该是 A 和 D。\n正确选项是 D。\n**Final Answer:** D",
+			["D"],
+		],
+		[single, "若题目改为另一种问法，答案是 B。\n最终答案：C。", ["C"]],
+		[single, "If the rule changed, the answer would be A.\nFinal answer: B.", ["B"]],
+		[single, "如果满足条件，答案是 A。", null],
+		[single, "若改成多选，最终答案是 A。", null],
+		[repeated, "**最终答案**\n抽到编号是 3 的倍数的概率是 **2/7**。", ["2/7"]],
+		[repeated, "最终答案：抽到编号是3的倍数的概率是 $-0.70$。", ["-0.70"]],
+		[repeated, "最终答案：抽到编号是4的倍数的概率是 **2/7**。", null],
+		[repeated, "最终答案：抽到编号是3的倍数的概率是 **2/7** 或 3/7。", null],
+		[repeated, "最终答案：抽到编号是3的倍数的概率是 **2/7**。最后填写4/7。", null],
+		[repeated, "最终答案：抽到编号是3的倍数的概率是 **2/7**。我撤回答案。", null],
+		[repeated, "如果这样计算，最终答案：抽到编号是3的倍数的概率是 **2/7**。", null],
+		[single, "倘若改题，最终答案是 B。", null],
+		[single, "如果改用另一种约定，答案是 A。\n若改成第三种，最终答案是 B。", null],
+		[expression, "最终答案：y=1。接着另写答案 y=2。", null],
+		[expression, "答案：$y=1$。\\boxed{y=2}", null],
+		[expression, '答案：$g(x)=x+1$。\n["g(x)=x-1"]', null],
+		[expression, "最终答案：y=x+\\frac{1}", null],
+		[expression, "最终答案：$x=\\frac{1}{3}$ 或 $x=0.3$。", null],
+		[fill, "### 最终答案\n填空题要求按空位顺序写出答案，无需单位。\n\n$-4.50$", ["-4.50"]],
+		[fill, "最终结论\n计算结果为 -3。\n最后填写4。", null],
+		[fill, "### 最终答案\n填空题要求按空位顺序写出答案，无需单位。\n\n$1.1$\n$1.2$", null],
+		[single, "答案是 A。\n如果改条件，最终答案是 B。", null],
+		[single, "答案是 A。\n如果改条件，答案是 A。\n最终答案是 B。", null],
+		[single, "如果选择 A，答案是 B。最终答案是 C 或 D。", null],
+		[single, "我选 B。假设 A 成立，答案是 B。我最后选 C。", null],
+		[single, "如果明天下雨，答案是 C。更正：我选 A。", null],
+		[multiple, "假如要求选出错误的项，答案是 A 和 B。\n我的最终答案是 C 和 D。", ["C", "D"]],
+		[multiple, "答案是 B 和 C。最后答案为 A 和 D。", null],
 	];
 	for (const [q, content, expected] of probes)
 		test(content, () => {
