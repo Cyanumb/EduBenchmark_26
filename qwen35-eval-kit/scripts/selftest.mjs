@@ -159,6 +159,63 @@ async function main() {
 			"presets.frozen_b",
 			frozenB.temperature === 1 && frozenB.top_p === 0.95 && frozenB.top_k === 20 && frozenB.min_p === 0 && frozenB.presence_penalty === 1.5,
 		);
+		const v1Ref = presets.frozen_reference?.v1_default;
+		const v2Ref = presets.frozen_reference?.v2_opt_in;
+		check(
+			"presets.frozen_reference_v1",
+			v1Ref?.run_protocol_version === "text-run-v2" &&
+				v1Ref?.prompt_version === "text-prompt-v3" &&
+				v1Ref?.recovery_version === "text-recover-v7",
+		);
+		check(
+			"presets.frozen_reference_v2",
+			v2Ref?.collection_protocol === "text-collect-v2" &&
+				v2Ref?.run_protocol_version === "text-run-v3" &&
+				v2Ref?.prompt_version === "text-free-v3" &&
+				v2Ref?.recovery_version === "text-recover-v10" &&
+				v2Ref?.event_version === "text-stream-v1" &&
+				v2Ref?.phase_b_default_mode === "shadow" &&
+				JSON.stringify(v2Ref?.phase_b_allowed_modes) === JSON.stringify(["shadow", "off"]),
+		);
+		check("presets.threads_default", presets.defaults?.threads_default === 16);
+		const rec4090 = presets.deployment_recommendations?.rtx_4090_d_24gb;
+		check(
+			"presets.rtx_4090_d_24gb_recommendation",
+			rec4090?.model === "qwen3.5-2b" &&
+				JSON.stringify(rec4090?.server_args) ===
+					JSON.stringify([
+						"--parallel",
+						"16",
+						"--ctx-size",
+						"262144",
+						"--threads",
+						"16",
+						"--batch-size",
+						"512",
+						"--ubatch-size",
+						"128",
+						"--cache-type-k",
+						"q8_0",
+						"--cache-type-v",
+						"q8_0",
+						"--flash-attn",
+						"on",
+					]) &&
+				typeof rec4090?.forbidden?.np_64 === "string" &&
+				/6\.40? tok\/s/u.test(rec4090.forbidden.np_64) &&
+				/30-minute/u.test(rec4090.forbidden.np_64) &&
+				rec4090?.experimental?.["--backend-sampling"]?.status === "experimental_not_approved" &&
+				rec4090?.experimental?.["--backend-sampling"]?.e3_measured === null,
+		);
+		const twoB24 = presets.models["qwen3.5-2b"].profiles["24"];
+		check(
+			"presets.2b_24_frozen_4090_shape",
+			twoB24.parallel === 16 &&
+				twoB24.ctx_total === 262144 &&
+				twoB24.threads === 16 &&
+				twoB24.batch_size === 512 &&
+				twoB24.ubatch_size === 128,
+		);
 		const nonThinking = presets.non_thinking_models["qwen2.5-7b-instruct"];
 		check("presets.non_thinking.supported", nonThinking.supported === true && nonThinking.thinking_supported === false);
 		check("presets.non_thinking.off_only", nonThinking.allowed_thinking_modes.length === 1 && nonThinking.allowed_thinking_modes[0] === "off");
@@ -438,7 +495,17 @@ async function main() {
 			check("runner.plan_dry_run_flag", plan.dry_run === true && plan.run_id === "selftest-dry-run-4b");
 			check("runner.plan_model_sha", plan.model.sha256 === modelSha && plan.model.bytes === fakeModelBytes.length && plan.model.version.endsWith(`:${modelSha}`));
 			check("runner.plan_blind_binding", plan.blind.count === 2 && plan.blind.sha256 === sha256(readFileSync(devBlindPath)));
-			check("runner.plan_profile_4b_24g", plan.server.parallel === 8 && plan.server.ctx_per_slot === 16384 && plan.server.ctx_total === 131072 && plan.server.max_tokens === 12288);
+			check("runner.plan_profile_4b_24g", plan.server.parallel === 8 && plan.server.threads === 16 && plan.server.ctx_per_slot === 16384 && plan.server.ctx_total === 131072 && plan.server.max_tokens === 12288);
+			check(
+				"runner.plan_v1_protocol_defaults",
+				plan.collection_protocol === "text-collect-v1" &&
+					plan.protocol?.family === "v1" &&
+					plan.protocol?.run_protocol_version === "text-run-v2" &&
+					plan.protocol?.prompt_version === "text-prompt-v3" &&
+					plan.protocol?.recovery_version === "text-recover-v7" &&
+					plan.protocol?.phase_b_mode === null &&
+					plan.protocol?.idle_timeout_ms === null,
+			);
 			check("runner.plan_sampling_frozen_b", plan.sampling.id === "frozen_b" && plan.sampling.temperature === 1 && plan.sampling.presence_penalty === 1.5);
 			const serverArgs = plan.server_args;
 			check(
@@ -447,6 +514,8 @@ async function main() {
 					serverArgs[serverArgs.indexOf("--ctx-size") + 1] === "131072" &&
 					serverArgs.includes("--parallel") &&
 					serverArgs[serverArgs.indexOf("--parallel") + 1] === "8" &&
+					serverArgs.includes("--threads") &&
+					serverArgs[serverArgs.indexOf("--threads") + 1] === "16" &&
 					serverArgs.includes("--cache-type-k") &&
 					serverArgs.includes("q8_0") &&
 					serverArgs.includes("--flash-attn") &&
@@ -466,7 +535,10 @@ async function main() {
 					clientArgs[clientArgs.indexOf("--thinking") + 1] === "high" &&
 					clientArgs.includes("--concurrency") &&
 					clientArgs[clientArgs.indexOf("--concurrency") + 1] === "8" &&
-					!clientArgs.includes("--gold"),
+					!clientArgs.includes("--gold") &&
+					!clientArgs.includes("--collection-protocol") &&
+					!clientArgs.includes("--phase-b-mode") &&
+					!clientArgs.includes("--idle-timeout-ms"),
 			);
 		}
 		const dryRun2b = node([
@@ -496,6 +568,138 @@ async function main() {
 		if (dryRun2b.status === 0) {
 			const plan = JSON.parse(dryRun2b.stdout);
 			check("runner.2b_8g_profile", plan.server.parallel === 4 && plan.server.ctx_total === 65536 && plan.server.gpu.vram_profile === "8");
+		}
+		const v2Args = [
+			RUNNER_SCRIPT,
+			"run",
+			"--dry-run",
+			"--preset",
+			"qwen3.5-2b",
+			"--gpu",
+			"24",
+			"--thinking",
+			"off",
+			"--split",
+			"dev",
+			"--blind",
+			devBlindPath,
+			"--model-file",
+			fakeModel,
+			"--llama-server",
+			fakeServer,
+			"--collection-protocol",
+			"text-collect-v2",
+			"--phase-b-mode",
+			"shadow",
+			"--idle-timeout-ms",
+			"15000",
+			"--runs-dir",
+			runsDir,
+			"--run-id",
+			"selftest-dry-run-v2",
+		];
+		const v2Dry = node(v2Args);
+		check("runner.v2_dry_run_exit", v2Dry.status === 0, v2Dry.stderr);
+		if (v2Dry.status === 0) {
+			const plan = JSON.parse(v2Dry.stdout);
+			check(
+				"runner.v2_plan_protocol",
+				plan.collection_protocol === "text-collect-v2" &&
+					plan.protocol?.family === "v2" &&
+					plan.protocol?.run_protocol_version === "text-run-v3" &&
+					plan.protocol?.prompt_version === "text-free-v3" &&
+					plan.protocol?.recovery_version === "text-recover-v10" &&
+					plan.protocol?.event_version === "text-stream-v1" &&
+					plan.protocol?.phase_b_mode === "shadow" &&
+					plan.protocol?.idle_timeout_ms === 15000,
+			);
+			check(
+				"runner.v2_2b_24_frozen_server_shape",
+				plan.server.parallel === 16 &&
+					plan.server.threads === 16 &&
+					plan.server.ctx_per_slot === 16384 &&
+					plan.server.ctx_total === 262144 &&
+					plan.server.batch_size === 512 &&
+					plan.server.ubatch_size === 128 &&
+					plan.server_args[plan.server_args.indexOf("--ctx-size") + 1] === "262144" &&
+					plan.server_args[plan.server_args.indexOf("--threads") + 1] === "16" &&
+					plan.server_args[plan.server_args.indexOf("--parallel") + 1] === "16",
+			);
+			const clientArgs = plan.client_args;
+			check(
+				"runner.v2_client_args",
+				clientArgs[clientArgs.indexOf("--collection-protocol") + 1] === "text-collect-v2" &&
+					clientArgs[clientArgs.indexOf("--phase-b-mode") + 1] === "shadow" &&
+					clientArgs[clientArgs.indexOf("--idle-timeout-ms") + 1] === "15000" &&
+					!clientArgs.includes("--gold"),
+			);
+		}
+		const v2OffArgs = [...v2Args];
+		v2OffArgs[v2OffArgs.indexOf("--phase-b-mode") + 1] = "off";
+		v2OffArgs[v2OffArgs.indexOf("selftest-dry-run-v2")] = "selftest-dry-run-v2-off";
+		const v2OffDry = node(v2OffArgs);
+		check("runner.v2_phase_b_off_exit", v2OffDry.status === 0, v2OffDry.stderr);
+		if (v2OffDry.status === 0) {
+			const plan = JSON.parse(v2OffDry.stdout);
+			check(
+				"runner.v2_phase_b_off",
+				plan.protocol?.phase_b_mode === "off" &&
+					plan.client_args[plan.client_args.indexOf("--phase-b-mode") + 1] === "off",
+			);
+		}
+		const negativeDryRuns = [
+			[
+				"v1_rejects_phase_b",
+				["--phase-b-mode", "shadow"],
+				/require --collection-protocol text-collect-v2/u,
+			],
+			[
+				"v1_rejects_idle_timeout",
+				["--idle-timeout-ms", "15000"],
+				/require --collection-protocol text-collect-v2/u,
+			],
+			[
+				"v2_rejects_active_phase_b",
+				["--collection-protocol", "text-collect-v2", "--phase-b-mode", "active"],
+				/must be shadow or off/u,
+			],
+			[
+				"v2_rejects_idle_over_timeout",
+				["--collection-protocol", "text-collect-v2", "--timeout-ms", "1000", "--idle-timeout-ms", "2000"],
+				/cannot exceed --timeout-ms/u,
+			],
+			[
+				"rejects_unknown_collection_protocol",
+				["--collection-protocol", "text-collect-v3"],
+				/must be text-collect-v1 or text-collect-v2/u,
+			],
+		];
+		for (const [name, extraArgs, expected] of negativeDryRuns) {
+			const result = node([
+				RUNNER_SCRIPT,
+				"run",
+				"--dry-run",
+				"--preset",
+				"qwen3.5-2b",
+				"--gpu",
+				"24",
+				"--thinking",
+				"off",
+				"--split",
+				"dev",
+				"--blind",
+				devBlindPath,
+				"--model-file",
+				fakeModel,
+				"--llama-server",
+				fakeServer,
+				...extraArgs,
+				"--runs-dir",
+				runsDir,
+				"--run-id",
+				`selftest-neg-${name}`,
+			]);
+			check(`runner.${name}_rejected`, result.status !== 0 && expected.test(result.stderr), result.stderr);
 		}
 		const ntModel = join(tmp, "Fake-Qwen2.5-7B-Instruct-Q4_K_M.gguf");
 		writeFileSync(ntModel, "FAKE-NON-THINKING-MODEL".repeat(16), "utf8");

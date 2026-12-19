@@ -1019,6 +1019,94 @@ describe("text-recover-v10 terminal answers, equation matching and open Phase B 
 			}),
 		).toMatchObject({ status: "rejected" });
 	});
+
+	test("v10 open Phase B V rejects fragmented fill values and incomplete open choice key sets", () => {
+		const standaloneContent = "推导结束。\n\n135";
+		const standalone = analyzeCompletionV10(arithFill, parsedCompletion({ content: standaloneContent }));
+		expect(standalone).toMatchObject({ status: "parse_error" });
+		if (standalone.status !== "parse_error") throw new Error("expected parse_error");
+		expect(standalone.candidate?.rule).toBe("v10_phase_b_standalone_value");
+		const exact = parsePhaseBSubmission(arithFill, '{"status":"answered","answers":["135"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: arithFill,
+				phaseA: parsedCompletion({ content: standaloneContent }),
+				dOutcome: standalone,
+				submission: exact,
+			}),
+		).toMatchObject({ status: "accepted", prediction: ["135"] });
+		const fragment = parsePhaseBSubmission(arithFill, '{"status":"answered","answers":["35"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: arithFill,
+				phaseA: parsedCompletion({ content: standaloneContent }),
+				dOutcome: standalone,
+				submission: fragment,
+			}),
+		).toMatchObject({ status: "rejected" });
+
+		const negativeContent = "推导结束。\n\n-3";
+		const negative = analyzeCompletionV10(arithFill, parsedCompletion({ content: negativeContent }));
+		expect(negative).toMatchObject({ status: "parse_error" });
+		if (negative.status !== "parse_error") throw new Error("expected parse_error");
+		expect(negative.candidate?.rule).toBe("v10_phase_b_standalone_value");
+		const exactNegative = parsePhaseBSubmission(arithFill, '{"status":"answered","answers":["-3"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: arithFill,
+				phaseA: parsedCompletion({ content: negativeContent }),
+				dOutcome: negative,
+				submission: exactNegative,
+			}),
+		).toMatchObject({ status: "accepted", prediction: ["-3"] });
+		const unsignedFragment = parsePhaseBSubmission(arithFill, '{"status":"answered","answers":["3"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: arithFill,
+				phaseA: parsedCompletion({ content: negativeContent }),
+				dOutcome: negative,
+				submission: unsignedFragment,
+			}),
+		).toMatchObject({ status: "rejected" });
+
+		const multipleQ = makeRecoveryQuestion("multiple");
+		const completeContent = "推导略。\n\n结论：B、D（详见解析）";
+		const completeSet = analyzeCompletionV10(multipleQ, parsedCompletion({ content: completeContent }));
+		expect(completeSet).toMatchObject({ status: "parse_error" });
+		if (completeSet.status !== "parse_error") throw new Error("expected parse_error");
+		expect(completeSet.candidate).toMatchObject({
+			kind: "choice",
+			candidateKeys: null,
+			rule: "v10_phase_b_choice_conclusion",
+		});
+		const fullSubmission = parsePhaseBSubmission(multipleQ, '{"status":"answered","answers":["D","B"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: multipleQ,
+				phaseA: parsedCompletion({ content: completeContent }),
+				dOutcome: completeSet,
+				submission: fullSubmission,
+			}),
+		).toMatchObject({ status: "accepted", prediction: ["B", "D"] });
+		const omittedKey = parsePhaseBSubmission(multipleQ, '{"status":"answered","answers":["B"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: multipleQ,
+				phaseA: parsedCompletion({ content: completeContent }),
+				dOutcome: completeSet,
+				submission: omittedKey,
+			}),
+		).toMatchObject({ status: "rejected" });
+		const tamperedKey = parsePhaseBSubmission(multipleQ, '{"status":"answered","answers":["B","C"]}');
+		expect(
+			verifyPhaseBSubmission({
+				question: multipleQ,
+				phaseA: parsedCompletion({ content: completeContent }),
+				dOutcome: completeSet,
+				submission: tamperedKey,
+			}),
+		).toMatchObject({ status: "rejected" });
+	});
 });
 
 describe("Phase B / V verification gate", () => {

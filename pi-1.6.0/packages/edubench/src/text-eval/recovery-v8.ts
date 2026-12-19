@@ -3858,17 +3858,32 @@ export function parsePhaseBSubmission(question: BlindQuestion, content: string):
 	return { kind: "prediction", prediction: [...(answers as string[])] };
 }
 
-function countOccurrences(haystack: string, needle: string): number {
-	if (needle.length === 0) return 0;
-	let count = 0;
-	let start = 0;
-	while (start <= haystack.length - needle.length) {
-		const index = haystack.indexOf(needle, start);
-		if (index < 0) break;
-		count++;
-		start = index + needle.length;
+const V10_FILL_VALUE_EXTENDER = /[\p{L}\p{N}\p{M}_+\-−－＋±×÷·^/\\√∞]/u;
+
+/** True only when [start, end) is a complete value token, not a fragment of a number, sign, exponent, or fraction. */
+function fillValueBoundariesOkV10(text: string, start: number, end: number): boolean {
+	const before = start > 0 ? text[start - 1] : "";
+	if (before === "." || before === "．") {
+		if (/\d/u.test(text[start] ?? "")) return false;
+	} else if (before.length > 0 && V10_FILL_VALUE_EXTENDER.test(before)) {
+		return false;
 	}
-	return count;
+	const after = end < text.length ? text[end] : "";
+	if (after === "." || after === "．") {
+		if (/\d/u.test(text[end + 1] ?? "")) return false;
+	} else if (after.length > 0 && V10_FILL_VALUE_EXTENDER.test(after)) {
+		return false;
+	}
+	return true;
+}
+
+function findCompleteFillValueV10(text: string, value: string, from: number): number {
+	let index = text.indexOf(value, from);
+	while (index >= 0) {
+		if (fillValueBoundariesOkV10(text, index, index + value.length)) return index;
+		index = text.indexOf(value, index + 1);
+	}
+	return -1;
 }
 
 /**
@@ -3951,10 +3966,21 @@ export function verifyPhaseBSubmission(input: {
 		) {
 			return { status: "rejected", detail: "V: candidate span lacks a final-answer conclusion cue" };
 		}
-		for (const key of valid.prediction) {
-			const keyPattern = new RegExp(`(?:^|[^A-Za-z])${key}(?:$|[^A-Za-z])`, "u");
-			if (!keyPattern.test(spanText)) {
-				return { status: "rejected", detail: `V: option key ${key} is not anchored in Phase A span` };
+		if (open) {
+			const anchoredKeys = [...choiceKeysInLineV10(input.question, spanText)].sort();
+			const submittedKeys = [...new Set(valid.prediction)].sort();
+			if (JSON.stringify(anchoredKeys) !== JSON.stringify(submittedKeys)) {
+				return {
+					status: "rejected",
+					detail: "V: open choice result does not match the complete option key set in the candidate span",
+				};
+			}
+		} else {
+			for (const key of valid.prediction) {
+				const keyPattern = new RegExp(`(?:^|[^A-Za-z])${key}(?:$|[^A-Za-z])`, "u");
+				if (!keyPattern.test(spanText)) {
+					return { status: "rejected", detail: `V: option key ${key} is not anchored in Phase A span` };
+				}
 			}
 		}
 		return { status: "accepted", prediction: valid.prediction, gate: "V_verified" };
@@ -4014,12 +4040,14 @@ export function verifyPhaseBSubmission(input: {
 		const anchorText = open ? spanText.replace(/\*\*|__|`|\$|\\\(|\\\)|\\\[|\\\]/gu, "") : spanText;
 		let cursor = 0;
 		for (const value of valid.prediction) {
-			const found = anchorText.indexOf(value, cursor);
+			const found = open ? findCompleteFillValueV10(anchorText, value, cursor) : anchorText.indexOf(value, cursor);
 			if (found < 0) {
-				return { status: "rejected", detail: `V: fill value "${value}" is not anchored in order in Phase A span` };
-			}
-			if (countOccurrences(anchorText, value) === 0) {
-				return { status: "rejected", detail: `V: fill value "${value}" is not present in Phase A span` };
+				return {
+					status: "rejected",
+					detail: open
+						? `V: fill value "${value}" is not completely anchored in order in Phase A span`
+						: `V: fill value "${value}" is not anchored in order in Phase A span`,
+				};
 			}
 			cursor = found + value.length;
 		}

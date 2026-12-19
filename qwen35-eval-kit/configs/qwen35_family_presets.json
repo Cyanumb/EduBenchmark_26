@@ -3,13 +3,33 @@
   "kind": "qwen35-family-presets-v1",
   "description": "General multi-size presets for evaluating the Qwen3.5 family (0.8B/2B/4B/9B/27B) with the text-only blind evaluation framework, plus non-thinking model compatibility notes. All GPU/VRAM numbers are planning estimates only: verify against real /props, nvidia-smi and the first preflight/dev run on your own host.",
   "frozen_reference": {
-    "protocol_version": "text-predictions-v1",
-    "run_protocol_version": "text-run-v2",
-    "prompt_version": "text-prompt-v3",
-    "recovery_version": "text-recover-v7",
-    "fill_rule": "fill-width-trim-v1",
-    "math_mode": "off",
-    "note": "The framework versions above are read from the repository; this preset file never contains model weights or answer keys."
+    "v1_default": {
+      "summary": "Legacy v1 text protocol (default when --collection-protocol is omitted or text-collect-v1)",
+      "protocol_version": "text-predictions-v1",
+      "run_protocol_version": "text-run-v2",
+      "prompt_version": "text-prompt-v3",
+      "recovery_version": "text-recover-v7",
+      "fill_rule": "fill-width-trim-v1",
+      "math_mode": "off"
+    },
+    "v2_opt_in": {
+      "summary": "v2 streaming collection protocol (explicit opt-in via --collection-protocol text-collect-v2); never mix v1 and v2 within one run or comparison",
+      "collection_protocol": "text-collect-v2",
+      "protocol_version": "text-predictions-v1",
+      "run_protocol_version": "text-run-v3",
+      "prompt_version": "text-free-v3",
+      "recovery_version": "text-recover-v10",
+      "event_version": "text-stream-v1",
+      "phase_b_default_mode": "shadow",
+      "phase_b_allowed_modes": [
+        "shadow",
+        "off"
+      ],
+      "phase_b_max_tokens": 64,
+      "fill_rule": "fill-width-trim-v1",
+      "math_mode": "off"
+    },
+    "note": "The framework versions above are read from the repository; this preset file never contains model weights or answer keys. v1 and v2 identifiers are deliberately distinct: use --collection-protocol text-collect-v2 to select text-run-v3/text-free-v3/text-recover-v10/text-stream-v1, or omit it (text-collect-v1) for the legacy v1 path."
   },
   "defaults": {
     "backend": {
@@ -32,6 +52,7 @@
     "batch_size_default": 512,
     "ubatch_size_default": 128,
     "parallel_default": 1,
+    "threads_default": 16,
     "host": "127.0.0.1",
     "port": 19301,
     "retry_backoff_ms": 200,
@@ -45,7 +66,43 @@
       "48",
       "80"
     ],
-    "note": "ctx_per_slot must satisfy n_ctx >= max_tokens + 4096 (the formal-test client hard check). With max_tokens=12288 the minimum per-slot context is 16384. The same budget is used for Off and High so the only controlled variable is chat_template_kwargs.enable_thinking."
+    "note": "ctx_per_slot must satisfy n_ctx >= max_tokens + 4096 (the formal-test client hard check). With max_tokens=12288 the minimum per-slot context is 16384. The same budget is used for Off and High so the only controlled variable is chat_template_kwargs.enable_thinking. threads_default=16 is the frozen 4090 D setting; override with --threads only as a deliberate controlled change."
+  },
+  "deployment_recommendations": {
+    "rtx_4090_d_24gb": {
+      "model": "qwen3.5-2b",
+      "profile": "24",
+      "frozen_reference": "Qwen3.5-2B-Q4_K_M + llama.cpp b11669 + frozen Sampling B",
+      "server_args": [
+        "--parallel",
+        "16",
+        "--ctx-size",
+        "262144",
+        "--threads",
+        "16",
+        "--batch-size",
+        "512",
+        "--ubatch-size",
+        "128",
+        "--cache-type-k",
+        "q8_0",
+        "--cache-type-v",
+        "q8_0",
+        "--flash-attn",
+        "on"
+      ],
+      "note": "Measured frozen optimum for RTX 4090 D 24GB: parallel 16 (16,384 ctx/slot, 262,144 total), --threads 16 to match the 16-core cgroup quota, batch 512/128, q8_0/q8_0 KV and Flash Attention on. The qwen3.5-2b 24GB profile resolves to this shape by default.",
+      "forbidden": {
+        "np_64": "Under the default CPU sampling chain, Sampling B serializes per-token sampling across 64 active slots: measured 6.40 tok/s per slot at np=64 (aggregate ~412 tok/s), so a 12,288-token response takes ~32 minutes and would hit the 30-minute request timeout. np=64 is forbidden for formal runs under the frozen default; use np=16."
+      },
+      "experimental": {
+        "--backend-sampling": {
+          "status": "experimental_not_approved",
+          "note": "EXPERIMENTAL ONLY, not a default recommendation. b11669 backend sampling measured 42.07 tok/s per slot / ~2,755 tok/s aggregate at np=64 and 125.25 tok/s per slot / ~2,004 tok/s aggregate at np=16 in synthetic probes, but it is not approved for formal runs until quality/consistency/tool-calling/seed regressions and the E3 paired comparison complete.",
+          "e3_measured": null
+        }
+      }
+    }
   },
   "sampling_presets": {
     "frozen_b": {
@@ -203,9 +260,10 @@
           "ctx_total": 262144,
           "batch_size": 512,
           "ubatch_size": 128,
+          "threads": 16,
           "estimated_peak_vram_gib": 3.4,
           "feasibility": "recommended",
-          "note": "Same shape as the project's 24GB cloud profile (np=12-16, 16K per slot; optional batch 1024/2048 variants after a controlled comparison)."
+          "note": "RTX 4090 D 24GB frozen reference: --parallel 16 --ctx-size 262144 --threads 16 with 512/128, q8_0/q8_0 KV and Flash Attention on. Do not raise to np=64 under the default CPU sampling chain (measured 6.40 tok/s per slot; 12,288 tokens exceeds the 30-minute timeout). --backend-sampling is experimental only and E3 data is pending."
         },
         "48": {
           "parallel": 16,

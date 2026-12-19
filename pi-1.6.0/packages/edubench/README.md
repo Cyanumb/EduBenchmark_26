@@ -15,6 +15,10 @@ The legacy Pi commands above are kept unchanged for regression. The formal text-
 
 See [文字题库盲评链路](docs/text-blind-evaluation.md) for the contract, command examples, file layout and tests.
 
+### v2 streaming collection protocol (explicit opt-in)
+
+`text-run --collection-protocol text-collect-v2` selects the isolated v2 protocol (`text-run-v3`, `text-free-v3`, `text-recover-v10`, `text-stream-v1`; `--phase-b-mode shadow|off` with default `shadow`, and `--idle-timeout-ms` with default 15000). SSE deltas persist incrementally, per-request and idle timeouts are separate, and Phase B transcription is capped at 64 tokens and independently verified by V (complete option-key sets for open choice candidates, complete value boundaries for open fill candidates). v1 remains the default; v1 and v2 protocol hashes, event streams, and seals (`text-seal-v1` vs `text-seal-v2`) are never mixed or resumed across versions. The `qwen35-eval-kit` runner exposes these flags and resolves the Qwen3.5-2B 24GB profile to `--parallel 16 --ctx-size 262144 --threads 16` (512/128, q8_0 KV, Flash Attention on) for RTX 4090 D.
+
 ## Prepare a dataset and model
 
 From the Pi checkout root, use Node 22.19 or newer. Install dependencies and hydrate provider data if the checkout is new.

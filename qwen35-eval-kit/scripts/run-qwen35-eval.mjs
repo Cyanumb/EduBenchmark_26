@@ -71,6 +71,7 @@ const VALUE_OPTIONS = new Set([
 	"host",
 	"port",
 	"parallel",
+	"threads",
 	"ctx-per-slot",
 	"batch-size",
 	"ubatch-size",
@@ -83,8 +84,11 @@ const VALUE_OPTIONS = new Set([
 	"min-p",
 	"presence-penalty",
 	"timeout-ms",
+	"idle-timeout-ms",
 	"retry-backoff-ms",
 	"server-start-timeout-ms",
+	"collection-protocol",
+	"phase-b-mode",
 	"base-url",
 	"server-props",
 	"backend-build",
@@ -154,6 +158,15 @@ Common options:
   --server-props <file>     server-props JSON for external mode (optional; fetched from /props if omitted)
   --backend-build <text>    Expected build_info (defaults to the live /props build_info)
   --parallel <n>            Server slots / client concurrency (default from preset/GPU profile)
+  --threads <n>             llama-server --threads (default 16; frozen 4090 D setting)
+  --collection-protocol <text-collect-v1|text-collect-v2>
+                            Default text-collect-v1 (legacy v1 protocol: text-run-v2 /
+                            text-prompt-v3 / text-recover-v7). Pass text-collect-v2 explicitly to
+                            opt into text-run-v3 / text-free-v3 / text-recover-v10 / text-stream-v1.
+                            Never mix v1 and v2 within one run or resume.
+  --phase-b-mode <shadow|off>
+                            text-collect-v2 only (default shadow). The kit rejects active.
+  --idle-timeout-ms <n>     text-collect-v2 only SSE idle timeout (default 15000; <= --timeout-ms)
   --ctx-per-slot <n>        Per-slot context (default from profile; must satisfy n_ctx >= max-tokens + 4096)
   --batch-size <n>          llama-server --batch-size (default 512)
   --ubatch-size <n>         llama-server --ubatch-size (default 128)
@@ -175,6 +188,10 @@ Examples:
   node qwen35-eval-kit/scripts/run-qwen35-eval.mjs run --preset qwen3.5-2b --gpu 24 --thinking off --split test \\
     --blind /data/blind/test_blind.json --model-file /models/Qwen3.5-2B-Q4_K_M.gguf \\
     --llama-server /opt/llama.cpp/build/bin/llama-server --run-id qwen35-2b-off-test10k
+  node qwen35-eval-kit/scripts/run-qwen35-eval.mjs run --preset qwen3.5-2b --gpu 24 --thinking high --split dev \\
+    --blind /data/blind/dev_blind.json --model-file /models/Qwen3.5-2B-Q4_K_M.gguf \\
+    --llama-server /opt/llama.cpp/build/bin/llama-server --collection-protocol text-collect-v2 \\
+    --phase-b-mode shadow --idle-timeout-ms 15000 --run-id qwen35-2b-high-v2-dev
 `);
 }
 
@@ -401,6 +418,7 @@ function resolveServerConfig(values, presets, modelCtx) {
 		profileSource = requestedGib !== null ? "explicit --gpu" : detectedGib !== null ? "nvidia-smi" : "preset default";
 	}
 	const parallel = intOption(values, "parallel", profile?.parallel ?? defs.parallel_default, 1, 1024);
+	const threads = intOption(values, "threads", profile?.threads ?? defs.threads_default, 1, 1024);
 	const ctxPerSlot = intOption(values, "ctx-per-slot", profile?.ctx_per_slot ?? preset?.ctx_per_slot_default ?? defs.ctx_per_slot_default, 4096, 8000000);
 	const maxTokens = intOption(values, "max-tokens", preset?.max_tokens_default ?? defs.max_tokens_default, 1, 1000000);
 	const batchSize = intOption(values, "batch-size", profile?.batch_size ?? defs.batch_size_default, 1, 65536);
@@ -439,6 +457,7 @@ function resolveServerConfig(values, presets, modelCtx) {
 		port,
 		base_url: baseUrl,
 		parallel,
+		threads,
 		ctx_per_slot: ctxPerSlot,
 		ctx_total: ctxPerSlot * parallel,
 		batch_size: batchSize,
@@ -496,6 +515,8 @@ function buildServerArgs(plan) {
 		String(s.ctx_total),
 		"--parallel",
 		String(s.parallel),
+		"--threads",
+		String(s.threads),
 		"--n-gpu-layers",
 		String(s.n_gpu_layers),
 		"--batch-size",
@@ -566,6 +587,16 @@ function buildClientArgs(plan, propsPath, includeResume) {
 		"--server-props",
 		propsPath,
 	];
+	if (plan.collection_protocol === "text-collect-v2") {
+		args.push(
+			"--collection-protocol",
+			"text-collect-v2",
+			"--idle-timeout-ms",
+			String(plan.protocol.idle_timeout_ms),
+			"--phase-b-mode",
+			plan.protocol.phase_b_mode,
+		);
+	}
 	if (includeResume) args.push("--resume", plan.run_dir);
 	return args;
 }
@@ -583,6 +614,28 @@ async function buildPlan(command, values, presets) {
 	const thinking = resolveThinking(values, modelCtx, command === "run" || command === "resume");
 	const sampling = resolveSampling(presets, values, modelCtx);
 	const server = resolveServerConfig(values, presets, modelCtx);
+	const collectionProtocol = values.get("collection-protocol") ?? "text-collect-v1";
+	if (collectionProtocol !== "text-collect-v1" && collectionProtocol !== "text-collect-v2") {
+		throw new Error("--collection-protocol must be text-collect-v1 or text-collect-v2");
+	}
+	const isV2 = collectionProtocol === "text-collect-v2";
+	const phaseBRequested = values.get("phase-b-mode");
+	const idleTimeoutRequested = values.get("idle-timeout-ms");
+	if (!isV2 && (phaseBRequested !== undefined || idleTimeoutRequested !== undefined)) {
+		throw new Error("--phase-b-mode and --idle-timeout-ms require --collection-protocol text-collect-v2");
+	}
+	let phaseBMode = null;
+	let idleTimeoutMs = null;
+	if (isV2) {
+		phaseBMode = phaseBRequested ?? "shadow";
+		if (phaseBMode !== "shadow" && phaseBMode !== "off") {
+			throw new Error("--phase-b-mode must be shadow or off (the kit does not expose active)");
+		}
+		idleTimeoutMs = intOption(values, "idle-timeout-ms", 15000, 1);
+		if (idleTimeoutMs > server.timeout_ms) {
+			throw new Error(`--idle-timeout-ms ${idleTimeoutMs} cannot exceed --timeout-ms ${server.timeout_ms}`);
+		}
+	}
 	const runsDir = values.get("runs-dir") ? resolve(values.get("runs-dir")) : DEFAULT_RUNS_DIR;
 	let runId = values.get("run-id") ?? null;
 	let split = null;
@@ -628,6 +681,16 @@ async function buildPlan(command, values, presets) {
 		run_dir: runDir,
 		split,
 		thinking,
+		collection_protocol: collectionProtocol,
+		protocol: {
+			family: isV2 ? "v2" : "v1",
+			run_protocol_version: isV2 ? "text-run-v3" : "text-run-v2",
+			prompt_version: isV2 ? "text-free-v3" : "text-prompt-v3",
+			recovery_version: isV2 ? "text-recover-v10" : "text-recover-v7",
+			event_version: isV2 ? "text-stream-v1" : null,
+			phase_b_mode: phaseBMode,
+			idle_timeout_ms: idleTimeoutMs,
+		},
 		model: modelCtx,
 		preset: modelCtx.preset
 			? {
@@ -808,6 +871,7 @@ async function startManagedServer(plan, values) {
 		ctx_per_slot: s.ctx_per_slot,
 		ctx_total: s.ctx_total,
 		parallel: s.parallel,
+		threads: s.threads,
 	};
 	writeJson(join(serverDir, "owner.json"), owner);
 	writeJson(join(serverDir, "launch.json"), {
@@ -902,7 +966,15 @@ function compareSavedPlan(saved, current) {
 		["blind.sha256", saved.blind?.sha256, current.blind.sha256],
 		["split", saved.split, current.split],
 		["thinking", saved.thinking, current.thinking],
+		["collection_protocol", saved.collection_protocol ?? "text-collect-v1", current.collection_protocol],
+		["protocol.family", saved.protocol?.family ?? "v1", current.protocol.family],
+		["protocol.run_protocol_version", saved.protocol?.run_protocol_version ?? "text-run-v2", current.protocol.run_protocol_version],
+		["protocol.prompt_version", saved.protocol?.prompt_version ?? "text-prompt-v3", current.protocol.prompt_version],
+		["protocol.recovery_version", saved.protocol?.recovery_version ?? "text-recover-v7", current.protocol.recovery_version],
+		["protocol.phase_b_mode", saved.protocol?.phase_b_mode ?? null, current.protocol.phase_b_mode],
+		["protocol.idle_timeout_ms", saved.protocol?.idle_timeout_ms ?? null, current.protocol.idle_timeout_ms],
 		["server.parallel", saved.server?.parallel, current.server.parallel],
+		["server.threads", saved.server?.threads ?? 16, current.server.threads],
 		["server.ctx_per_slot", saved.server?.ctx_per_slot, current.server.ctx_per_slot],
 		["server.max_tokens", saved.server?.max_tokens, current.server.max_tokens],
 		["server.batch_size", saved.server?.batch_size, current.server.batch_size],
@@ -1076,6 +1148,8 @@ async function commandRun(plan, values, command) {
 					run_dir: plan.run_dir,
 					split: plan.split,
 					thinking: plan.thinking,
+					collection_protocol: plan.collection_protocol,
+					phase_b_mode: plan.protocol.phase_b_mode,
 					model_sha256: plan.model.sha256,
 					blind_sha256: plan.blind.sha256,
 					verification,
@@ -1139,6 +1213,9 @@ async function commandRun(plan, values, command) {
 					run_dir: plan.run_dir,
 					split: plan.split,
 					thinking: plan.thinking,
+					collection_protocol: plan.collection_protocol,
+					phase_b_mode: plan.protocol.phase_b_mode,
+					threads: plan.server.threads,
 					model_sha256: plan.model.sha256,
 					blind_sha256: plan.blind.sha256,
 					server_stopped: true,

@@ -258,6 +258,9 @@ async function main() {
 		const promptsModule = await import(
 			pathToFileURL(join(bundleRoot, "pi-1.6.0", "packages", "edubench", "src", "text-eval", "prompts.ts")).href
 		);
+		const promptsV2Module = await import(
+			pathToFileURL(join(bundleRoot, "pi-1.6.0", "packages", "edubench", "src", "text-eval", "prompts-v2.ts")).href
+		);
 		const fingerprint = promptsModule.promptFingerprint();
 		const presets = JSON.parse(readFileSync(join(bundleRoot, "qwen35-eval-kit", "configs", "qwen35_family_presets.json"), "utf8"));
 
@@ -330,6 +333,15 @@ async function main() {
 				recovery_version: promptsModule.RECOVERY_VERSION,
 				prompt_sha256: fingerprint.promptSha256,
 				tool_schema_sha256: fingerprint.toolSchemaSha256,
+				v2: {
+					collection_protocol: promptsV2Module.COLLECTION_PROTOCOL_V2,
+					run_protocol_version: promptsV2Module.RUN_PROTOCOL_VERSION_V2,
+					prompt_version: promptsV2Module.PROMPT_VERSION_V2,
+					recovery_version: promptsV2Module.RECOVERY_VERSION_V2,
+					event_version: promptsV2Module.EVENT_VERSION_V2,
+					phase_b_max_tokens: promptsV2Module.PHASE_B_MAX_TOKENS_CAP,
+					idle_timeout_default_ms: promptsV2Module.IDLE_TIMEOUT_DEFAULT_MS,
+				},
 			},
 			models: Object.keys(presets.models),
 			non_thinking_models: Object.keys(presets.non_thinking_models),

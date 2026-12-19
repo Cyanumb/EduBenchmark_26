@@ -1,6 +1,6 @@
 # Qwen3.5 全家族评测环境交付说明（给其他组员 / AI Agent）
 
-面向接手评测 **Qwen3.5 家族（0.8B / 2B / 4B / 9B / 27B）** 的组员及其 AI Agent。环境内置本项目的**纯文本盲测隔离评测链路**（`text-run` / `seal-run` / `score` / `compare-predictions`）与多尺寸预设脚本，Windows / Linux 通用，Node.js >= 22.19。
+面向接手评测 **Qwen3.5 家族（0.8B / 2B / 4B / 9B / 27B）** 的组员及其 AI Agent。环境内置本项目的**纯文本盲测隔离评测链路**（`text-run` / `seal-run` / `score` / `compare-predictions`）与多尺寸预设脚本，Windows / Linux 通用，Node.js >= 22.19。默认保持 **v1 协议**兼容；显式传入 `--collection-protocol text-collect-v2` 可启用 **v2 流式采集协议**（`text-run-v3` / `text-free-v3` / `text-recover-v10` / `text-stream-v1`），v1 与 v2 的版本标识、封卷格式和续跑计划严格隔离。
 
 > **先记住三条红线**
 > 1. **严格盲测**：`text-run` 只读取 7 字段盲题，不读、不接受 gold；`gold` 只用于跑完后的离线 `score`，绝不传给模型、推理器、恢复器或调参流程。
@@ -46,17 +46,20 @@
   .git/                                      # 独立包内的本地单提交快照；请勿删除
 ```
 
-**框架版本（包内 `MANIFEST.json` 会记录实际值）**
+**框架版本（包内 `MANIFEST.json` 会记录实际值；v1 与 v2 严格区分，不得混跑或混比）**
 
-| 项目 | 值 |
-|---|---|
-| Predictions 协议 | `text-predictions-v1` |
-| 运行协议 | `text-run-v2` |
-| 提示词版本 | `text-prompt-v3` |
-| 恢复版本 | `text-recover-v7` |
-| 填空规范化规则 | `fill-width-trim-v1`（数学扩展默认 `math.mode="off"`） |
-| 采样配置 B（对照默认） | `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=1.5` |
-| 输出预算默认 | Qwen3.5：`max_tokens=12288`；每槽上下文 `n_ctx >= max_tokens + 4096` |
+| 项目 | v1（默认；省略 `--collection-protocol` 或传 `text-collect-v1`） | v2（显式 opt-in：`--collection-protocol text-collect-v2`） |
+|---|---|---|
+| 采集协议 | 旧版流程（协议不含 `collection_protocol` 字段） | `text-collect-v2` |
+| Predictions 协议 | `text-predictions-v1` | `text-predictions-v1`（对外结构保持） |
+| 运行协议 | `text-run-v2` | `text-run-v3` |
+| 提示词版本 | `text-prompt-v3` | `text-free-v3` |
+| 恢复版本 | `text-recover-v7` | `text-recover-v10` |
+| 事件/流式协议 | 旧事件 | `text-stream-v1`（SSE 增量落盘 + per-request/空闲双超时） |
+| Phase B | 无 | 默认 `--phase-b-mode shadow`（可选 `off`；本 kit 拒绝 `active`）；转录上限 64 token，V 独立核验 |
+| 填空规范化规则 | `fill-width-trim-v1`（数学扩展默认 `math.mode="off"`） | 同左；提取层 `text-recover-v10` 额外处理结论标记/展示包装/边界，不改评分口径 |
+| 采样配置 B（对照默认） | `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=1.5` | 同左 |
+| 输出预算默认 | Qwen3.5：`max_tokens=12288`；每槽上下文 `n_ctx >= max_tokens + 4096` | 同左 |
 
 ---
 
@@ -95,7 +98,7 @@
   "$LLAMA_SERVER" \
     --model "$MODEL" --alias qwen3.5-2b \
     --host 127.0.0.1 --port 19301 \
-    --ctx-size 262144 --parallel 16 \
+    --ctx-size 262144 --parallel 16 --threads 16 \
     --n-gpu-layers 99 --batch-size 512 --ubatch-size 128 \
     --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on \
     --jinja --reasoning-format deepseek --no-webui --metrics
@@ -103,12 +106,15 @@
   - **`--ctx-size` 是总上下文** = `parallel × ctx_per_slot`。上例 `parallel=16, ctx_per_slot=16384 → 262144`。
   - `/props` 中 `default_generation_settings.n_ctx` 是**每槽**上下文，必须 `>= max_tokens + 4096`。
   - `total_slots` 必须等于你启动时的 `--parallel`，且 `>= 客户端 --concurrency`。
+  - **RTX 4090 D 24GB 冻结推荐档（Qwen3.5-2B Q4_K_M，b11669，Sampling B）**：`--parallel 16 --ctx-size 262144 --threads 16`，配 `512/128`、`q8_0/q8_0` KV、`--flash-attn on`（其余同上）。`--threads 16` 对齐容器 16 核 CPU 配额；预设 `defaults.threads_default=16`，`qwen3.5-2b` 的 24GB profile 默认解析为该形状，可用 `--threads` 显式覆盖（对比轮次必须一致）。
+  - **禁止在默认 CPU 采样链下使用 `np=64`**：采样配置 B 的 per-token 采样在 64 个活跃槽下被串行放大，实测单槽仅 **6.40 tok/s**（聚合约 412 tok/s），12,288 token 最坏约 32 分钟，必撞 30 分钟请求超时；`np=16` 单槽约 24.43 tok/s、聚合约 390.9 tok/s、12,288 token 最坏约 8.4 分钟，是冻结默认。
+  - **`--backend-sampling` 仅为实验项**：b11669 后端采样在合成探针中把 np=64 单槽拉到 42.07 tok/s（聚合约 2,755 tok/s）、np=16 单槽 125.25 tok/s（聚合约 2,004 tok/s），但未经完整质量/一致性/工具调用/seed 回归及 E3 实测定论，**不是默认推荐配置**，不要直接用于正式评测；预设中在 E3 数据回齐前保留 `e3_measured=null`。
   - PowerShell 等价写法：
     ```powershell
     & $LlamaServer `
       --model $Model --alias qwen3.5-2b `
       --host 127.0.0.1 --port 19301 `
-      --ctx-size 262144 --parallel 16 `
+      --ctx-size 262144 --parallel 16 --threads 16 `
       --n-gpu-layers 99 --batch-size 512 --ubatch-size 128 `
       --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on `
       --jinja --reasoning-format deepseek --no-webui --metrics
@@ -126,7 +132,9 @@
   - 必须先通过 `--server-props`（`build_info` 非空且等于 `--backend-build`、`model_path` 基名与 `--model-file` 一致、`model_alias` 非空、`modalities.vision === false`、`total_slots >= concurrency`、`n_ctx >= max_tokens + 4096`、包含 `chat_template`）；
   - 必须位于 Git 仓库内、`HEAD` 为 40 位提交、工作树干净（`git status --porcelain` 为空）。
 - **每题最多 3 次物理请求预算**（R0 作答 / R2 格式修复 / R3 截断重推 / T 传输退避共用），续跑不重置预算；`seed` 按 `sha256("sha256-id-v1:" + id)` 确定性生成；`enable_thinking` 每个请求显式携带（Off=`false`，High=`true`）。
-- **分层恢复 `text-recover-v7`**：R1 确定性可见终态恢复（跨行标题、粗体标记、围栏、`最后一行输出` 复述前缀、TeX 词素填空等）；R2 最多 1 次极短格式修复；R3 最多 1 次截断重推（同预算、同 seed）；T 仅传输/5xx 错误退避重试。恢复器只读本次响应，不碰 gold。
+- **分层恢复 `text-recover-v7`（v1 默认）**：R1 确定性可见终态恢复（跨行标题、粗体标记、围栏、`最后一行输出` 复述前缀、TeX 词素填空等）；R2 最多 1 次极短格式修复；R3 最多 1 次截断重推（同预算、同 seed）；T 仅传输/5xx 错误退避重试。恢复器只读本次响应，不碰 gold。v2 改用 `text-recover-v10`（见下条）。
+- **v2 流式采集协议（显式 opt-in）**：传入 `--collection-protocol text-collect-v2` 后，运行器向 `text-run` 追加 `--collection-protocol text-collect-v2`、`--phase-b-mode shadow|off`、`--idle-timeout-ms <ms>`，启用 `text-run-v3` + `text-free-v3` + `text-recover-v10` + `text-stream-v1`。SSE 原始增量逐块持久化，per-request 总超时与空闲超时（默认 15,000 ms）分离；封卷/收据为 `text-seal-v2` / `text-seal-receipt-v2`；Phase B 默认 `shadow`（只记录影子转录与 V 核验，不改变 D-only 终态；本 kit 拒绝 `active`），转录上限 64 token，V 对开放选择候选核验集合完整一致、对开放填空候选使用完整值边界匹配。截断/冲突/弃答/撤销继续前置拒收且不送 B。
+- **版本隔离**：v1 与 v2 的 `run_protocol_version` / `prompt_version` / `recovery_version`、计划指纹与封卷格式不同；续跑/重复执行已封卷时计划必须与保存值一致（包括 `--collection-protocol`、`--phase-b-mode`、`--idle-timeout-ms` 与 `--threads`）；`compare-predictions` 要求同一盲题、同序、同 split、同评分配置与同金标指纹，跨协议差异仅在显式 `--experiment E2` 下按各自封卷/审计分别验证。**不要把 v1 与 v2 放进同一续跑、同一答卷或未声明的混合比较。**
 - **五类互斥终态**：`valid`（有效提交，离线判对错）、`missing_prediction`、`invalid_format`、`parse_error`、`request_failed`、`not_attempted`（后五类计入异常并按原因统计）。
 - **封卷与收据**：`seal-run` 生成 `seal.json` + `seal.sha256`，可选 `--receipt-out` 在 run 外写不可覆盖收据；`verify-seal-receipt.mjs` 只读复核。**正式 `test` 评分必须已封卷**。
 - **离线评分**：`score` 无模型、无网络，读取本地 gold，校验封卷与盲题/协议绑定，导出 `Predictions_<model>_<run_id>.json` 和 `ScoringAudit_<model>_<run_id>.json`。
@@ -139,6 +147,8 @@
 预设文件：`qwen35-eval-kit/configs/qwen35_family_presets.json`。下表为 **Q4_K_M + 每槽 16,384 上下文 + `max_tokens=12288` + q8_0 KV + Flash Attention on + 非 unified KV** 下的起步建议，不是性能承诺；**任何档位都必须先看 `nvidia-smi`、真实 `/props` 与首轮 preflight/dev 实测**。
 
 > **实测提示（Qwen3.5-2B，llama.cpp b11669，本地 Off 选档）**：同配置 100 题主测块中，`--parallel 2` 的有效率由 `np=1` 的 98/100 降至 89–91/100。Qwen3.5 混合架构在提高并发前，请先用 100 题做有效率核验，不要只按吞吐外推。
+
+> **RTX 4090 D 24GB 冻结档（Qwen3.5-2B，Sampling B）**：`--parallel 16 --ctx-size 262144 --threads 16`（`512/128`、`q8_0/q8_0`、FA on）。默认 CPU 采样链下 **`np=64` 被禁止用于正式评测**：实测单槽 6.40 tok/s，12,288 token 最坏约 32 分钟，会超过 30 分钟请求超时。`--backend-sampling` 仅为实验对照项（E3 数据待回填，未经终审不得作为默认）。
 
 | 模型 | Q4_K_M 权重估算 | 8GB | 16GB | 24GB | 48GB | 80GB | 请求超时建议 |
 |---|---:|---|---|---|---|---|---:|
@@ -335,6 +345,33 @@ $RUNS/<run-id>/
 ```
 `--runs-dir` 默认是 `<KIT>/../qwen35-runs`（在仓库/独立包之外），避免污染 Git 工作树。**不要把 `$RUNS` 放进 `$KIT` 的 Git 仓库里。**
 
+### 8.1b v2 流式协议（显式 opt-in；v1 默认不变）
+
+```bash
+# Qwen3.5 2B Thinking Off，v2 流式采集协议（B 保持 shadow）
+node "$KIT/qwen35-eval-kit/scripts/run-qwen35-eval.mjs" run \
+  --preset qwen3.5-2b --gpu 24 --thinking off --split test \
+  --collection-protocol text-collect-v2 --phase-b-mode shadow --idle-timeout-ms 15000 \
+  --blind "$RUNS/data/blind/test_blind.json" \
+  --model-file "$RUNS/models/Qwen3.5-2B-Q4_K_M.gguf" \
+  --llama-server "$LLAMA_SERVER" \
+  --runs-dir "$RUNS" --run-id qwen35-2b-off-v2-test10k
+```
+PowerShell 示例（High，把 v2 选项与 `--thinking` 一起显式写出）：
+```powershell
+node "$Kit\qwen35-eval-kit\scripts\run-qwen35-eval.mjs" run `
+  --preset qwen3.5-2b --gpu 24 --thinking high --split test `
+  --collection-protocol text-collect-v2 --phase-b-mode shadow --idle-timeout-ms 15000 `
+  --blind "$Runs\data\blind\test_blind.json" `
+  --model-file $Model --llama-server $LlamaServer `
+  --runs-dir $Runs --run-id qwen35-2b-high-v2-test10k
+```
+- `--collection-protocol text-collect-v2` 显式选择 v2（`text-run-v3` / `text-free-v3` / `text-recover-v10` / `text-stream-v1`）；省略或 `text-collect-v1` 保持 v1 默认，v1 下传入 `--phase-b-mode` / `--idle-timeout-ms` 会被拒绝。
+- `--phase-b-mode shadow|off`（默认 `shadow`，本 kit 拒绝 `active`）；`--idle-timeout-ms` 默认 15000，且不得大于 `--timeout-ms`。
+- 4090 D 24GB 下 `qwen3.5-2b` 的 24GB profile 自动解析为 `--parallel 16 --ctx-size 262144 --threads 16 --batch-size 512 --ubatch-size 128 --cache-type-k q8_0 --cache-type-v q8_0 --flash-attn on`；如需调整线程仅用 `--threads` 显式覆盖，并在对比轮次保持一致。
+- v2 会生成 `text-seal-v2` 与 `text-seal-receipt-v2`，`verify-seal-receipt.mjs` / `score` / `compare-predictions` 自动识别封卷版本；续跑时协议族、`--phase-b-mode`、`--idle-timeout-ms`、`--threads` 与保存计划不一致会直接拒绝。
+- `--backend-sampling` 仅为实验项：当前不是默认启动参数，E3 实测与裁决完成前不要加入正式运行命令。
+
 ### 8.2 断点续跑
 
 - 中断（Ctrl+C、SSH 断开、进程被杀、服务异常）后：**重新执行完全相同的命令**（相同 `--run-id`、`--runs-dir`、模型、盲题、`--parallel`、`--ctx-per-slot`、采样、`--max-tokens`、超时等）。运行器检测到已有 `client/run-<run-id>` 会自动附加 `--resume`，只调度未终结题；已终态题（含异常）不重发，每题 3 次请求预算不重置。
@@ -363,6 +400,7 @@ node "$KIT/qwen35-eval-kit/scripts/text-cli-entry.mjs" text-run \
   --backend-build "$BUILD_INFO" --server-props "$RUNS/server-props.json"
 ```
 续跑：在同一条命令末尾加 `--resume "$RUNS/my-run/client/run-my-run"`（所有参数必须与首轮一致）。封卷：`node "$KIT/qwen35-eval-kit/scripts/text-cli-entry.mjs" seal-run --run-dir "$RUNS/my-run/client/run-my-run" --receipt-out "$RUNS/my-run/receipt/seal-receipt.json"`。
+若直接调用 CLI 且使用 v2，在上述 `text-run` 新跑/续跑命令中显式加 `--collection-protocol text-collect-v2 --phase-b-mode shadow --idle-timeout-ms 15000`（`--phase-b-mode` 只能是 `shadow` 或 `off`）；v1 不要传这三个参数。运行器在 v2 下会自动追加，无需手工加。
 Windows 下不要依赖 bash 版 `packages/edubench/bin/edubench`；统一用 `node qwen35-eval-kit/scripts/text-cli-entry.mjs ...` 或运行器。
 
 ### 8.4 External 模式（你已自行启动 `llama-server`）
@@ -453,7 +491,9 @@ node "$Kit\qwen35-eval-kit\scripts\text-cli-entry.mjs" compare-predictions `
 - **`--mmproj` 与视觉字段**：纯文本评测必须 `modalities.vision=false`；传了 `--mmproj` 或视觉投影会直接触发校验失败/协议漂移。不要传。
 - **软链文件大小**：Linux 下 `stat -Lc '%s' "$MODEL"`（`-L` 解引用）才能得到真实字节数；`sha256sum` 与运行器会自动跟随软链。Windows 请用真实文件路径或 `Get-FileHash`/`(Get-Item $Model).Length` 核对。
 - **`--ctx-size` 与 `n_ctx`**：服务端 `--ctx-size` 是总上下文（`parallel × 每槽`），`/props` 的 `n_ctx` 是每槽；因此 `parallel` 增大时 `--ctx-size` 同比例增大。`n_ctx >= max_tokens + 4096` 是硬校验，不要把 16384 压小来塞并行。
-- **越界/格式异常不是“模型不会答”**：基础提示词刻意不强制死板格式；`text-recover-v7` 先做 R1 确定性恢复（跨行标题、`最终答案：`/`FINAL_ANSWER:`、粗体、围栏、复述前缀、TeX 词素填空），必要时 R2 极短修复、R3 截断重推。冲突/示例/撤回/否定等不可信声明会被拒收为 `parse_error`，不要手工“帮模型改答案”。
+- **越界/格式异常不是“模型不会答”**：基础提示词刻意不强制死板格式。v1 使用 `text-recover-v7` 先做 R1 确定性恢复（跨行标题、`最终答案：`/`FINAL_ANSWER:`、粗体、围栏、复述前缀、TeX 词素填空），必要时 R2 极短修复、R3 截断重推。v2 显式启用后使用 `text-free-v3` + `text-recover-v10`，恢复器只对模型原文中的完整结论做格式/包装提取与核验，不计算、不换算、不按 gold 改口径；冲突/弃答/撤销/截断前置拒收。不要手工“帮模型改答案”。
+- **v1/v2 不得混用**：`--collection-protocol` 默认 `text-collect-v1`；v2 必须显式传 `text-collect-v2`。v2 的 `--phase-b-mode` 仅允许 `shadow|off`（默认 `shadow`），不要尝试 `active`；`--idle-timeout-ms` 默认 15000 且 ≤ `--timeout-ms`。续跑或重复已封卷计划的 run-id 时协议参数必须与保存计划一致，已封卷只做只读验签。
+- **4090 D 24GB 并发与线程**：默认冻结档 `--parallel 16 --ctx-size 262144 --threads 16`；默认 CPU 采样链下 `np=64` 实测单槽 6.40 tok/s，12,288 token 会越过 30 分钟超时，禁止用于正式默认。`--backend-sampling` 是未定论的实验项，不是默认推荐，不要私自开启后与默认档混比。
 - **空输出/截断**：`finish_reason=length` 计入异常/diagnose，不会静默翻倍预算或重发第四次；正式预算 `max_tokens=12288` 保持不变。High 的思考会耗预算，请预留足够上下文与超时。
 - **Windows 环境**：`packages/edubench/bin/edubench` 是 bash 启动器，Windows 请统一用 `node qwen35-eval-kit/scripts/text-cli-entry.mjs` 或 `run-qwen35-eval.mjs`；Windows 可能没有 `sha256sum`，用 `Get-FileHash -Algorithm SHA256`，PowerShell 示例不要使用尖括号占位。
 - **Git 卫生**：正式 `test` 要求代码 commit + clean worktree；`node_modules` 已由 `pi-1.6.0/.gitignore` 忽略；`runs` 必须放在仓库外（默认 `../qwen35-runs`）。独立包内 `.git` 是快照，**不要删除**。不要提交模型、gold、日志或任何运行产物。**完整仓库克隆只在开发机使用；盲测机只放独立包**（上游历史含旧题库/答案数据）。
@@ -474,6 +514,10 @@ node "$Kit\qwen35-eval-kit\scripts\text-cli-entry.mjs" compare-predictions `
 | `model_file_match: props model_file=... expected=...` | `/props model_path` 基名与 `--model-file` 不同 | 使用同名 GGUF 文件，或修正 `--model-file` 指向实际服务加载的文件（alias 不影响） |
 | `chat_template` 缺失 / `chat_template_present` 失败 | 服务未启用 `--jinja` 或使用了非 llama.cpp 端点 | 确认 `--jinja` 与真实 llama.cpp `/props` |
 | `backend build changed (saved=... current=...)` | 续跑时换了 llama-server 构建 | 用原构建续跑；确需更换则新开 run-id，不要混续 |
+| `--phase-b-mode and --idle-timeout-ms require --collection-protocol text-collect-v2` | 在默认 v1 下传了 v2 专属参数 | 显式加 `--collection-protocol text-collect-v2`，或去掉 v2 参数保持 v1 |
+| `--phase-b-mode must be shadow or off` | 传了 `active` 或其他值 | 本 kit 只允许 `shadow`（默认）或 `off` |
+| `--idle-timeout-ms ... cannot exceed --timeout-ms` | 空闲超时大于单请求总超时 | 调低 `--idle-timeout-ms` 或提高 `--timeout-ms`（按预设与实测） |
+| `cannot ... with a different plan: collection_protocol / protocol.* / server.threads` | 续跑或重复运行改变了协议族、Phase B 模式、空闲超时或线程数 | 使用原参数；v1/v2 不跨版续跑，确需变更则新开 run-id |
 | `port ... is already in use` | 旧的自有服务未停/端口冲突 | 确认客户端已退出后 `stop-server --run-id <id>`，或换 `--port`；不要杀无关进程 |
 | `Cannot find module 'proper-lockfile'` / 导入失败 | 未安装依赖 | 在 `<KIT>/pi-1.6.0` 执行 `npm ci --ignore-scripts` |
 | `preset ... only supports --thinking off` | 对非思考模型传了 `--thinking high` | 改 `--thinking off`；重跑 2 题 preflight 验证兼容 |
@@ -501,7 +545,7 @@ node "$Kit\qwen35-eval-kit\scripts\text-cli-entry.mjs" compare-predictions `
   cd edubench-qwen35-eval-kit-<shortsha>
   node qwen35-eval-kit/scripts/selftest.mjs
   cd pi-1.6.0 && npm ci --ignore-scripts
-  node node_modules/vitest/dist/cli.js --run packages/edubench/test/text-blind.test.ts packages/edubench/test/text-recovery.test.ts packages/edubench/test/text-scoring.test.ts packages/edubench/test/text-run.test.ts packages/edubench/test/text-cli.test.ts packages/edubench/test/text-phase2e.test.ts packages/edubench/test/text-phase2f.test.ts packages/edubench/test/text-phase2g.test.ts packages/edubench/test/text-phase2g2.test.ts packages/edubench/test/text-phase3a.test.ts packages/edubench/test/text-phase3b.test.ts
+  node node_modules/vitest/dist/cli.js --run packages/edubench/test/domain.test.ts packages/edubench/test/metrics.test.ts packages/edubench/test/text-blind.test.ts packages/edubench/test/text-recovery.test.ts packages/edubench/test/text-scoring.test.ts packages/edubench/test/text-run.test.ts packages/edubench/test/text-cli.test.ts packages/edubench/test/text-phase2e.test.ts packages/edubench/test/text-phase2f.test.ts packages/edubench/test/text-phase2g.test.ts packages/edubench/test/text-phase2g2.test.ts packages/edubench/test/text-phase3a.test.ts packages/edubench/test/text-phase3b.test.ts packages/edubench/test/text-v2.test.ts
   ```
   （vitest 命令在解包目录的 `pi-1.6.0/` 内运行；如只验证脚本，可先跑 `selftest.mjs`，它不读真实数据、gold 或模型。）
 
