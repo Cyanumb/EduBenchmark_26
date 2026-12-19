@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recovery-v8.ts";
 import {
 	analyzeCompletionV12,
-	analyzeCompletionV13,
+	analyzeCompletionV14,
 	collectorFor,
 	verifyTranscription,
 } from "../src/text-eval/recovery-v12.ts";
@@ -21,7 +21,20 @@ test("v13 cleans only the explicit fill label while v12 still replays its origin
 	expect(now).toMatchObject({ status: "valid", prediction: ["\\frac{3-3t}{1-t}"] });
 	expect(phaseBCandidateOf(now)).toBeNull();
 });
+const formatted = fillQuestion("template", { question: "成本 ____ 和利润 ____，用（数值）和（数值）作答。" });
+test("only explicitly declared numeric slots can have template parentheses removed", () => {
+	const completion = parsedCompletion({ content: "最终两个空分别是（-5.00）和（+12）。" });
+	const v13 = collectorFor({ recovery_version: "text-recover-v13" })(formatted, completion);
+	expect(v13.status).not.toBe("valid");
+	expect(analyzeCompletionV14(formatted, completion)).toMatchObject({ status: "valid", prediction: ["-5.00", "+12"] });
+	expect(analyzeCompletionV14(pair, completion)).not.toMatchObject({ status: "valid", prediction: ["-5.00", "+12"] });
+});
 const uncertain: readonly [BlindQuestion, string][] = [
+	[m, "所选选项的字母是 A 或 D。"],
+	[m, "所选选项的字母是 A、B。最后答案是 C、D。"],
+	[formatted, "最终两个空分别是（-2）和（4）。最终两个空分别是（-2）和（5）。"],
+	[formatted, "最终两个空分别是（3）和（4）。更正："],
+	[formatted, "最终两个空分别是（3）和（4）。也可能是（3）和（5）。"],
 	[f, "填空后的答案为 **-0.321** 或 **0.123**。"],
 	[f, "最终填空答案为：$\\frac{1}{-2}$。\n最终答案：-0.5。"],
 	[f, "例如：填空后的答案为 4。"],
@@ -137,7 +150,7 @@ test("declarations, correction and refusal remain stable across A through Z (624
 			[f, `答案：${number}。更正：仍要继续计算。`, null],
 		];
 		for (const [question, content, label, gate] of variants) {
-			const res = analyzeCompletionV13(
+			const res = analyzeCompletionV14(
 				question,
 				parsedCompletion({ content, finish_reason: gate ? "unknown" : "stop" }),
 				{ partial: !!gate },
@@ -150,7 +163,7 @@ test("declarations, correction and refusal remain stable across A through Z (624
 describe("independent ambiguity and negative probes", () => {
 	for (const [question, content] of uncertain)
 		test(content, () => {
-			const answer = analyzeCompletionV13(question, parsedCompletion({ content }));
+			const answer = analyzeCompletionV14(question, parsedCompletion({ content }));
 			if (answer.status === "valid") throw new Error(`unexpectedly recovered ${JSON.stringify(answer.prediction)}`);
 			const candidate = phaseBCandidateOf(answer);
 			if (candidate) {
@@ -167,6 +180,12 @@ describe("independent ambiguity and negative probes", () => {
 		});
 });
 const clear: readonly [BlindQuestion, string, string[]][] = [
+	[m, "### 最终答案\n根据分析，找到了指定的两个值。\n所选选项的字母为：**A C**", ["A", "C"]],
+	[m, "选项字母：C 和 D", ["C", "D"]],
+	[s, "所选择的选项字母为 B。", ["B"]],
+	[formatted, "### 最终答案\n各空依次为 (-3) 和 (19.0)。", ["-3", "19.0"]],
+	[pair, "最终两个空分别为 $x^2$ 和 $-5$。", ["x^2", "-5"]],
+	[pair, "答案：**-2** 和 **7**。", ["-2", "7"]],
 	[f, "### 最终结论\n填空后的答案为 **-0.321**。", ["-0.321"]],
 	[f, "因此，最终填空答案为：$\\frac{a+b}{a - b}$", ["\\frac{a+b}{a - b}"]],
 	[f, "填写的答案是 0.700。", ["0.700"]],
@@ -226,7 +245,7 @@ const clear: readonly [BlindQuestion, string, string[]][] = [
 describe("independent explicit declarations", () => {
 	for (const [question, content, prediction] of clear)
 		test(content, () => {
-			const answer = analyzeCompletionV13(question, parsedCompletion({ content }));
+			const answer = analyzeCompletionV14(question, parsedCompletion({ content }));
 			expect(answer).toMatchObject({ status: "valid", prediction });
 		});
 });
@@ -254,7 +273,7 @@ describe("active Phase B and independent V", () => {
 	for (const [q, content, values] of positives)
 		test(content, () => {
 			const phaseA = parsedCompletion({ content });
-			const dOutcome = analyzeCompletionV13(q, phaseA);
+			const dOutcome = analyzeCompletionV14(q, phaseA);
 			expect(phaseBCandidateOf(dOutcome)).not.toBeNull();
 			const verify = (answers: string[]) =>
 				verifyTranscription({

@@ -3,7 +3,7 @@
 import { thinkingFields } from "./inference.ts";
 import { canonicalJson, sha256Hex } from "./normalization.ts";
 import type { PhaseBCandidate } from "./recovery-v8.ts";
-import { RECOVERY_VERSION_V13 } from "./recovery-v12.ts";
+import { RECOVERY_VERSION_V14 } from "./recovery-v12.ts";
 import type {
 	Backend,
 	BlindQuestion,
@@ -21,7 +21,7 @@ import type {
 export const COLLECTION_PROTOCOL_V2 = "text-collect-v2";
 export const RUN_PROTOCOL_VERSION_V2 = "text-run-v3";
 export const PROMPT_VERSION_V2 = "text-free-v3";
-export const RECOVERY_VERSION_V2 = RECOVERY_VERSION_V13;
+export const RECOVERY_VERSION_V2 = RECOVERY_VERSION_V14;
 export const EVENT_VERSION_V2 = "text-stream-v1";
 export const PHASE_B_DEFAULT_MAX_TOKENS = 64;
 export const PHASE_B_MAX_TOKENS_CAP = 64;

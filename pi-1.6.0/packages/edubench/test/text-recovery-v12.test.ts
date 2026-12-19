@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { analyzeCompletionV11, phaseBCandidateOf } from "../src/text-eval/recovery-v8.ts";
-import { analyzeCompletionV12, analyzeCompletionV13 } from "../src/text-eval/recovery-v12.ts";
+import { analyzeCompletionV12, analyzeCompletionV13, analyzeCompletionV14 } from "../src/text-eval/recovery-v12.ts";
 import type { BlindQuestion } from "../src/text-eval/types.ts";
 import { fillQuestion, multipleQuestion, parsedCompletion, singleQuestion, toolCall } from "./text-fixtures.ts";
 
@@ -113,7 +113,7 @@ describe("blind recovery v12", () => {
 		});
 	}
 	test("reports omissions, substitutions and unsupported acceptance independently", () => {
-		for (const analyze of [analyzeCompletionV11, analyzeCompletionV12, analyzeCompletionV13]) {
+		for (const analyze of [analyzeCompletionV11, analyzeCompletionV12, analyzeCompletionV13, analyzeCompletionV14]) {
 			let missed = 0,
 				wrong = 0,
 				unsupported = 0;

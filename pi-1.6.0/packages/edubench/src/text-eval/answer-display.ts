@@ -114,6 +114,33 @@ export function literalFillValues(question: BlindQuestion, payload: string): str
 	return values;
 }
 
+/**
+ * Preserve multi-blank order when each value is separately displayed. Ordinary parentheses are
+ * meaningful unless the blind question itself uses parenthesized placeholders for this reply.
+ */
+export function displayedBlankList(question: BlindQuestion, payload: string): readonly string[] | null {
+	const count = blankCount(question);
+	if (count < 2 || count > 16) return null;
+	const parts = payload.split(/\s*(?:以及|和|与|、|；|;)\s*/u);
+	if (parts.length !== count || parts.some((value) => !value)) return null;
+	const placeholders = question.question.match(
+		/[（(]\s*(?:数值|数字|答案|填空值|值)(?:[一二三四五六七八九十\d]+)?\s*[）)]/gu,
+	);
+	if (placeholders?.length === count) {
+		const values = parts.map((part) => {
+			const partText = displayValue(part);
+			const match = partText && /^(?:（([^（）]+)）|\(([^()]+)\))$/u.exec(partText);
+			if (!match) return null;
+			const raw = (match[1] ?? match[2]).trim();
+			return /^[+\-−]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/u.test(normalizeWidthTrim(raw)) ? raw : null;
+		});
+		if (values.every((v): v is string => v !== null)) return values;
+	}
+	if (!parts.every((part) => /^(?:\*\*|__|\$|\\\[|\\\(|\\boxed\{)/u.test(part) && displayValue(part) !== null))
+		return null;
+	return literalFillValues(question, parts.join("、"));
+}
+
 /** Consume the entire declared key list. Neither an unknown key nor a dangling connector may be dropped. */
 export function literalChoiceKeys(question: BlindQuestion, raw: string): string[] | null {
 	const text = normalizeWidthTrim(raw)

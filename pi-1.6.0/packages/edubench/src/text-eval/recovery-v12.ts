@@ -1,5 +1,11 @@
 /** Resolve explicit revisions and closed visible conclusions ahead of the historical v11 collector. */
-import { blankCount, displayValue, literalChoiceKeys, literalFillValues } from "./answer-display.ts";
+import {
+	blankCount,
+	displayedBlankList,
+	displayValue,
+	literalChoiceKeys,
+	literalFillValues,
+} from "./answer-display.ts";
 import { normalizeWidthTrim } from "./normalization.ts";
 import {
 	analyzeCompletionV10,
@@ -17,10 +23,18 @@ import type { BlindQuestion, ParsedCompletion, TextProtocol } from "./types.ts";
 
 export const RECOVERY_VERSION_V12 = "text-recover-v12";
 export const RECOVERY_VERSION_V13 = "text-recover-v13";
-type Revision = "v12" | "v13";
+export const RECOVERY_VERSION_V14 = "text-recover-v14";
+type Revision = "v12" | "v13" | "v14";
 type CompletionGate = { readonly partial?: boolean; readonly protocolErrors?: number };
 
-type Claim = { start: number; end: number; payload: string; closed: boolean; final: boolean };
+type Claim = {
+	start: number;
+	end: number;
+	payload: string;
+	closed: boolean;
+	final: boolean;
+	displayed?: readonly string[];
+};
 const HEADER =
 	/^(?:(?:因此|所以|故|综上(?:所述)?|由此可知|那么|thus|therefore)[，,、:：\s]*)?(?:(?:本题|此题|我(?:们)?)(?:会|的)?\s*)?(?:(?:(?:最终|最后|正确)?的?答案|正确的?选项|最终选择|最终正确的?选项|最终结论|最终输出|最终填写内容|结论|选择题(?=[:：]))|(?:final[ _]+)?(?:answer(?: selection)?|choice|decision)|correct\s+(?:answer|option)|故填|应填|填入)\s*(?:(?:应当|应该|应)?(?:是|为|有|选择|选(?!项))|is\b|[：:])\s*[:：]?\s*/iu;
 const SELECT =
@@ -83,7 +97,7 @@ function markerAt(
 					: `${title.trim().replace(/[:：]$/u, "")}：`
 				: _whole,
 		);
-	if (version === "v13") {
+	if (version !== "v12") {
 		// Only normalize a label at the start of a declaration. Keep the right-hand side byte-for-byte.
 		heading = heading.replace(/^参考答案(?=\s*[：:为是])/u, "答案");
 		if (kind === "fill_blank") {
@@ -92,6 +106,12 @@ function markerAt(
 				"$1答案",
 			);
 		}
+	}
+	if (version === "v14" && kind !== "fill_blank") {
+		heading = heading.replace(
+			/^(?:(?:最终|本题|我)?(?:所选(?:择)?的?|选择的)?选项的?字母|所选选项)(?=\s*[:：是为])/u,
+			"答案",
+		);
 	}
 	if (/^(?:最终|最后|正确)?(?:答案|结论)$/u.test(heading)) return { payload: "", final: /最终|最后/u.test(heading) };
 	const front = HEADER.exec(heading) ?? (kind === "fill_blank" ? null : SELECT.exec(heading));
@@ -136,6 +156,26 @@ function collectClaims(
 			continue;
 		}
 		const parsed = markerAt(raw, question.question_type, version);
+		if (version === "v14" && question.question_type === "fill_blank") {
+			const list =
+				/^(?:(?:所以|故|因此)[，,\s]*)?(?:最终|最后)?(?:[一二两三四五六七八九十\d]+个空|各空|答案)(?:分别|依次)(?:是|为)\s*[:：]?\s*(.+)$/u.exec(
+					raw.trim(),
+				);
+			const payload = list?.[1] ?? parsed?.payload;
+			const displayed = payload ? displayedBlankList(question, payload) : null;
+			if (displayed && payload) {
+				claims.push({
+					start: pending ?? originalStart,
+					end: offset + end,
+					payload,
+					displayed,
+					closed: true,
+					final: true,
+				});
+				pending = null;
+				continue;
+			}
+		}
 		if (!parsed && pending === null && !(revised && claims.length === 0 && originalStart === offset)) continue;
 		let payload = (parsed?.payload ?? raw.trim())
 			.split(EXPLANATION, 1)[0]
@@ -183,6 +223,7 @@ function collectClaims(
 }
 
 function literalClaim(q: BlindQuestion, claim: Claim): readonly string[] | null {
+	if (claim.displayed) return claim.displayed;
 	const raw = claim.payload.replace(/^选项\s*[:：]\s*/u, "");
 	if (!raw || /[?？]/u.test(raw) || ALTERNATIVE.test(raw)) return null;
 	if (raw.startsWith("[")) {
@@ -285,12 +326,12 @@ function analyzeDeclarations(
 	const visible = original.slice(visibleStart);
 	if (/<\/?think>/iu.test(visible) || (hidden && !visible.trim()))
 		return blocked("unclosed or empty visible thinking boundary");
-	const example = version === "v13" ? EXAMPLE_HEADING.exec(visible) : null;
+	const example = version !== "v12" ? EXAMPLE_HEADING.exec(visible) : null;
 	if (example)
 		return blocked("illustrative answer block", [
 			evidence(original, visibleStart + example.index, original.length, "v13_example_heading"),
 		]);
-	if (version === "v13" && !visible.trim() && EXAMPLE_HEADING.test(completion.reasoningContent ?? ""))
+	if (version !== "v12" && !visible.trim() && EXAMPLE_HEADING.test(completion.reasoningContent ?? ""))
 		return blocked("example in reasoning is not a submission");
 	const revisions = [...visible.matchAll(REVISE)].filter((match) => {
 		const follow = visible.slice(match.index + match[0].length);
@@ -459,7 +500,7 @@ function analyzeDeclarations(
 				bare.startsWith("[") ||
 				(question.question_type !== "fill_blank" && /^(?:\*\*)?[A-Z](?:[、,A-Z ]*[A-Z])?(?:\*\*)?$/u.test(bare));
 			if (!explicitOther) continue;
-			const other = literalClaim(question, { ...last, payload: bare });
+			const other = literalClaim(question, { ...last, displayed: undefined, payload: bare });
 			if (!other || JSON.stringify(other) !== JSON.stringify(prediction))
 				return blocked("trailing submission conflicts with declaration", items);
 		}
@@ -544,7 +585,13 @@ function analyzeDeclarations(
 		)
 			return { status: "conflict", detail: "other declarations disagree", evidence: [...items, ...old.evidence] };
 	}
-	const source = interrupted ? "v12_closed_interrupted" : revised ? "v12_corrected" : "v12_visible_declaration";
+	const source = interrupted
+		? "v12_closed_interrupted"
+		: revised
+			? "v12_corrected"
+			: last.displayed
+				? "v14_displayed_blank_list"
+				: "v12_visible_declaration";
 	return {
 		status: "valid",
 		source,
@@ -576,6 +623,15 @@ export function analyzeCompletionV13(
 	return analyzeDeclarations("v13", question, completion, gate);
 }
 
+/** Resolve marked option letters and explicitly grouped blanks, keeping previous seals on their own grammar. */
+export function analyzeCompletionV14(
+	question: BlindQuestion,
+	completion: ParsedCompletion,
+	gate?: CompletionGate,
+): RecoveryOutcomeV8 {
+	return analyzeDeclarations("v14", question, completion, gate);
+}
+
 /** Use the same collector when validating the persisted B request and making the live decision. */
 export function collectorFor(protocol: Pick<TextProtocol, "recovery_version">): typeof analyzeCompletionV12 {
 	switch (protocol.recovery_version) {
@@ -587,6 +643,8 @@ export function collectorFor(protocol: Pick<TextProtocol, "recovery_version">): 
 			return analyzeCompletionV12;
 		case RECOVERY_VERSION_V13:
 			return analyzeCompletionV13;
+		case RECOVERY_VERSION_V14:
+			return analyzeCompletionV14;
 		default:
 			throw new Error("Unknown streaming recovery version");
 	}
