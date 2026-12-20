@@ -4,6 +4,17 @@ EduBench runs Gaokao single-choice and multiple-choice questions through at most
 
 [中文用户手册](docs/user-guide.md) · [Agent 执行与验证指南](docs/agent-guide.md)
 
+## Final text-only blind evaluation
+
+Follow the [team runbook](../../../qwen35-eval-kit/AGENT_DELIVERY_README.md) from the root of the repository or standalone kit. The launcher runs a managed llama.cpp server or connects to an external deployment, pins the deployment identity and passes `--no-shuffle` to `text-run`. New text runs use `text-collect-v2`, `text-free-v3`, `text-recover-v15` and `--phase-b-mode active`. Use a separate run ID for each thinking mode.
+
+- `text-run` accepts a seven-field blind input and persists request intents, raw stream frames, decisions and terminal states. It never takes an answer key.
+- `seal-run` checks the completed run, including recorded evidence for recovered answers. Keep its receipt outside the run.
+- `score` is offline. It applies `fill-width-trim-v1` with math equivalence disabled, exports Predictions and an audit, and retains the five anomaly categories.
+- `compare-predictions` verifies both audits and reports the common valid sample and missing counts.
+
+Use the historical [v1 contract](docs/text-blind-evaluation.md) only with explicit `--collection-protocol text-collect-v1`. The commands below apply to the separate legacy mathematics benchmark.
+
 ## Prepare a dataset and model
 
 From the Pi checkout root, use Node 22.19 or newer. Install dependencies and hydrate provider data if the checkout is new.
