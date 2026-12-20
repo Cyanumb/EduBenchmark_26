@@ -75,6 +75,7 @@ export function isAllowedPiPath(relPath) {
 export function isAllowedKitPath(relPath) {
 	if (!relPath.startsWith("qwen35-eval-kit/") || relPath === "qwen35-eval-kit/") return false;
 	if (FORBIDDEN_PATH_PATTERN.test(relPath)) return false;
+	if (!/^qwen35-eval-kit\/(?:[A-Za-z0-9_.-]+\.md|scripts\/[a-z0-9-]+\.mjs|configs\/qwen35_family_presets\.json)$/u.test(relPath)) return false;
 	const base = relPath.split("/").at(-1) ?? "";
 	if (base.length === 0 || base === ".DS_Store" || base === "Thumbs.db") return false;
 	if (base.endsWith(".tmp") || base.endsWith(".bak") || base.endsWith(".swp")) return false;
@@ -127,11 +128,22 @@ function run(command, args, options = {}) {
 }
 
 function git(repo, args, options = {}) {
-	return run(
-		"git",
-		["-c", "core.longpaths=true", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "core.safecrlf=false", "-C", repo, ...args],
-		options,
-	);
+	return run("git", ["-c", "core.longpaths=true", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "core.safecrlf=false", "-C", repo, ...args], options);
+}
+
+// GNU tar preserves numeric owners when unpacked as root. A developer UID in .git would then
+// make Git reject the kit on a GPU host. Do not export macOS ACLs, AppleDouble or provenance.
+function archiveOptions() {
+	const version = run("tar", ["--version"], { allowFailure: true }).stdout ?? "";
+	if (version.includes("GNU tar")) return ["--owner=0", "--group=0", "--numeric-owner"];
+	if (/bsdtar|libarchive/iu.test(version)) {
+		return [
+			"--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root",
+			"--no-xattrs", "--no-acls", "--no-fflags",
+			...(process.platform === "darwin" ? ["--no-mac-metadata"] : []),
+		];
+	}
+	return [];
 }
 
 function parseArgs(argv) {
@@ -212,7 +224,7 @@ async function main() {
 	}
 	const outDir = values.get("out-dir") ? resolve(values.get("out-dir")) : DEFAULT_OUT_DIR;
 	const name = values.get("name") ?? `edubench-qwen35-eval-kit-${head.slice(0, 12)}`;
-	if (!/^[A-Za-z0-9._-]+$/u.test(name)) throw new Error("--name may only contain letters, digits, dot, underscore and dash");
+	if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(name)) throw new Error("--name may only contain letters, digits, dot, underscore and dash");
 	const dryRun = flags.has("dry-run");
 	const keepStage = flags.has("keep-stage");
 	const stageParent = mkdtempSync(join(tmpdir(), "edubench-qwen35-kit-"));
@@ -255,13 +267,9 @@ async function main() {
 		writeFileSync(join(bundleRoot, "README.md"), readmeBytes);
 
 		// Version metadata is read from the staged frozen framework sources.
-		const promptsModule = await import(
-			pathToFileURL(join(bundleRoot, "pi-1.6.0", "packages", "edubench", "src", "text-eval", "prompts.ts")).href
-		);
-		const promptsV2Module = await import(
-			pathToFileURL(join(bundleRoot, "pi-1.6.0", "packages", "edubench", "src", "text-eval", "prompts-v2.ts")).href
-		);
-		const fingerprint = promptsModule.promptFingerprint();
+		const promptsModule = await import(pathToFileURL(join(bundleRoot, "pi-1.6.0", "packages", "edubench", "src", "text-eval", "prompts.ts")).href);
+		const promptsV2Module = await import(pathToFileURL(join(bundleRoot, "pi-1.6.0", "packages", "edubench", "src", "text-eval", "prompts-v2.ts")).href);
+		const fingerprint = promptsV2Module.promptFingerprintV2();
 		const presets = JSON.parse(readFileSync(join(bundleRoot, "qwen35-eval-kit", "configs", "qwen35_family_presets.json"), "utf8"));
 
 		// Create a minimal local single-commit git snapshot at the kit root. Formal test runs bind this
@@ -276,7 +284,7 @@ async function main() {
 		git(bundleRoot, ["config", "core.safecrlf", "false"]);
 		git(bundleRoot, ["config", "core.logAllRefUpdates", "false"]);
 		git(bundleRoot, ["config", "commit.gpgsign", "false"]);
-		git(bundleRoot, ["add", "-A"]);
+		git(bundleRoot, ["add", "--", "README.md", ...selected]);
 		git(bundleRoot, ["commit", "-q", "-m", `edubench qwen35 eval kit snapshot (source ${head.slice(0, 12)})`], {
 			env: {
 				...process.env,
@@ -321,16 +329,21 @@ async function main() {
 				readme: "qwen35-eval-kit/AGENT_DELIVERY_README.md",
 				root_readme_mirror: "README.md",
 				presets: "qwen35-eval-kit/configs/qwen35_family_presets.json",
-				scripts: kitFiles
-					.filter((relPath) => relPath.startsWith("qwen35-eval-kit/scripts/"))
-					.map((relPath) => relPath),
+				scripts: kitFiles.filter((relPath) => relPath.startsWith("qwen35-eval-kit/scripts/")).map((relPath) => relPath),
 				pi_root: "pi-1.6.0",
 			},
 			versions: {
 				protocol_version: promptsModule.PREDICTIONS_PROTOCOL_VERSION,
-				run_protocol_version: promptsModule.RUN_PROTOCOL_VERSION,
-				prompt_version: promptsModule.PROMPT_VERSION,
-				recovery_version: promptsModule.RECOVERY_VERSION,
+				collection_protocol: promptsV2Module.COLLECTION_PROTOCOL_V2,
+				run_protocol_version: promptsV2Module.RUN_PROTOCOL_VERSION_V2,
+				prompt_version: promptsV2Module.PROMPT_VERSION_V2,
+				recovery_version: promptsV2Module.RECOVERY_VERSION_V2,
+				phase_b_default_mode: presets.frozen_reference.v2_default.phase_b_default_mode,
+				v1_legacy: {
+					run_protocol_version: promptsModule.RUN_PROTOCOL_VERSION,
+					prompt_version: promptsModule.PROMPT_VERSION,
+					recovery_version: promptsModule.RECOVERY_VERSION,
+				},
 				prompt_sha256: fingerprint.promptSha256,
 				tool_schema_sha256: fingerprint.toolSchemaSha256,
 				v2: {
@@ -375,7 +388,9 @@ async function main() {
 
 		// Syntax checks and synthetic selftest inside the isolated staging directory.
 		const scriptDir = join(bundleRoot, "qwen35-eval-kit", "scripts");
-		for (const entry of readdirSync(scriptDir).filter((file) => file.endsWith(".mjs")).sort()) {
+		for (const entry of readdirSync(scriptDir)
+			.filter((file) => file.endsWith(".mjs"))
+			.sort()) {
 			const check = run(process.execPath, ["--check", join(scriptDir, entry)], { allowFailure: true });
 			if (check.status !== 0) throw new Error(`syntax check failed for staged script ${entry}:\n${check.stderr}`);
 		}
@@ -414,7 +429,13 @@ async function main() {
 		if (existsSync(tarPath) && !flags.has("force")) {
 			throw new Error(`output exists: ${tarPath} (pass --force to overwrite)`);
 		}
-		run("tar", ["-czf", tarPath, "-C", stageParent, name]);
+		run("tar", [...archiveOptions(), "-czf", tarPath, "-C", stageParent, name], {
+			env: { ...process.env, COPYFILE_DISABLE: "1" },
+		});
+		const entries = run("tar", ["-tzf", tarPath]).stdout.split(/\r?\n/u).filter(Boolean);
+		if (!entries.includes(name + "/.git/HEAD") || entries.some((entry) => /(?:^|\/)\._/u.test(entry))) {
+			throw new Error("Archive is missing its Git snapshot or contains AppleDouble files");
+		}
 		const tarSha = hashFileSync(tarPath);
 		const sidecarPath = `${tarPath}.sha256`;
 		writeFileSync(sidecarPath, `${tarSha}  ${basename(tarPath)}\n`, "utf8");
