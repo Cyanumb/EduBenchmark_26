@@ -3,12 +3,7 @@
 import { thinkingFields } from "./inference.ts";
 import { canonicalJson, sha256Hex } from "./normalization.ts";
 import type { PhaseBCandidate } from "./recovery-v8.ts";
-import {
-	RECOVERY_VERSION_V20,
-	TRANSCRIPTION_RULE,
-	TRANSCRIPTION_RULE_V19,
-	TRANSCRIPTION_RULE_V20,
-} from "./recovery-v12.ts";
+import { payloadVersion, RECOVERY_VERSION_V21 } from "./recovery-v12.ts";
 import type {
 	Backend,
 	BlindQuestion,
@@ -26,7 +21,7 @@ import type {
 export const COLLECTION_PROTOCOL_V2 = "text-collect-v2";
 export const RUN_PROTOCOL_VERSION_V2 = "text-run-v3";
 export const PROMPT_VERSION_V2 = "text-free-v3";
-export const RECOVERY_VERSION_V2 = RECOVERY_VERSION_V20;
+export const RECOVERY_VERSION_V2 = RECOVERY_VERSION_V21;
 export const EVENT_VERSION_V2 = "text-stream-v1";
 export const PHASE_B_DEFAULT_MAX_TOKENS = 64;
 export const PHASE_B_MAX_TOKENS_CAP = 64;
@@ -180,11 +175,7 @@ export function buildPhaseBEvidenceExcerpt(input: {
 	const source = input.candidate.channel === "content" ? input.phaseA.content : (input.phaseA.reasoningContent ?? "");
 	const start = Math.max(0, Math.min(input.candidate.span.start, source.length));
 	const end = Math.max(start, Math.min(input.candidate.span.end, source.length));
-	if (
-		input.candidate.rule === TRANSCRIPTION_RULE ||
-		input.candidate.rule === TRANSCRIPTION_RULE_V19 ||
-		input.candidate.rule === TRANSCRIPTION_RULE_V20
-	) {
+	if (payloadVersion(input.candidate.rule)) {
 		const line = source.slice(0, start).split("\n").length;
 		return {
 			channel: input.candidate.channel,

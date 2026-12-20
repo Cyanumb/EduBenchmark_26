@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 import { buildPhaseBMessages } from "../src/text-eval/prompts-v2.ts";
 import { parsePhaseBSubmission, phaseBCandidateOf } from "../src/text-eval/recovery-v8.ts";
 import {
-	analyzeCompletionV20 as analyze,
+	analyzeCompletionV21 as analyze,
 	analyzeCompletionV15,
 	collectorFor,
 	verifyTranscription,
@@ -832,6 +832,209 @@ describe("headings are not proof that the next number is an answer", () => {
 	});
 });
 
+describe("nested and compound declarations share a complete answer boundary", () => {
+	for (const head of [
+		"结论：我选 ",
+		"**结论**：正确答案是 ",
+		"结论：我认为是 ",
+		"最后结论：我选择 ",
+		"最终答案选项为 ",
+		"我的答案选项是 ",
+		"选择的字母为 ",
+		"所选的选项是 ",
+		"最终答案字母为 ",
+		"选择的选项是 ",
+		"最终选择的选项为 ",
+		"结论：应选 ",
+		"答案：正确选项是 ",
+		"最终结论：本题选择 ",
+		"**最终结果**：",
+		"最终结果：正确答案为 ",
+		"最终答案：选项为 ",
+		"结论：最终选择的字母是 ",
+		"The correct option letter is ",
+		"Conclusion: I select ",
+		"Final answer: my choice is ",
+		"The final answer choice is ",
+		"Conclusion: ",
+		"我的答案如下：",
+		"结论如下：",
+		"答复：",
+	]) {
+		test(head, () => {
+			for (const [q, value, keys] of [
+				[single, "**D**", ["D"]],
+				[multiple, "A、D", ["A", "D"]],
+			] as const) {
+				const text = `${head + value}。`;
+				for (const content of [text, `答案：B。更正：${text}`]) {
+					const res = analyze(q, parsedCompletion({ content }));
+					expect(res, content).toMatchObject({ status: "valid", prediction: keys });
+					expect(res.evidence.some((e) => e.span && content.slice(e.span.start, e.span.end).includes("D"))).toBe(
+						true,
+					);
+				}
+				for (const sep of ["。", "\n", "；", "，"]) {
+					for (const content of [
+						`答案：B${sep}${text}`,
+						`${head + value + sep}答案：B。`,
+						`答案：A。更正：我选B${sep}${text}`,
+					]) {
+						const r = analyze(q, parsedCompletion({ content }));
+						expect(r.status, content).not.toBe("valid");
+						expect(phaseBCandidateOf(r), content).toBeNull();
+					}
+				}
+			}
+		});
+	}
+	for (const [q, content] of [
+		[single, "答案：A。结论：我选B或C。"],
+		[single, "结论：我选 D。这个选择不对。"],
+		[single, "举例，结论：正确答案是 C。"],
+		[single, "如果成立，最后结论：我选 A。"],
+		[single, "正确答案选项为 Z。"],
+		[single, "结论：最后我选择 B 吗？"],
+		[single, "最后结论：我选择不回答。"],
+		[single, "最终结果：选项 A 和 B。"],
+		[single, "答案：A。最终答案字母为 D 或 B。"],
+		[multiple, "结论：选项 A 正确。"],
+		[multiple, "结论：我选 A、C 和。"],
+		[multiple, "结论：我选 A、C。答案选项为 B、C。"],
+		[fill, "### 最终结果\n我猜是5"],
+		[fill, "### 最终结果\n$9$ 和 $10$"],
+		[fill, "### 最终结果\n此处只有一个空"],
+		[fill, "### 最终结果\n选择 10 的原因是它更大"],
+		[fill, "### 最终结果\n我选择B不选A"],
+		[fill, "### 最终结果\n$p$ 的值可以是 **9** （注：其他值也可）"],
+		[fill, "最终结果：12。结论：最后我填13。"],
+		[fill, "答案：5。最终结果：6。"],
+		[fill, "最终结果：\n1. 先讨论方法。\n2. 再继续。"],
+		[fill, "最终结果：需要重新计算。"],
+	] as const) {
+		test(content, () => {
+			const r = analyze(q, parsedCompletion({ content }));
+			expect(r.status).not.toBe("valid");
+			expect(phaseBCandidateOf(r)).toBeNull();
+		});
+	}
+	for (const [q, content, keys] of [
+		[fill, "### 最终结果\n**-9.50**", ["-9.50"]],
+		[fill, "最终结果：\\boxed{13}", ["13"]],
+		[fill, "结论：最后我填写 -16。", ["-16"]],
+		[fill, "**最终结果**\n无解", ["无解"]],
+		[fill, "Final result: $9.8$", ["9.8"]],
+		[single, "结论：正确答案是 D。更正：结论：我选 C。", ["C"]],
+		[multiple, "结论：正确答案是 A、C。最终选择的选项为 C、A。", ["A", "C"]],
+	] as const)
+		test(content, () =>
+			expect(analyze(q, parsedCompletion({ content }))).toMatchObject({ status: "valid", prediction: keys }),
+		);
+	test("all is never used to construct an answer set", () => {
+		const prior = "Final decision: Select all.";
+		for (const content of [prior, `${prior}\n答案：A、C。`, `${prior}\n答案：A、C。最后答案：ABCD。`]) {
+			const r = analyze(multiple, parsedCompletion({ content }));
+			expect(r.status, content).not.toBe("valid");
+			expect(phaseBCandidateOf(r)).toBeNull();
+		}
+		const content = `${prior}\n答案：D、B、A、C。`;
+		expect(analyze(multiple, parsedCompletion({ content }))).toMatchObject({
+			status: "valid",
+			prediction: ["A", "B", "C", "D"],
+		});
+	});
+	test("a labeled order instruction cannot provide an independent fill", () => {
+		const prefix = "**最终结果：**\n根据题目要求，按空位顺序（这里指最终答案）填入数值。";
+		expect(analyze(fill, parsedCompletion({ content: prefix })).status).not.toBe("valid");
+		expect(analyze(fill, parsedCompletion({ content: `${prefix}\n答案：56。` }))).toMatchObject({
+			status: "valid",
+			prediction: ["56"],
+		});
+	});
+	test("the prior seal verifier retains its original behavior", () => {
+		const phaseA = parsedCompletion({ content: "**结论**：正确答案是 D。" });
+		const dOutcome = collectorFor({ recovery_version: "text-recover-v20" })(single, phaseA);
+		expect(phaseBCandidateOf(dOutcome)).not.toBeNull();
+		expect(
+			verifyTranscription({
+				question: single,
+				phaseA,
+				dOutcome,
+				submission: { kind: "prediction", prediction: ["D"] },
+			}).status,
+		).toBe("rejected");
+	});
+});
+
+describe("the final value guard also applies to older fallbacks", () => {
+	const noSubmission = [
+		"我拒绝回答",
+		"参考前面的结论",
+		"答案已经写在前面",
+		"已在上文给出",
+		"前面已经给出",
+		"前面写过了",
+		"待计算",
+		"未解出",
+		"未知",
+		"见上文",
+		"见上",
+		"如下",
+		"暂时略过",
+		"请看解析",
+		"填一个数",
+		"两个答案都可以",
+		"我猜是5",
+		"如果填3",
+		"可能为12",
+		"$31$ 与 $52$",
+		"10（注：假设这样）",
+		"13 和 14",
+		"See above",
+		"N/A",
+		"unavailable",
+		"TBD",
+	];
+	for (const prefix of ["最终答案：", "### 最终结果\n", "**最终结论**\n", "Final Answer:\n", "答："]) {
+		test(prefix, () => {
+			for (const body of noSubmission) {
+				const content = prefix + body;
+				const d = analyze(fill, parsedCompletion({ content }));
+				expect(d.status, content).not.toBe("valid");
+				expect(phaseBCandidateOf(d), content).toBeNull();
+			}
+			for (const value of ["-1.00", "无解", "不存在", "0", "1/2"]) {
+				const content = prefix + value;
+				expect(analyze(fill, parsedCompletion({ content })), content).toMatchObject({
+					status: "valid",
+					prediction: [value],
+				});
+			}
+		});
+	}
+	test("a candidate cannot promote a conflicting or hypothetical nested choice", () => {
+		for (const suffix of ["结论：我选（B）。", "答复：正确答案是【C】。", "最终选择的字母为（A）和（B）。"]) {
+			const q = suffix.includes("和") ? multiple : single;
+			const phaseA = parsedCompletion({ content: suffix });
+			const dOutcome = analyze(q, phaseA);
+			expect(phaseBCandidateOf(dOutcome)).not.toBeNull();
+			const prediction = suffix.includes("和") ? ["A", "B"] : suffix.includes("C") ? ["C"] : ["B"];
+			for (const prefix of ["我选D。", "示例：", "假设换题，"]) {
+				const other = parsedCompletion({ content: prefix + suffix });
+				expect(analyze(q, other).status).not.toBe("valid");
+				expect(
+					verifyTranscription({
+						question: q,
+						phaseA: other,
+						dOutcome,
+						submission: { kind: "prediction", prediction },
+					}).status,
+				).toBe("rejected");
+			}
+		}
+	});
+});
+
 describe("transcription of an explicit, isolated conclusion", () => {
 	for (const [q, fragment, values] of [
 		[single, "我最终选择的是【D】。", ["D"]],
@@ -844,6 +1047,10 @@ describe("transcription of an explicit, isolated conclusion", () => {
 		[pair, "最后分别填入-3.00和+12。", ["-3.00", "+12"]],
 		[pair, "答案为 -3.00 和 +12（见上）。", ["-3.00", "+12"]],
 		[single, "我认为是 B（详见解析）。", ["B"]],
+		[single, "结论：我选【D】。", ["D"]],
+		[single, "最终答案选项为（B）。", ["B"]],
+		[multiple, "**结论**：正确答案是【B】与【C】。", ["B", "C"]],
+		[pair, "最终结果：最后填写 +1.50 和 9。", ["+1.50", "9"]],
 		[single, "我的最终答案是「B」。", ["B"]],
 		[single, "The correct answer is (B).", ["B"]],
 		[single, "我会选择 B 这一项。", ["B"]],
@@ -898,6 +1105,9 @@ describe("transcription of an explicit, isolated conclusion", () => {
 				["+6", "-17.00"],
 				["-17", "+6"],
 				["93", "56"],
+				...(q.question_type === "multiple_choice" ? [["B"]] : []),
+				["C", "D"],
+				["1.50", "9"],
 			])
 				expect(verify(fake).status).not.toBe("accepted");
 		});

@@ -6,6 +6,7 @@ import {
 	RECOVERY_VERSION_V18,
 	RECOVERY_VERSION_V19,
 	RECOVERY_VERSION_V20,
+	RECOVERY_VERSION_V21,
 } from "./recovery-v12.ts";
 import type {
 	CompletionRequestBody,
@@ -21,7 +22,8 @@ export function supportsServiceRecovery(protocol: Pick<TextProtocol, "recovery_v
 		protocol.recovery_version === RECOVERY_VERSION_V17 ||
 		protocol.recovery_version === RECOVERY_VERSION_V18 ||
 		protocol.recovery_version === RECOVERY_VERSION_V19 ||
-		protocol.recovery_version === RECOVERY_VERSION_V20
+		protocol.recovery_version === RECOVERY_VERSION_V20 ||
+		protocol.recovery_version === RECOVERY_VERSION_V21
 	);
 }
 
