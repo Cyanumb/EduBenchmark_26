@@ -18,7 +18,7 @@
       "protocol_version": "text-predictions-v1",
       "run_protocol_version": "text-run-v3",
       "prompt_version": "text-free-v3",
-      "recovery_version": "text-recover-v15",
+      "recovery_version": "text-recover-v21",
       "event_version": "text-stream-v1",
       "phase_b_default_mode": "active",
       "phase_b_allowed_modes": [
@@ -30,7 +30,7 @@
       "fill_rule": "fill-width-trim-v1",
       "math_mode": "off"
     },
-    "note": "New runs default to text-collect-v2 and use v15. Read historical v10/v11/v12/v13/v14 seals with their recorded protocol. Never mix versions within a run."
+    "note": "New runs default to text-collect-v2 and use v21. Read historical v10/v11/v12/v13/v14/v15/v16/v17/v18/v19/v20 seals with their recorded protocol. Never mix versions within a run."
   },
   "defaults": {
     "backend": {

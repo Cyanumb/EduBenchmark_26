@@ -20,7 +20,7 @@ import {
 	resolveFailureReason,
 	verifyRepairResponse,
 } from "./recovery.ts";
-import { runQuestionV2 } from "./run-v2.ts";
+import { type RunV2Options, runQuestionV2, ServiceGuard } from "./run-v2.ts";
 import type { RunStore } from "./storage.ts";
 import { StorageError } from "./storage.ts";
 import type {
@@ -44,26 +44,7 @@ function isUncertainTransientFailure(result: RequestResultEvent): boolean {
 	return /timed out|timeout|transport error|connection|socket|fetch failed|aborted|response read error/i.test(error);
 }
 
-export type RunBatchOptions = {
-	readonly baseUrl: string;
-	readonly apiKey: string | null;
-	readonly concurrency: number;
-	readonly onProgress?: (update: {
-		readonly completed: number;
-		readonly pending: number;
-		readonly questionId: string;
-	}) => void;
-	readonly onRequestStart?: (info: {
-		readonly questionId: string;
-		readonly attemptId: string;
-		readonly monoMs: number;
-	}) => void;
-	readonly onRequestFinished?: (info: {
-		readonly questionId: string;
-		readonly attemptId: string;
-		readonly monoMs: number;
-	}) => void;
-};
+export type RunBatchOptions = Omit<RunV2Options, "service">;
 
 export type RunBatchSummary = {
 	readonly planned: number;
@@ -623,7 +604,8 @@ export async function runQuestion(
 	return terminal;
 }
 
-export async function runTextBatch(store: RunStore, options: RunBatchOptions): Promise<RunBatchSummary> {
+export async function runTextBatch(store: RunStore, input: RunBatchOptions): Promise<RunBatchSummary> {
+	const options = { ...input, service: new ServiceGuard() };
 	const pending = store.blind.questions.filter((question) => !store.terminals.has(question.id));
 	const planned = store.blind.questions.length;
 	let cursor = 0;
@@ -636,11 +618,13 @@ export async function runTextBatch(store: RunStore, options: RunBatchOptions): P
 			const question = pending[index];
 			if (!question) return;
 			try {
-				await runQuestion(question, store, options);
+				if (isV2Protocol(store.protocol)) await runQuestionV2(question, store, options);
+				else await runQuestion(question, store, options);
 				completed++;
 				options.onProgress?.({ completed, pending: pending.length, questionId: question.id });
 			} catch (error) {
 				failedFlag = true;
+				options.service.stop(error);
 				failed = error;
 				throw error;
 			}

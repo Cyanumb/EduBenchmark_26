@@ -131,6 +131,21 @@ function git(repo, args, options = {}) {
 	return run("git", ["-c", "core.longpaths=true", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "core.safecrlf=false", "-C", repo, ...args], options);
 }
 
+// GNU tar preserves numeric owners when unpacked as root. A developer UID in .git would then
+// make Git reject the kit on a GPU host. Do not export macOS ACLs, AppleDouble or provenance.
+function archiveOptions() {
+	const version = run("tar", ["--version"], { allowFailure: true }).stdout ?? "";
+	if (version.includes("GNU tar")) return ["--owner=0", "--group=0", "--numeric-owner"];
+	if (/bsdtar|libarchive/iu.test(version)) {
+		return [
+			"--uid", "0", "--gid", "0", "--uname", "root", "--gname", "root",
+			"--no-xattrs", "--no-acls", "--no-fflags",
+			...(process.platform === "darwin" ? ["--no-mac-metadata"] : []),
+		];
+	}
+	return [];
+}
+
 function parseArgs(argv) {
 	const values = new Map();
 	const flags = new Set();
@@ -414,7 +429,13 @@ async function main() {
 		if (existsSync(tarPath) && !flags.has("force")) {
 			throw new Error(`output exists: ${tarPath} (pass --force to overwrite)`);
 		}
-		run("tar", ["-czf", tarPath, "-C", stageParent, name]);
+		run("tar", [...archiveOptions(), "-czf", tarPath, "-C", stageParent, name], {
+			env: { ...process.env, COPYFILE_DISABLE: "1" },
+		});
+		const entries = run("tar", ["-tzf", tarPath]).stdout.split(/\r?\n/u).filter(Boolean);
+		if (!entries.includes(name + "/.git/HEAD") || entries.some((entry) => /(?:^|\/)\._/u.test(entry))) {
+			throw new Error("Archive is missing its Git snapshot or contains AppleDouble files");
+		}
 		const tarSha = hashFileSync(tarPath);
 		const sidecarPath = `${tarPath}.sha256`;
 		writeFileSync(sidecarPath, `${tarSha}  ${basename(tarPath)}\n`, "utf8");

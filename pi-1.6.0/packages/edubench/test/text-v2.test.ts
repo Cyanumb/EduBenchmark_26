@@ -737,7 +737,7 @@ describe("text-recover-v9 fill revalidation and terminal independent value extra
 		);
 		expect(messages[0]?.content).not.toMatch(/JSON|FINAL_ANSWER|submit_answer|最后一行/);
 		expect(PROMPT_VERSION_V2).toBe("text-free-v3");
-		expect(RECOVERY_VERSION_V2).toBe("text-recover-v15");
+		expect(RECOVERY_VERSION_V2).toBe("text-recover-v21");
 	});
 });
 
@@ -1373,7 +1373,7 @@ describe("streaming SSE client and dual timeouts", () => {
 		expect(events.some((e) => e.kind === "token" && e.channel === "reasoning_content")).toBe(true);
 	});
 
-	test("llama timings count as terminal metadata when usage is absent; missing DONE marks partial unknown", async () => {
+	test("llama accounting is optional; a normal stop and EOF suffice, an unfinished EOF is partial", async () => {
 		const timingsServer = await startStreamingServer(({ res }) => {
 			res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
 			res.end(
@@ -1434,7 +1434,8 @@ describe("streaming SSE client and dual timeouts", () => {
 		});
 		expect(truncated.status).toBe("response");
 		if (truncated.status !== "response") throw new Error("expected response");
-		expect(truncated.partial).toBe(true);
+		expect(truncated.partial).toBe(false);
+		expect(truncated.meta.stop_reason).toBe("finish_eof");
 		expect(truncated.completion.finishReason).toBe("stop");
 		expect(truncated.meta.done_seen).toBe(false);
 		expect(truncated.meta.usage_present).toBe(false);
@@ -1630,7 +1631,7 @@ describe("text-run-v3 protocol isolation, runner, sealing and receipt", () => {
 			protocol_version: "text-predictions-v1",
 			run_protocol_version: "text-run-v3",
 			prompt_version: "text-free-v3",
-			recovery_version: "text-recover-v15",
+			recovery_version: "text-recover-v21",
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: true,
@@ -1993,7 +1994,7 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 		expect(fixture.store.events.some((e) => e.type === "recovery_decision" && e.stage === "R3")).toBe(false);
 	});
 
-	test("missing DONE retains partial provenance while a complete visible final array can be recovered", async () => {
+	test("a clean stop without DONE goes through normal recovery and retains EOF provenance", async () => {
 		const server = await startSseReplyServer({
 			reply: () => sseBody({ content: 'FINAL_ANSWER: ["B"]', includeDone: false }),
 		});
@@ -2008,17 +2009,17 @@ describe("v2 Phase A -> B -> V runner, disabled/truncated paths and partial time
 			outcome: "valid",
 			anomaly_reason: null,
 			prediction: ["B"],
-			source: "v12_closed_interrupted",
 			attempts_used: 1,
 			stage: "D",
 		});
 		expect(server.requests).toHaveLength(1);
 		const result = fixture.store.events.find((e): e is RequestResultEvent => e.type === "request_result");
-		expect(result?.partial).toBe(true);
+		expect(result?.partial).toBe(false);
+		expect(result?.stream_meta).toMatchObject({ done_seen: false, stop_reason: "finish_eof" });
 		const decision = fixture.store.events.find((e) => e.type === "recovery_decision" && e.stage === "D") as
 			| { detail?: { partial?: boolean; status?: string } }
 			| undefined;
-		expect(decision?.detail).toMatchObject({ partial: true, status: "valid" });
+		expect(decision?.detail).toMatchObject({ partial: false, status: "valid" });
 	});
 
 	test("shadow Phase B sends the transcription request but never changes the D anomaly terminal", async () => {
@@ -2479,7 +2480,7 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 		expect(protocol).toMatchObject({
 			run_protocol_version: "text-run-v3",
 			prompt_version: "text-free-v3",
-			recovery_version: "text-recover-v15",
+			recovery_version: "text-recover-v21",
 			collection_protocol: "text-collect-v2",
 			event_version: "text-stream-v1",
 			phase_b_enabled: false,
@@ -2626,7 +2627,7 @@ describe("v2 CLI flag wiring and E2 cross-protocol comparison", () => {
 			base_prompt_version: "text-prompt-v3",
 			target_prompt_version: "text-free-v3",
 			base_recovery_version: "text-recover-v7",
-			target_recovery_version: "text-recover-v15",
+			target_recovery_version: "text-recover-v21",
 			cross_protocol_identity: true,
 		});
 		expect(comparison.common_size).toBe(2);

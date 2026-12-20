@@ -17,6 +17,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import lockfile from "proper-lockfile";
 import { parseBlindDataset } from "./blind.ts";
+import { isStreamInterruption } from "./client.ts";
 import { sanitizeServerProps, serverPropsIdentitySha256, validateSanitizedServerPropsSummary } from "./config.ts";
 import { inferenceRuntime, thinkingObservation, validateInference } from "./inference.ts";
 import { sha256File } from "./model-identity.ts";
@@ -59,19 +60,18 @@ import {
 	phaseBModeOf,
 	promptFingerprintV2,
 	protocolPromptFieldsV2,
-	RECOVERY_VERSION_V2,
 	RUN_PROTOCOL_VERSION_V2,
 	typeLabelV2,
 } from "./prompts-v2.ts";
-import { parsePhaseBSubmission, phaseBCandidateOf, RECOVERY_VERSION_V10, RECOVERY_VERSION_V11 } from "./recovery-v8.ts";
+import { parsePhaseBSubmission, phaseBCandidateOf } from "./recovery-v8.ts";
+import { collectorFor, streamingRecovery, verifyTranscription } from "./recovery-v12.ts";
 import {
-	collectorFor,
-	RECOVERY_VERSION_V12,
-	RECOVERY_VERSION_V13,
-	RECOVERY_VERSION_V14,
-	verifyTranscription,
-} from "./recovery-v12.ts";
-import { contextRefusal, outputBudget, retryPlan } from "./request-policy.ts";
+	contextRefusal,
+	outputBudget,
+	providerRejection,
+	retryPlan,
+	supportsServiceRecovery,
+} from "./request-policy.ts";
 import {
 	ANOMALY_REASONS,
 	type AnomalyReason,
@@ -290,6 +290,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 		throw new StorageError("Unsupported run_protocol_version");
 	}
 	const protocolIsV2 = value.run_protocol_version === RUN_PROTOCOL_VERSION_V2;
+	const recovery = protocolIsV2 ? streamingRecovery(value.recovery_version) : undefined;
 	if (protocolIsV2) {
 		for (const key of [
 			"collection_protocol",
@@ -332,14 +333,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 		if (value.prompt_sha256 !== currentV2.promptSha256 || value.tool_schema_sha256 !== currentV2.toolSchemaSha256) {
 			throw new StorageError("Saved prompt or tool schema fingerprint does not match this build");
 		}
-		if (
-			value.recovery_version !== RECOVERY_VERSION_V2 &&
-			value.recovery_version !== RECOVERY_VERSION_V12 &&
-			value.recovery_version !== RECOVERY_VERSION_V13 &&
-			value.recovery_version !== RECOVERY_VERSION_V14 &&
-			value.recovery_version !== RECOVERY_VERSION_V10 &&
-			value.recovery_version !== RECOVERY_VERSION_V11
-		) {
+		if (!recovery) {
 			throw new StorageError("Unsupported recovery_version");
 		}
 		if (value.collection_protocol !== COLLECTION_PROTOCOL_V2)
@@ -441,12 +435,7 @@ export function validateProtocol(value: unknown): TextProtocol {
 		throw new StorageError("Invalid protocol_hash");
 	}
 	const protocol = value as unknown as TextProtocol;
-	if (
-		protocol.recovery_version === RECOVERY_VERSION_V2 ||
-		protocol.recovery_version === RECOVERY_VERSION_V14 ||
-		protocol.recovery_version === RECOVERY_VERSION_V13 ||
-		protocol.recovery_version === RECOVERY_VERSION_V12
-	) {
+	if (recovery?.inference) {
 		if (protocol.inference?.backend === "openai-compatible" && (decoding.top_k !== 0 || decoding.min_p !== 0))
 			throw new StorageError("Portable OpenAI protocol cannot claim top_k or min_p controls");
 		if (protocol.timeout_ms > 2147483647 || protocol.retry_backoff_ms > 2147483647)
@@ -1222,9 +1211,6 @@ function validateV2IntentRequest(
 		if (phaseBModeOf(protocol) === "off") {
 			throw new StorageError("v2 B request is forbidden when phase_b_mode is off");
 		}
-		if (event.phase !== "b_submit") {
-			throw new StorageError("v2 B request must use phase b_submit (t_retry disabled)");
-		}
 		const aResult = (priorEvents ?? []).find(
 			(candidate): candidate is Extract<RunEvent, { type: "request_result" }> =>
 				candidate.type === "request_result" &&
@@ -1363,6 +1349,7 @@ function verifyRecoveredTerminal(
 		protocol.phase_b_mode === "active" &&
 		b?.response &&
 		!b.partial &&
+		!(isPlainObject(b.stream_meta) && Number(b.stream_meta.protocol_errors ?? 0)) &&
 		!b.response.toolCalls.length &&
 		thinkingObservation(b.response) === "no_visible_reasoning" &&
 		terminal.source === "v2_phase_b_verified" &&
@@ -1416,8 +1403,8 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 			if (event.base_phase === "b_submit" && counts.a_solve === 0) {
 				throw new StorageError("v2 b_submit requires a prior a_solve attempt");
 			}
-			if (event.base_phase === "b_submit" && counts.b_submit > 0) {
-				throw new StorageError("v2 allows at most one b_submit attempt per question");
+			if (event.base_phase === "b_submit" && counts.b_submit > 0 && event.phase !== "t_retry") {
+				throw new StorageError("v2 allows at most one independent b_submit attempt per question");
 			}
 			if (event.base_phase === "b_submit") {
 				const priorEvents = validator.activeByQuestion.get(event.question_id) ?? [];
@@ -1452,6 +1439,9 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 			throw new StorageError("Non-retry request phase must equal base_phase and have retry_of null");
 		}
 		validateIntentRequest(event, protocol, question, validator.activeByQuestion.get(event.question_id));
+		// A validated retry links to the prior non-answer and resolves its pending fatal state.
+		// The rejected attempt remains in the event log and still consumes one physical request.
+		if (isV2Protocol(protocol) && event.phase === "t_retry") meta.fatalError = false;
 		meta.intentCount++;
 		meta.openIntentCount++;
 		meta.lastAttemptId = event.attempt_id;
@@ -1507,7 +1497,8 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 			const rawResponse = response.raw ?? null;
 			validator.rawResponsesHash.update(`${canonicalJson(rawResponse)}\n`);
 		} else if (event.status === "fatal_error") {
-			if (!isV2Protocol(protocol) || !contextRefusal(event.http_status, event.raw_text)) meta.fatalError = true;
+			if (!isV2Protocol(protocol) || !contextRefusal(event.http_status, event.raw_text, protocol))
+				meta.fatalError = true;
 		}
 		meta.resultCount++;
 		meta.openIntentCount--;
@@ -1534,6 +1525,25 @@ function consumeEvent(validator: StreamingValidator, event: RunEvent, protocol: 
 		}
 		if (meta.resultCount !== meta.intentCount || meta.openIntentCount !== 0) {
 			throw new StorageError("Terminal reached while saved request intents lack results");
+		}
+		if (
+			meta.fatalError &&
+			supportsServiceRecovery(protocol) &&
+			event.terminal.outcome === "anomaly" &&
+			meta.intentCount === protocol.max_requests_per_question
+		) {
+			const last = validator.activeByQuestion.get(event.question_id)?.findLast((e) => e.type === "request_result");
+			const shadow =
+				last?.base_phase === "b_submit" &&
+				protocol.phase_b_mode === "shadow" &&
+				event.terminal.stage === "D" &&
+				event.terminal.source.endsWith("_shadow");
+			if (
+				last &&
+				providerRejection(last) &&
+				(shadow || event.terminal.source === "v2_provider_rejections_exhausted")
+			)
+				meta.fatalError = false;
 		}
 		if (event.terminal.outcome === "valid") {
 			if (meta.responseCount === 0) throw new StorageError("Valid terminal has no response result");
@@ -2221,20 +2231,21 @@ export async function readStreamRecords(runDir: string, attemptId: string): Prom
 			!isPlainObject(entry) ||
 			entry.attempt_id !== attemptId ||
 			!isPlainObject(entry.record) ||
-			!["sse_chunk", "token", "finish", "usage", "done"].includes(String(entry.record.kind))
+			!["sse_chunk", "token", "finish", "usage", "done", "interruption"].includes(String(entry.record.kind))
 		)
 			throw new StorageError("Invalid stream record or attempt id");
 		const event = entry.record;
 		if (
 			done ||
+			(event.kind === "interruption" && !isStreamInterruption(event.reason)) ||
 			(event.kind === "sse_chunk" && typeof event.text !== "string") ||
 			(event.kind === "finish" && typeof event.finish_reason !== "string") ||
 			(event.kind === "token" &&
 				(typeof event.delta !== "string" ||
 					!["content", "reasoning_content", "tool_calls"].includes(String(event.channel))))
 		)
-			throw new StorageError("Invalid stream payload or event after DONE");
-		if (event.kind === "done") done = true;
+			throw new StorageError("Invalid stream payload or event after stream termination");
+		if (event.kind === "done" || event.kind === "interruption") done = true;
 		records.push(entry);
 	}
 	return records;

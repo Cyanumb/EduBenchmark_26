@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
-import { callCompletionStream } from "../src/text-eval/client.ts";
+import { callCompletionStream, replayStream, type StreamChunkEvent } from "../src/text-eval/client.ts";
 import { buildAPromptMessages, buildV2ARequestBody } from "../src/text-eval/prompts-v2.ts";
 import { singleQuestion } from "./text-fixtures.ts";
 
@@ -26,7 +26,16 @@ const done = "data: [DONE]\n\n";
 
 async function collect(
 	chunks: string[],
-	options: { queue?: number; first?: number; idle?: number; total?: number; wait?: number[]; headers?: number } = {},
+	options: {
+		queue?: number;
+		first?: number;
+		idle?: number;
+		total?: number;
+		wait?: number[];
+		headers?: number;
+		disconnect?: boolean;
+	} = {},
+	records: StreamChunkEvent[] = [],
 ) {
 	const server = createServer(async (_req, res) => {
 		if (options.headers) await delay(options.headers);
@@ -38,7 +47,10 @@ async function collect(
 			if (res.destroyed) return;
 			res.write(chunk);
 		}
-		res.end();
+		if (options.disconnect) {
+			await delay(40);
+			res.destroy();
+		} else res.end();
 	});
 	await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
 	const addr = server.address();
@@ -46,6 +58,7 @@ async function collect(
 	try {
 		return await callCompletionStream({
 			apiKey: null,
+			onChunk: (event) => records.push(event),
 			body,
 			baseUrl: `http://127.0.0.1:${addr.port}/v1`,
 			idleTimeoutMs: options.idle ?? 150,
@@ -59,6 +72,79 @@ async function collect(
 	}
 }
 describe("SSE integrity and deadlines", () => {
+	const replay = (records: StreamChunkEvent[]) =>
+		replayStream({ model: body.model, idleTimeoutMs: 150, totalTimeoutMs: 3000 }, records);
+	for (const [name, wire, partial, finish] of [
+		["final frame without trailing newline", frame("42", "stop").trimEnd(), false, "stop"],
+		["split CRLF stop", (frame("A") + frame("", "stop")).replaceAll("\n", "\r\n"), false, "stop"],
+		["terminal accounting only", `${frame("A", "stop")}data: {"choices":[],"usage":{}}\n\n`, false, "stop"],
+		["no finish or sentinel", frame("A"), true, "unknown"],
+		["no finish with sentinel", frame("A") + done, true, "unknown"],
+		["model limit is independent of clean EOF", frame("4", "length"), false, "length"],
+		["damaged tail", `${frame("42", "stop")}data: {"choices":`, true, "stop"],
+		["malformed delta", `${frame("A", "stop")}data: {"choices":[{"delta":4}]}\n\n`, true, "stop"],
+		["damaged text", frame("A\uFFFD", "stop"), true, "stop"],
+		["additional nonempty delta", frame("A", "stop") + frame("C"), true, "stop"],
+	] as const) {
+		test(`wire and replay agree: ${name}`, async () => {
+			const records: StreamChunkEvent[] = [];
+			const result = await collect([wire.slice(0, 19), wire.slice(19)], {}, records);
+			const expected = { partial, completion: { finishReason: finish } };
+			expect(result).toMatchObject(expected);
+			expect(replay(records)).toMatchObject({
+				...expected,
+				meta: {
+					done_seen: result.meta.done_seen,
+					stop_reason: result.meta.stop_reason,
+					protocol_errors: result.meta.protocol_errors,
+				},
+			});
+		});
+	}
+	test("timeout after a stop is not a clean EOF on the wire or on disk", async () => {
+		const records: StreamChunkEvent[] = [];
+		const result = await collect([frame("42", "stop"), done], { wait: [0, 500], idle: 100 }, records);
+		expect(result).toMatchObject({ status: "transient_error", partial: true, meta: { stop_reason: "idle_timeout" } });
+		expect(replay(records)).toMatchObject({ partial: true, meta: { stop_reason: "idle_timeout" } });
+	});
+	for (const wire of [frame("A", "stop"), 'data: {"choices":[{"delta":{"content":"答案：A。']) {
+		test(`socket loss and torn frames agree on replay ${wire.length}`, async () => {
+			const records: StreamChunkEvent[] = [];
+			const live = await collect([wire], { disconnect: true }, records);
+			expect(live.status).toBe("transient_error");
+			if (live.status !== "transient_error") throw new Error("expected socket loss");
+			expect(replay(records)).toMatchObject({
+				partial: live.partial,
+				completion: live.completion ? { content: live.completion.content } : null,
+				meta: { protocol_errors: live.meta.protocol_errors, stop_reason: "transport_error" },
+			});
+		});
+	}
+	test("never choose between competing message and delta channels", async () => {
+		const wire = 'data: {"choices":[{"delta":{"content":"A"},"message":{"content":"B"},"finish_reason":"stop"}]}\n\n';
+		const records: StreamChunkEvent[] = [];
+		const live = await collect([wire], {}, records);
+		expect(live).toMatchObject({ status: "transient_error", completion: null, meta: { protocol_errors: 1 } });
+		expect(replay(records)).toMatchObject({ completion: null, meta: { protocol_errors: 1 } });
+	});
+	test("legacy derived records alone still require both finish and done", () => {
+		const records: StreamChunkEvent[] = [
+			{ kind: "token", channel: "content", delta: "A", at_ms: 1, index: null },
+			{ kind: "finish", finish_reason: "stop", at_ms: 2 },
+		];
+		expect(replay(records)?.partial).toBe(true);
+		expect(replay([...records, { kind: "done", at_ms: 3 }])?.partial).toBe(false);
+	});
+	for (const content of ["A", "42", "最终答案：42"]) {
+		test(`normal EOF accepts stop without a sentinel ${content}`, async () => {
+			expect(await collect([frame(content, "stop")])).toMatchObject({
+				status: "response",
+				partial: false,
+				completion: { content, finishReason: "stop" },
+				meta: { done_seen: false, protocol_errors: 0 },
+			});
+		});
+	}
 	test("accounting is optional; no tokens are invented", async () => {
 		const result = await collect([frame("最终答案：B。", "stop"), done]);
 		expect(result).toMatchObject({

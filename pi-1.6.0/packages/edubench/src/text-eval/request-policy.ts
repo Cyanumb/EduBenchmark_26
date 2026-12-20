@@ -1,5 +1,13 @@
 /** Bound transport retries to non-answers. A local context refusal never changes the question or its seed. */
 import { isPlainObject } from "./normalization.ts";
+import {
+	RECOVERY_VERSION_V16,
+	RECOVERY_VERSION_V17,
+	RECOVERY_VERSION_V18,
+	RECOVERY_VERSION_V19,
+	RECOVERY_VERSION_V20,
+	RECOVERY_VERSION_V21,
+} from "./recovery-v12.ts";
 import type {
 	CompletionRequestBody,
 	ContextBudget,
@@ -7,6 +15,17 @@ import type {
 	RequestResultEvent,
 	TextProtocol,
 } from "./types.ts";
+
+export function supportsServiceRecovery(protocol: Pick<TextProtocol, "recovery_version">): boolean {
+	return (
+		protocol.recovery_version === RECOVERY_VERSION_V16 ||
+		protocol.recovery_version === RECOVERY_VERSION_V17 ||
+		protocol.recovery_version === RECOVERY_VERSION_V18 ||
+		protocol.recovery_version === RECOVERY_VERSION_V19 ||
+		protocol.recovery_version === RECOVERY_VERSION_V20 ||
+		protocol.recovery_version === RECOVERY_VERSION_V21
+	);
+}
 
 function rejectionBody(raw: string) {
 	try {
@@ -18,14 +37,30 @@ function rejectionBody(raw: string) {
 	return { message: raw };
 }
 
-export function contextRefusal(status: number | null, raw: string | undefined): boolean {
+export function contextRefusal(
+	status: number | null,
+	raw: string | undefined,
+	protocol?: Pick<TextProtocol, "recovery_version">,
+): boolean {
 	if (status === 413) return true;
 	if (!raw || ![400, 422, 500, 503].includes(status ?? 0)) return false;
 	const body = rejectionBody(raw);
-	const message = [body.type, body.code, body.message, body.detail]
+	const current = !protocol || supportsServiceRecovery(protocol);
+	const message = [body.type, body.code, body.message, body.detail, current ? body.error : null]
 		.filter((item) => typeof item === "string")
 		.join(" ");
-	return /(?:context[_ -](?:length|window|size)[_ -](?:exceeded|overflow|limit)|exceed(?:s|ed)?[ _-](?:the[ _-])?context[ _-]size|context[_ -]overflow|prompt[_ -]too[_ -]long|n_ctx.{0,32}(?:exceed|small|limit)|exceed(?:s|ed)? (?:the )?(?:available |maximum )?(?:context|n_ctx)|(?:maximum|max) context length|prompt (?:is )?too long|request (?:exceeds|is too large)|too many (?:input |prompt )?tokens|n_prompt_tokens.*n_ctx|(?:prompt|input).{0,40}(?:longer than |exceeds? |too large for ).{0,30}(?:context|tokens)|上下文.{0,8}(?:超限|过长|超过))/iu.test(
+	// Older retry links must validate with the same classifier that created them. A gateway throughput
+	// limit can also say "request exceeds ...", so new runs require affirmative input/context evidence.
+	if (!current && /request (?:exceeds|is too large)/iu.test(message)) return true;
+	if (
+		current &&
+		/(?:^|[ _-])(?:rate[_ -]?limit|quota|throughput|overload|concurrency|tokens? per (?:minute|second))|限流/iu.test(
+			message,
+		) &&
+		!/context[_ -](?:length|window|size)[_ -](?:exceeded|overflow)|prompt[_ -]too[_ -]long/iu.test(message)
+	)
+		return false;
+	return /(?:context[_ -](?:length|window|size)[_ -](?:exceeded|overflow|limit)|exceed(?:s|ed)?[ _-](?:the[ _-])?context[ _-]size|context[_ -]overflow|prompt[_ -]too[_ -]long|n_ctx.{0,32}(?:exceed|small|limit)|exceed(?:s|ed)? (?:the )?(?:available |maximum )?(?:context|n_ctx)|(?:maximum|max) context length|prompt (?:is )?too long|too many (?:input |prompt )?tokens|n_prompt_tokens.*n_ctx|(?:prompt|input).{0,40}(?:longer than |exceeds? |too large for ).{0,30}(?:context|tokens)|上下文.{0,8}(?:超限|过长|超过))/iu.test(
 		message,
 	);
 }
@@ -112,6 +147,18 @@ export type RetryPlan = {
 	readonly waitMs: number;
 };
 
+/** Only a recorded HTTP rejection can be retried after a fatal error. Never retry a failed disk write. */
+export function providerRejection(result: RequestResultEvent): boolean {
+	return (
+		result.status === "fatal_error" &&
+		result.http_status !== null &&
+		result.http_status >= 300 &&
+		result.http_status < 600 &&
+		!result.response &&
+		(!isPlainObject(result.stream_meta) || result.stream_meta.stop_reason !== "persistence_error")
+	);
+}
+
 /** No retry of a response, including partial answers, knowledge errors or model abstentions. */
 export function retryPlan(
 	protocol: TextProtocol,
@@ -120,13 +167,16 @@ export function retryPlan(
 ): RetryPlan | null {
 	if (
 		!protocol.inference ||
-		previous.base_phase !== "a_solve" ||
+		(previous.base_phase !== "a_solve" && previous.base_phase !== "b_submit") ||
+		(!supportsServiceRecovery(protocol) && (previous.base_phase === "b_submit" || result.status === "fatal_error")) ||
 		previous.attempt_no >= protocol.max_requests_per_question ||
 		result.status === "response" ||
-		result.status === "fatal_error"
+		result.response !== undefined ||
+		(result.status === "fatal_error" && !providerRejection(result))
 	)
 		return null;
-	if (contextRefusal(result.http_status, result.raw_text)) {
+	if (contextRefusal(result.http_status, result.raw_text, protocol)) {
+		if (previous.base_phase === "b_submit") return null;
 		const budget = budgetFromError(result.raw_text ?? "", protocol);
 		if (!budget || outputBudget(previous.request.max_tokens, budget) >= previous.request.max_tokens) return null;
 		return { previous, budget, waitMs: 0 };

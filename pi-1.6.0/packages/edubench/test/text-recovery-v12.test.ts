@@ -5,6 +5,12 @@ import {
 	analyzeCompletionV13,
 	analyzeCompletionV14,
 	analyzeCompletionV15,
+	analyzeCompletionV16,
+	analyzeCompletionV17,
+	analyzeCompletionV18,
+	analyzeCompletionV19,
+	analyzeCompletionV20,
+	analyzeCompletionV21,
 } from "../src/text-eval/recovery-v12.ts";
 import type { BlindQuestion } from "../src/text-eval/types.ts";
 import { fillQuestion, multipleQuestion, parsedCompletion, singleQuestion, toolCall } from "./text-fixtures.ts";
@@ -124,6 +130,12 @@ describe("blind recovery v12", () => {
 			analyzeCompletionV13,
 			analyzeCompletionV14,
 			analyzeCompletionV15,
+			analyzeCompletionV16,
+			analyzeCompletionV17,
+			analyzeCompletionV18,
+			analyzeCompletionV19,
+			analyzeCompletionV20,
+			analyzeCompletionV21,
 		]) {
 			let missed = 0,
 				wrong = 0,

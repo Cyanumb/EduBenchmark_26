@@ -164,7 +164,7 @@ Common options:
   --warmup                  Run synthetic streaming probes before a dev run (excluded from client timing)
   --threads <n>             llama-server --threads (default 16; frozen 4090 D setting)
   --collection-protocol <text-collect-v1|text-collect-v2>
-                            Default text-collect-v2, streaming and text-recover-v15. Select legacy v1 explicitly.
+                            Default text-collect-v2, streaming and text-recover-v21. Select legacy v1 explicitly.
   --phase-b-mode <mode>     active (default), shadow or off. Only verified transcription can change a result.
   --queue-timeout-ms <n>    Wait for HTTP headers, including transport and possible queueing
   --first-token-timeout-ms <n> Wait for first content or reasoning after headers

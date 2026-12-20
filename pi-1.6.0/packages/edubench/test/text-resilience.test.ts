@@ -6,6 +6,7 @@ import { parseBlindDataset } from "../src/text-eval/blind.ts";
 import { sha256Hex } from "../src/text-eval/normalization.ts";
 import { deriveSeed, requestSha256 } from "../src/text-eval/prompts.ts";
 import { buildV2RequestForValidation } from "../src/text-eval/prompts-v2.ts";
+import { contextRefusal, retryPlan } from "../src/text-eval/request-policy.ts";
 import { runTextBatch } from "../src/text-eval/run.ts";
 import { buildProtocol, createTextRun, RunStore, sealTextRun, verifyTextRunSeal } from "../src/text-eval/storage.ts";
 import {
@@ -28,7 +29,12 @@ const reply = (text: string, finish = "stop"): MockReply => ({
 	headers: { "content-type": "text/event-stream" },
 });
 
-async function fixture(handler: (request: MockHttpRequest) => MockReply, questions = [singleQuestion("q")]) {
+async function fixture(
+	handler: (request: MockHttpRequest) => MockReply,
+	questions = [singleQuestion("q")],
+	concurrency = 1,
+	mode: "active" | "shadow" = "active",
+) {
 	const server = await startMockServer(handler);
 	cleanup.push(server.close);
 	const root = await mkdtemp(join(tmpdir(), "edu-reliability-"));
@@ -52,19 +58,19 @@ async function fixture(handler: (request: MockHttpRequest) => MockReply, questio
 			max_tokens: 512,
 			seed_mode: "sha256-id-v1",
 		},
-		concurrency: 1,
+		concurrency,
 		backendBuild: null,
 		baseUrl: server.baseUrl,
 		retryBackoffMs: 0,
 		timeoutMs: 3000,
 		idleTimeoutMs: 500,
 		collectionProtocol: "text-collect-v2",
-		phaseBMode: "active",
+		phaseBMode: mode,
 		codeCommit: null,
 	});
 	const runDir = await createTextRun({ outputRoot: root, protocol, blind });
 	const store = await RunStore.open(runDir, { repairTail: true });
-	const options = { baseUrl: server.baseUrl, apiKey: null, concurrency: 1 };
+	const options = { baseUrl: server.baseUrl, apiKey: null, concurrency };
 	const resume = async () => {
 		const reopened = await RunStore.open(runDir, { repairTail: true });
 		await runTextBatch(reopened, options);
@@ -97,6 +103,179 @@ async function fixture(handler: (request: MockHttpRequest) => MockReply, questio
 }
 
 describe("single-question failures, retry and crash recovery", () => {
+	for (const status of [401, 403, 400, 429, 502, 503]) {
+		test(`pause mid-batch and resume after HTTP ${status}`, async () => {
+			let healthy = false;
+			const questions = Array.from({ length: 10 }, (_, index) => singleQuestion(`item${index}`));
+			const f = await fixture(
+				({ index }) => (index === 0 || healthy ? reply("D") : { status, body: { error: "service" } }),
+				questions,
+			);
+			await expect(runTextBatch(f.store, f.options)).rejects.toThrow(/paused/i);
+			expect(f.store.terminals.size).toBe(1);
+			expect(f.server.requests.length).toBeLessThanOrEqual(3);
+			await expect(sealTextRun(f.runDir)).rejects.toThrow(/incomplete/);
+			const path = join(f.runDir, "events.jsonl");
+			const prefix = await readFile(path, "utf8");
+			expect(prefix).toContain('"action":"service_paused"');
+			healthy = true;
+			const resumed = await f.resume();
+			expect((await readFile(path, "utf8")).startsWith(prefix)).toBe(true);
+			expect(resumed.events.some((e) => e.type === "request_intent" && e.phase === "t_retry" && e.retry_of)).toBe(
+				true,
+			);
+			expect(resumed.terminals.size).toBe(questions.length);
+			expect([...resumed.terminals.values()].every((t) => t.outcome === "valid")).toBe(true);
+			expect(f.server.requests.filter((req) => req.body.seed === deriveSeed("item0"))).toHaveLength(1);
+			const calls = f.server.requests.length;
+			await f.resume();
+			expect(f.server.requests).toHaveLength(calls);
+			await f.seal();
+		});
+	}
+	test("stop dispatch across workers, drain successful inflight work, and resume only unfinished questions", async () => {
+		const questions = Array.from({ length: 100 }, (_, i) => singleQuestion(`parallel${i}`));
+		let outage = true;
+		const f = await fixture(
+			({ index }) => {
+				if (!outage) return reply("A");
+				if (index === 0) return { ...reply("B"), delayMs: 100 };
+				return { status: 503, headers: { "Retry-After": "1" }, body: { error: "busy" } };
+			},
+			questions,
+			4,
+		);
+		await expect(runTextBatch(f.store, f.options)).rejects.toThrow(/paused/i);
+		expect(f.server.requests).toHaveLength(4);
+		expect([...f.store.terminals.values()]).toMatchObject([{ prediction: ["B"] }]);
+		const seed = f.server.requests[0].body.seed;
+		outage = false;
+		const resumed = await f.resume();
+		expect(resumed.terminals.size).toBe(questions.length);
+		expect(f.server.requests.filter((req) => req.body.seed === seed)).toHaveLength(1);
+		expect(f.server.requests).toHaveLength(questions.length + 3);
+		await f.seal();
+	}, 10_000);
+	for (const status of [401, 503])
+		test(`a paused B submission resumes only its constrained transcription ${status}`, async () => {
+			let outage = true;
+			const f = await fixture(
+				({ body }) => {
+					if (!body.response_format) return reply("最终两个空分别是 30 和 42。");
+					return outage ? { status } : reply('{"status":"answered","answers":["30","42"]}');
+				},
+				[fillQuestion("pair", { question: "填 ____，再填 ____。" })],
+			);
+			await expect(runTextBatch(f.store, f.options)).rejects.toThrow(/paused/i);
+			expect(f.store.terminals.size).toBe(0);
+			expect(f.server.requests).toHaveLength(2);
+			outage = false;
+			const resumed = await f.resume();
+			expect(f.server.requests).toHaveLength(3);
+			expect(f.server.requests[1].rawBody).toBe(f.server.requests[2].rawBody);
+			expect(resumed.terminals.get("pair")).toMatchObject({
+				stage: "V",
+				prediction: ["30", "42"],
+				attempts_used: 3,
+			});
+			await f.seal();
+		});
+	test("an exhausted shadow B preserves the D decision and seals without re-solving", async () => {
+		const f = await fixture(
+			({ body }) => (body.response_format ? { status: 401 } : reply("最终两个空分别是 30 和 42。")),
+			[fillQuestion("pair", { question: "填 ____，再填 ____。" })],
+			1,
+			"shadow",
+		);
+		await expect(runTextBatch(f.store, f.options)).rejects.toThrow(/paused/i);
+		await expect(f.resume()).rejects.toThrow(/paused/i);
+		const resumed = await f.resume();
+		expect(resumed.terminals.get("pair")).toMatchObject({
+			outcome: "anomaly",
+			stage: "D",
+			attempts_used: 3,
+			source: "v2_d_needs_reformat_shadow",
+		});
+		expect(f.server.requests.filter((r) => !r.body.response_format)).toHaveLength(1);
+		await f.seal();
+	});
+	test("a gateway limit is not a question-specific context refusal", async () => {
+		const message = "Request exceeds the server's current throughput limit. Please retry later.";
+		const f = await fixture(
+			() => ({ status: 503, body: { error: { message } } }),
+			[singleQuestion("1"), singleQuestion("2")],
+		);
+		await expect(runTextBatch(f.store, f.options)).rejects.toThrow(/paused/i);
+		expect(f.server.requests).toHaveLength(2);
+		expect(f.store.terminals.size).toBe(0);
+	});
+	test("honor explicit context counts on 5xx and preserve the pre-v16 replay policy", async () => {
+		const f = await fixture(({ index }) =>
+			index === 0
+				? {
+						status: 500,
+						body: {
+							error: {
+								message: "Cannot generate requested tokens: context length exceeded",
+								n_ctx: 1024,
+								n_prompt_tokens: 633,
+							},
+						},
+					}
+				: reply("A"),
+		);
+		await runTextBatch(f.store, f.options);
+		expect(f.server.requests[1].body.max_tokens).toBe(391);
+		await f.seal();
+		const previous = f.store.events.find((e) => e.type === "request_intent");
+		const result = f.store.events.find((e) => e.type === "request_result");
+		if (!previous || !result) throw new Error("missing attempt");
+		const old = { ...f.store.protocol, recovery_version: "text-recover-v15" as const };
+		expect(retryPlan(old, previous, result)?.budget?.prompt_tokens).toBe(633);
+		const ambiguous = JSON.stringify({
+			error: { message: "request exceeds limit", n_ctx: 1024, n_prompt_tokens: 633 },
+		});
+		expect(retryPlan(old, previous, { ...result, raw_text: ambiguous })?.budget?.prompt_tokens).toBe(633);
+		expect(contextRefusal(503, ambiguous)).toBe(false);
+		expect(contextRefusal(503, '{"error":{"code":"context_length_exceeded","message":"slot capacity"}}')).toBe(true);
+	});
+	test("an abstention, wrong answer, and length limit are not service outages", async () => {
+		const responses = [reply("我不知道。"), reply("A"), reply("推理未完成", "length"), reply("D")];
+		const f = await fixture(
+			({ index }) => responses[index],
+			responses.map((_, i) => singleQuestion(`q${i}`)),
+		);
+		expect(await runTextBatch(f.store, f.options)).toMatchObject({ completed: 4, valid: 2, anomalies: 2 });
+		expect(f.server.requests).toHaveLength(4);
+		await f.seal();
+	});
+	test("repeated partial streams stop the batch and are never independently generated again", async () => {
+		let outage = true;
+		const f = await fixture(
+			() => (outage ? { rawBody: frame("推理中") } : reply("A")),
+			Array.from({ length: 6 }, (_, i) => singleQuestion(`broken${i}`)),
+		);
+		await expect(runTextBatch(f.store, f.options)).rejects.toThrow(/paused/i);
+		expect(f.server.requests).toHaveLength(2);
+		outage = false;
+		const resumed = await f.resume();
+		expect(f.server.requests).toHaveLength(6);
+		expect([...resumed.terminals.values()].filter((t) => t.outcome === "anomaly")).toHaveLength(2);
+		await f.seal();
+	});
+	for (const content of ["A", "42", "最终答案：42"]) {
+		test(`replay a complete stop without a sentinel ${content}`, async () => {
+			const question = content === "A" ? singleQuestion("q") : fillQuestion("q");
+			const f = await fixture(() => reply("D"), [question]);
+			const id = f.start().attempt_id;
+			f.store.appendStreamRecord(id, { kind: "sse_chunk", text: frame(content, "stop"), at_ms: 11 });
+			await f.store.flush();
+			const resumed = await f.resume();
+			expect(resumed.terminals.get("q")?.prediction).toEqual([content === "A" ? "A" : "42"]);
+			expect(f.server.requests).toHaveLength(0);
+			await f.seal();
+		});
+	}
 	test("context overflow does not terminate the batch or poison resume", async () => {
 		const f = await fixture(
 			({ index }) =>
@@ -144,25 +323,47 @@ describe("single-question failures, retry and crash recovery", () => {
 			await f.seal();
 		});
 	}
-	test("resume consumes saved transient failures exactly once and keeps the three-request cap", async () => {
-		const f = await fixture(() => ({ status: 503, body: "unavailable" }));
+	for (const status of [401, 503])
+		test(`repeated resumes count every saved HTTP failure against the cap ${status}`, async () => {
+			const f = await fixture(() => ({ status, body: "unavailable" }));
+			const intent = f.start();
+			f.store.appendResult({
+				question_id: "q",
+				attempt_id: intent.attempt_id,
+				phase: intent.phase,
+				base_phase: intent.base_phase,
+				status: status === 401 ? "fatal_error" : "http_error",
+				http_status: status,
+				duration_ms: 4,
+				collection_stage: "A",
+				recovery_kind: "none",
+			});
+			await expect(f.resume()).rejects.toThrow(/paused/i);
+			await expect(f.resume()).rejects.toThrow(/paused/i);
+			const resumed = await f.resume();
+			expect(resumed.terminals.get("q")).toMatchObject({ anomaly_reason: "request_failed", attempts_used: 3 });
+			await f.resume();
+			expect(f.server.requests).toHaveLength(2);
+			await f.seal();
+		});
+	test("a storage failure with no trustworthy wire cannot be treated as a rejected HTTP request", async () => {
+		const f = await fixture(() => reply("D"));
 		const intent = f.start();
 		f.store.appendResult({
 			question_id: "q",
 			attempt_id: intent.attempt_id,
 			phase: intent.phase,
 			base_phase: intent.base_phase,
-			status: "http_error",
-			http_status: 503,
+			status: "fatal_error",
+			http_status: 200,
 			duration_ms: 4,
+			stream_meta: { stop_reason: "persistence_error" },
 			collection_stage: "A",
 			recovery_kind: "none",
 		});
-		const resumed = await f.resume();
-		expect(resumed.terminals.get("q")).toMatchObject({ anomaly_reason: "request_failed", attempts_used: 3 });
-		await f.resume();
-		expect(f.server.requests).toHaveLength(2);
-		await f.seal();
+		await expect(f.resume()).rejects.toThrow(/fatal|persistence/i);
+		expect(f.server.requests).toHaveLength(0);
+		await expect(sealTextRun(f.runDir)).rejects.toThrow(/incomplete/);
 	});
 	test("auth and incompatible request shape still fail fast", async () => {
 		for (const status of [401, 403, 400]) {
@@ -221,6 +422,23 @@ describe("single-question failures, retry and crash recovery", () => {
 		await bad.store.flush();
 		await appendFile(join(bad.runDir, "streams", `${badId}.jsonl`), "broken\n");
 		await expect(bad.resume()).rejects.toThrow(/stream/i);
+	});
+	test("a damaged first frame followed by socket loss is not an empty intent and is not rerolled", async () => {
+		const f = await fixture(() => reply("D"));
+		const id = f.start().attempt_id;
+		const text = 'data: {"choices":[{"delta":{"content":"答案：A。';
+		f.store.appendStreamRecord(id, { kind: "sse_chunk", text, at_ms: 1 });
+		f.store.appendStreamRecord(id, { kind: "interruption", reason: "transport_error", at_ms: 5 });
+		await f.store.flush();
+		const resumed = await f.resume();
+		expect(f.server.requests).toHaveLength(0);
+		expect(resumed.terminals.get("q")).toMatchObject({ outcome: "anomaly", attempts_used: 1 });
+		expect(resumed.events.find((e) => e.type === "request_result")).toMatchObject({
+			status: "bad_response",
+			raw_text: text,
+			stream_meta: { protocol_errors: 1, stop_reason: "transport_error" },
+		});
+		await f.seal();
 	});
 	test("simultaneous event and index edits cannot promote a different answer at seal time", async () => {
 		const f = await fixture(() => reply("最终答案：D。"));
