@@ -39,4 +39,6 @@ EduBenchmark v21，Thinking Off、No Shuffle，官方 Q4_K_M GGUF。正式题库
 - 41 次总超时都有部分响应。将原请求按封存的 GGUF 聊天模板渲染，再用官方 SenseNova Tokenizer 重建输入。按照请求起止时间对齐唯一的后端取消任务，用槽释放时的 Token 数减去估算输入，再加上最后采样但还未回填槽的 1 个 Token，估算输出。用 9,962 条有实测的正式请求验证了槽计数关系。原生 Tokenizer 在 10,144 / 10,166 条实测请求上复现了输入长度，其余 22 条有差异，最大绝对差为 11 个 Token。超时输入和输出因此都标为估算。 [官方 Tokenizer](https://huggingface.co/sensenova/SenseNova-Loop-9B/blob/ca05fa026b14e19a897afaa0c38d07809e84aabb/tokenizer.json)
 - 覆盖所有正式和独立补测请求，包括错答、弃答、超时和次轮补测。合计涵盖实测与估算，输入和输出可核算覆盖为 **100%**。合成预检、盲 Dev、热身和离线恢复未计入题库推理开销。统计复核新增推理请求为 0。
 
+补充报告提供逐题输出长度分布、触顶与超时、作答状态及各轮补测成本。 [生成行为分析](sensenova-loop-9b-off-v21-generation-behavior.md) · [结构化生成行为统计](sensenova-loop-9b-off-v21-generation-behavior.json)
+
 [机器可读 Token 统计](sensenova-loop-9b-off-v21-token-efficiency.json) · [公开文件 SHA-256](sensenova-loop-9b-off-v21.sha256)
