@@ -1,0 +1,342 @@
+{
+  "schema": "edubenchmark-public-evaluation-summary-v1",
+  "model": {
+    "id": "SenseNova-Loop-9B",
+    "weights_repository": "sensenova/SenseNova-Loop-9B-GGUF",
+    "weights_revision": "921744a",
+    "weights_filename": "SenseNova-Loop-9B-Q4_K_M.gguf",
+    "quantization": "Q4_K_M",
+    "weights_sha256": "e3b64397ee6f0280004e7c7842df6a49135bdd1497c8bf13b1cf8aaa35fd7e80"
+  },
+  "dataset": {
+    "split": "test",
+    "questions": 10000,
+    "shuffle": false,
+    "thinking": "off",
+    "thinking_control": "enable_thinking=false",
+    "blind_sha256": "72548a0cfd958e35fed726436468e273ac6e8103f9da7f42f577550dca43b5d7",
+    "question_id_order_sha256": "954ee0536c6c00a1a67dba5af3177db6b46a50741342cd3e3d8b8e21ea81b618"
+  },
+  "deployment": {
+    "gpu": "NVIDIA GeForce RTX 4090 D",
+    "gpu_total_mib": 24564,
+    "gpu_driver": "595.71.05",
+    "gpu_peak_mib": 15598,
+    "gpu_mean_util_percent": 54.57869822485207,
+    "cuda": "12.8",
+    "backend": "llama.cpp",
+    "backend_build": "b1-2683845",
+    "backend_commit": "2683845da0871e81a689fd8609a2c0458f5b5777",
+    "chat_template_sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
+    "backend_props_sha256": "95ba63ccd8411fc45842fd61f30a51be3cb0e978b751753a1ac0334fd2cc7b94",
+    "parallel": 16,
+    "concurrency": 8,
+    "ctx_per_slot": 16384,
+    "max_tokens": 12288,
+    "kv_cache": "q8_0",
+    "flash_attention": true,
+    "batch_size": 512,
+    "ubatch_size": 128,
+    "temperature": 0,
+    "top_p": 1,
+    "top_k": 0,
+    "min_p": 0,
+    "presence_penalty": 0,
+    "request_total_timeout_ms": 900000,
+    "token_idle_timeout_ms": 15000,
+    "pilot": [
+      {
+        "concurrency": 1,
+        "expected": 18,
+        "valid": 12,
+        "effective_qps": 0.06714229512210512,
+        "truncated": 0,
+        "request_failures": 0
+      },
+      {
+        "concurrency": 4,
+        "expected": 18,
+        "valid": 9,
+        "effective_qps": 0.03631200163819116,
+        "truncated": 0,
+        "request_failures": 0
+      },
+      {
+        "concurrency": 8,
+        "expected": 18,
+        "valid": 11,
+        "effective_qps": 0.0949926735147937,
+        "truncated": 0,
+        "request_failures": 0
+      },
+      {
+        "concurrency": 16,
+        "expected": 18,
+        "valid": 9,
+        "effective_qps": 0.024666891293749844,
+        "truncated": 1,
+        "request_failures": 0
+      }
+    ]
+  },
+  "original_v21": {
+    "run_id": "sensenova-loop-9b-4090d-off-test-v21-20261220",
+    "collection_protocol": "text-collect-v2",
+    "recovery_version": "text-recover-v21",
+    "phase_b_mode": "active",
+    "source_commit": "aba797b7b6c1b3f913c40d83c862fd9f32557390",
+    "delivery_snapshot": "05aff2256fa5beb42d1618451b4e63f3aceb9c12",
+    "evaluator_package_sha256": "04660b186af20cb5903012f43dc1edd74bc06bea5eb0f9911418c5170ae6f10c",
+    "sealed_terminal_count": 10000,
+    "seal_sha256": "1aeb2d828630257dbd38dbd3b7031b4128f73c83a7afdf93a8f9173b9613741b",
+    "receipt_sha256": "65879e3b0575b90bfb4c1bc217a9d0eb471bcd114dd1bafe06bf20413a50ae5f",
+    "run_archive_sha256": "09c979c50e80364d2458ac7b026ec8ea20270d7308b24db66f58cf6ce0535088",
+    "score": {
+      "expected": 10000,
+      "valid": 8518,
+      "correct": 7615,
+      "accuracy": 0.8939891993425687,
+      "attempted": 10000,
+      "incorrect": 903,
+      "anomalies": 1482,
+      "coverage": 0.8518,
+      "anomaly_rate": 0.1482,
+      "anomaly_by_reason": {
+        "missing_prediction": 5,
+        "not_attempted": 0,
+        "request_failed": 44,
+        "parse_error": 1426,
+        "invalid_format": 7
+      },
+      "macro_by_type": 0.6579565885406455,
+      "correct_over_all": 0.7615,
+      "by_type": {
+        "single_choice": {
+          "expected": 9587,
+          "valid": 8342,
+          "correct": 7521,
+          "accuracy": 0.9015823543514745,
+          "attempted": 9587,
+          "incorrect": 821,
+          "anomalies": 1245,
+          "coverage": 0.8701366433712319,
+          "anomaly_rate": 0.12986335662876813,
+          "anomaly_by_reason": {
+            "missing_prediction": 3,
+            "not_attempted": 0,
+            "request_failed": 40,
+            "parse_error": 1195,
+            "invalid_format": 7
+          }
+        },
+        "fill_blank": {
+          "expected": 266,
+          "valid": 59,
+          "correct": 32,
+          "accuracy": 0.5423728813559322,
+          "attempted": 266,
+          "incorrect": 27,
+          "anomalies": 207,
+          "coverage": 0.22180451127819548,
+          "anomaly_rate": 0.7781954887218046,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 1,
+            "parse_error": 206,
+            "invalid_format": 0
+          }
+        },
+        "multiple_choice": {
+          "expected": 147,
+          "valid": 117,
+          "correct": 62,
+          "accuracy": 0.5299145299145299,
+          "attempted": 147,
+          "incorrect": 55,
+          "anomalies": 30,
+          "coverage": 0.7959183673469388,
+          "anomaly_rate": 0.20408163265306123,
+          "anomaly_by_reason": {
+            "missing_prediction": 2,
+            "not_attempted": 0,
+            "request_failed": 3,
+            "parse_error": 25,
+            "invalid_format": 0
+          }
+        }
+      }
+    },
+    "efficiency": {
+      "first_request_to_last_terminal_seconds": 51023.307,
+      "effective_qps": 0.1669433147482973,
+      "terminal_qps": 0.1959888644614901,
+      "physical_request_qps": 0.19604766112082855,
+      "request_p95_seconds": 90.093,
+      "physical_requests": 10003,
+      "generation_truncations": 19,
+      "service_pauses": 1,
+      "resumes": 1
+    }
+  },
+  "supplemental_merge": {
+    "id": "sensenova-loop-9b-4090d-off-test-v21-20261220-supplement-01",
+    "kind": "post_seal_supplemental_overlay",
+    "preserved_original_valid": 8518,
+    "original_anomalies_reviewed": 1482,
+    "recovered_from_original": 1305,
+    "accepted_independent_supplemental_responses": 157,
+    "independent_questions_attempted": 177,
+    "physical_requests": 204,
+    "second_pass_questions": 27,
+    "acceptance_new_inference_requests": 0,
+    "remaining_anomalies": 20,
+    "remaining_reason_after_supplement": "model_explicitly_abstained_twice",
+    "score": {
+      "expected": 10000,
+      "valid": 9980,
+      "correct": 8755,
+      "accuracy": 0.877254509018036,
+      "attempted": 10000,
+      "incorrect": 1225,
+      "anomalies": 20,
+      "coverage": 0.998,
+      "anomaly_rate": 0.002,
+      "anomaly_by_reason": {
+        "missing_prediction": 0,
+        "not_attempted": 0,
+        "request_failed": 6,
+        "parse_error": 14,
+        "invalid_format": 0
+      },
+      "macro_by_type": 0.5821474986874374,
+      "correct_over_all": 0.8755,
+      "by_type": {
+        "single_choice": {
+          "expected": 9587,
+          "valid": 9567,
+          "correct": 8585,
+          "accuracy": 0.8973554928399707,
+          "attempted": 9587,
+          "incorrect": 982,
+          "anomalies": 20,
+          "coverage": 0.9979138416605821,
+          "anomaly_rate": 0.002086158339417962,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 6,
+            "parse_error": 14,
+            "invalid_format": 0
+          }
+        },
+        "fill_blank": {
+          "expected": 266,
+          "valid": 266,
+          "correct": 101,
+          "accuracy": 0.37969924812030076,
+          "attempted": 266,
+          "incorrect": 165,
+          "anomalies": 0,
+          "coverage": 1.0,
+          "anomaly_rate": 0.0,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 0,
+            "invalid_format": 0
+          }
+        },
+        "multiple_choice": {
+          "expected": 147,
+          "valid": 147,
+          "correct": 69,
+          "accuracy": 0.46938775510204084,
+          "attempted": 147,
+          "incorrect": 78,
+          "anomalies": 0,
+          "coverage": 1.0,
+          "anomaly_rate": 0.0,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 0,
+            "invalid_format": 0
+          }
+        }
+      }
+    },
+    "scoring_version": "fill-width-trim-v1",
+    "scoring_config_sha256": "bad348d3bb15d2301bf65744fdf48311cbd66eebec471c6aede667327f6755e0",
+    "supplemental_archive_sha256": "e9f7ed0dad406b314d54f56fdea04f55c4ac22e3cd9bd38d80a800581bbcde27",
+    "supplement_receipt_sha256": "695989f07f4fee4289de677dfb05504c4a82d549731b97145e93e341a48bca61",
+    "final_scored_predictions_sha256": "219362471d75f3141f0ebbc8683484862fb2df261026aeba43851efd3928073d",
+    "recovery_by_type": {
+      "single_choice": {
+        "original_anomalies": 1245,
+        "original_response_recovery": 1100,
+        "supplemental_retest": 125,
+        "unresolved": 20
+      },
+      "fill_blank": {
+        "original_anomalies": 207,
+        "original_response_recovery": 183,
+        "supplemental_retest": 24,
+        "unresolved": 0
+      },
+      "multiple_choice": {
+        "original_anomalies": 30,
+        "original_response_recovery": 22,
+        "supplemental_retest": 8,
+        "unresolved": 0
+      }
+    },
+    "efficiency": {
+      "concurrency": 8,
+      "seconds": 738.5958948329999,
+      "effective_qps": 0.2125654923055028,
+      "pilot": [
+        {
+          "concurrency": 8,
+          "valid": 22,
+          "valid_per_second": 0.5316634953634761,
+          "p95_ms": 25977,
+          "request_failures": 0,
+          "expected": 24
+        },
+        {
+          "concurrency": 16,
+          "valid": 22,
+          "valid_per_second": 0.5315873690279616,
+          "p95_ms": 39875,
+          "request_failures": 0,
+          "expected": 24
+        },
+        {
+          "concurrency": 4,
+          "valid": 22,
+          "valid_per_second": 0.21046326172935645,
+          "p95_ms": 35788,
+          "request_failures": 0,
+          "expected": 24
+        }
+      ]
+    }
+  },
+  "acceptance": {
+    "all_10000_ids_and_original_order_match": true,
+    "untouched_original_prediction_and_score_rows": 8518,
+    "original_seal_verified": true,
+    "supplemental_request_streams_verified": 204,
+    "original_archive_regular_files_verified": 10051,
+    "supplemental_archive_evidence_files_verified": 855,
+    "original_response_evidence_verified": 1305,
+    "supplemental_success_source_verified": 157,
+    "explicit_abstentions_replayed": 20,
+    "documents_regraded_independently": 2,
+    "row_scores_and_loss_reasons_regraded": 20000,
+    "all_summary_fields_match": true
+  }
+}
