@@ -1,0 +1,95 @@
+{
+  "schema_version": "edubenchmark-token-efficiency-v1",
+  "model": "Granite-4.1-8B Q4_K_M",
+  "backend_build": "b11669",
+  "scope": {
+    "thinking": "off",
+    "shuffle": false,
+    "unique_questions": 10000,
+    "original_and_supplement_physical_requests_only": true,
+    "setup_probes_included": false
+  },
+  "methodology": {
+    "output": "client-side stream_meta.token_events (SSE delta count)",
+    "input": "not accounted (no valid usage object in archived responses)",
+    "usage_object_present": false,
+    "estimation": "layered extrapolation over normal-answer and anomaly-recovery request paths; all three scope totals and coverages are estimated, not full-run measurements",
+    "average_per_question_denominator": "10000 original questions (initial and total); 132 retested questions (supplement)",
+    "cost_per_correct_denominator": "correct answers within the scope, with all output tokens in the numerator",
+    "anomaly_subset_measured_source": "evidence/anomalies_v2_dump.jsonl.gz (controlled delivery)"
+  },
+  "data_quality": {
+    "full_event_log_archived": false,
+    "usage_present_true": 0,
+    "anomaly_subset_real_requests": 261,
+    "anomaly_subset_requests_with_token_events": 236,
+    "anomaly_subset_token_events": 940312,
+    "anomaly_subset_coverage": 0.9042,
+    "anomaly_subset_stop_requests": 157,
+    "anomaly_subset_stop_tokens": 94859,
+    "anomaly_subset_length_requests": 79,
+    "anomaly_subset_length_tokens": 845453,
+    "anomaly_subset_missing_requests": 25,
+    "anomaly_subset_missing_chars": 26205,
+    "anomaly_subset_imputed_tokens": 16546,
+    "anomaly_subset_total_with_imputation": 956858,
+    "tokens_per_char_stop_ratio": 0.631387,
+    "generation_truncations_in_published_metrics": 79
+  },
+  "totals": {
+    "requests": 10140,
+    "output_tokens": 4499956,
+    "output_tokens_estimated": true,
+    "average_output_tokens_per_original_question": 450.00,
+    "merged_correct_answers": 6601,
+    "end_to_end_output_tokens_per_correct_answer": 681.71,
+    "token_events_runtime_coverage": 0.9963,
+    "token_events_runtime_coverage_estimated": true,
+    "coverage_estimate_interval": [0.9284, 0.9973],
+    "stage_sum_difference_tokens": 1
+  },
+  "by_stage": [
+    {
+      "key": "initial",
+      "run_id": "granite-41-8b-off-v3-full-test10k-02",
+      "seal_sha256": "a7a1a1bcce9edd6b03c171a667ec073b3eb51ffb3663442126c820dcccbc35f4",
+      "receipt_sha256": "62e5253ca37a1abd0752f67dc9122f5fd33d5400cbbb5f5002e42f04f0355b58",
+      "questions": 10000,
+      "requests": 10007,
+      "output_tokens": 4266451,
+      "output_tokens_estimated": true,
+      "average_output_tokens_per_question": 426.65,
+      "correct_answers": 6520,
+      "output_tokens_per_correct_answer": 654.36,
+      "token_events_runtime_coverage": 0.9965,
+      "token_events_runtime_coverage_estimated": true,
+      "coverage_estimate_interval": [0.9285, 0.9975]
+    },
+    {
+      "key": "supplement",
+      "run_id": "granite-41-8b-off-v3-retest-01",
+      "seal_sha256": "5f3364a56c72637c7e90233252c7733de2172f97628727ec678c51ca119689a9",
+      "receipt_sha256": "f3fa6cc0f27320a3be7c39ba1d236f90fa6ca9a5f69b6bfbff243a3cefcaf2dd",
+      "split": "dev",
+      "retested_questions": 132,
+      "requests": 133,
+      "accepted_valid": 107,
+      "output_tokens": 233506,
+      "output_tokens_estimated": true,
+      "average_output_tokens_per_question": 1768.98,
+      "correct_answers": 42,
+      "output_tokens_per_correct_answer": 5559.67,
+      "token_events_runtime_coverage": 0.9805,
+      "token_events_runtime_coverage_estimated": true,
+      "coverage_estimate_interval": [0.9243, 0.9813]
+    }
+  ],
+  "published_results_preserved": {
+    "original_valid": 9746,
+    "merged_valid": 9972,
+    "merged_correct": 6601,
+    "remaining_anomalies": 28,
+    "final_scored_predictions_sha256": "d23e97d93252f450f00e9f4dccc37d0bdab9981b1c2075f0066816b1b0158403",
+    "reports_unchanged": true
+  }
+}
