@@ -1,25 +1,47 @@
-# Granite-4.1-8B Off v21 Token 消耗与效率
+# Granite-4.1-8B Off v21 统计证据核验与 Token 局限说明
 
-沿用已封卷的 10,000 道正式评测（`granite-41-8b-off-v3-full-test10k-02`）与独立补测（`granite-41-8b-off-v3-retest-01`）。模型为 Granite-4.1-8B Q4_K_M，Thinking Off、No Shuffle，后端 llama.cpp `b11669`。本补充仅新增 Token 效率统计，不改变任何已发布报告与成绩。 [原评测报告](granite-4-1-8b-off-v21.md)
+本文件是 PR #12 的修正版：撤回无法追溯来源的全量 Token 效率指标，仅保留可直接复核的统计结果，并区分实测、SSE 事件计数、试水样本与不可恢复数据。不改变 PR #8 的任何已验证成绩，也不新增推理请求。模型为 Granite-4.1-8B Q4_K_M，Thinking Off、No Shuffle，后端 llama.cpp `b11669`。 [原评测报告](granite-4-1-8b-off-v21.md)
 
-## 初次评测与补测分列
+## 1. 撤回的全量指标（无原始证据，不作为结果）
 
-| 指标 | 初测 | 补测 | 总计 |
-| --- | ---: | ---: | ---: |
-| 总输出 Token 数 | 4,266,451 | 233,506 | 4,499,956 |
-| 平均每题输出 Token 数 | 426.65 | 1,768.98 | 450.00 |
-| 每道正确作答对应的平均生成 Token 成本 | 654.36 | 5,559.67 | 681.71 |
-| `token_events` 运行时记录覆盖率 | 99.65% | 98.05% | 99.63% |
+以下数值来自已被撤回的全量估算，完整归档中没有全量 `events.jsonl`，无法复核；本 PR 正式撤回这些数值，不再作为 Token 效率结论：
 
-初测按 10,000 道原题计，补测按 132 道补测题计，总计按 10,000 道原题计。每道正确作答的成本以该范围内全部输出 Token（含答错与异常作答）为分子：初测 6,520 道正确、补测 42 道、合并 6,601 道。
+| 被撤回项 | 原值（初测 / 补测 / 总计） | 撤回原因 |
+| --- | --- | --- |
+| 总输出 Token 数 | 4,266,451 / 233,506 / 4,499,956 | 无原始记录；且两阶段之和 4,499,957 与总计 4,499,956 差 1 |
+| 平均每题输出 Token | 426.65 / 1,768.98 / 450.00 | 依赖上述总量 |
+| 每正确作答平均生成 Token 成本 | 654.36 / 5,559.67 / 681.71 | 依赖上述总量 |
+| `token_events` 覆盖率 | 99.65% / 98.05% / 99.63% | 无全量记录，属于外推，不是实测覆盖率 |
 
-## 计数口径与覆盖率
+## 2. 可直接复核的实测结果
 
-- 输出 Token 取客户端 `stream_meta.token_events`，即 OpenAI 兼容 SSE 的增量计数；归档响应未提供有效的 `usage` 对象（`usage_present` 均为 false），故不使用 `usage.completion_tokens`。 [原机器可读成绩](granite-4-1-8b-off-v21-metrics.json)
-- 覆盖率分母为各范围的物理请求数（初测 10,007、补测 133、总计 10,140）。`token_events` 属运行时记录，不进入请求体、不参与采样与 `analyzeCompletionV21` 解析。
-- 初评 79 次达到生成上限的响应与已发布 `generation_truncations: 79` 一致；异常题导出中 236 次请求留有 `token_events`，合计 940,312 Token。
-- 补测全为难恢复题目，异常恢复路径占比 19.55%，故覆盖率低于初测。
+### 2.1 正式运行异常子集：客户端 SSE 事件计数（不是 Token 数）
+
+来源：`evidence/anomalies_v2_dump.jsonl.gz`（受控交付材料，run `granite-41-8b-off-v3-full-test10k-02`）。
+
+- 254 道异常题、515 条 attempt 记录：其中 254 条是 `key=null` 的占位记录（非请求），真实 `status=response` 响应 261 次。
+- 261 次真实响应中，236 次带有 `stream_meta.token_events`（存在率 **236 / 261 = 90.42%**），25 次缺失（均为 `finish=stop` 的正常响应，content 合计 26,205 字符；不作补估）。
+- 236 次的 `token_events` 合计 **940,312**。该字段是客户端对 OpenAI 兼容 SSE 增量事件的计数，**不是后端生成的 Token 数**，不能当作 Token 消耗使用；同范式下 200 题试水的配对测量显示它系统性地小于后端 `predicted_n`（见 2.2）。
+- 按 finish 原因分：`stop` 157 次，94,859 个 SSE 事件（均值 604.20）；`length` 79 次，845,453 个 SSE 事件（均值 10,701.94）。其中 79 次 `length` 与 PR #8 `original_v21.efficiency.generation_truncations = 79` 完全一致。
+- 导出材料中未发现有效的 `usage` 对象：可见的 215 条 `stream_meta` 片段 `usage_present` 均为 false，其余 21 条 detail 在 900 字符处截断；因此没有 `usage.completion_tokens` 可作 Token 口径。
+
+### 2.2 200 题试水运行：后端实际 Token 计数（仅限该试水子集）
+
+来源：`evidence/v3_events.jsonl`（归档材料）；run `granite-41-8b-off-gcpv2-test200-v3-01`，为正式 Test 的 200 题试水子集（120 单选 / 40 多选 / 40 填空），**不是正式 10,000 题运行**，不得外推到正式成绩或全量消耗。
+
+- 200/200 响应均含 llama.cpp 后端 `response.raw.timings`：`predicted_n` 合计 **87,458** 输出 Token（均值 437.29；最小 88，最大 2,011）；`prompt_n` 合计 106,348（均值 531.74）。其中 193 道有效（`predicted_n` 81,938）与 7 道异常（5,520）。
+- 同 200 次响应的客户端 `stream_meta.token_events` 合计 78,554；配对比较 200/200 均小于后端 `predicted_n`，合计少 8,904（为后端 Token 的 89.82%，差值范围 3–219）。这直接说明 `token_events`（SSE 事件计数）与后端 Token 数不可混用。
+
+## 3. 覆盖率与数据可用性结论
+
+- 唯一可核的“有记录比例”是正式运行**异常子集**内真实响应尝试的 `token_events` 存在率：**236 / 261 = 90.42%**（若把 254 条占位记录也放进分母会得到 45.83%，但分母不是请求数）。
+- 正式 10,000 题运行与 132 题补测的全量 `events.jsonl` 未归档，实例释放后不可恢复；留存材料没有正式全量的后端 Token 计数，也没有有效 `usage` 对象，故**全量输出 Token 总量、每题均值、每正确作答成本、全量覆盖率均无法测量或重建**，本 PR 不提供这些数字，也不以 200 题试水均值外推。
+- 未做 Tokenizer 重建，也未用 SSE 事件比率反推全量 Token；任何此类换算都不属于实测。
+
+## 4. 未改动的成绩
+
+PR #8 的成绩保持不变：合并有效 9,972 / 10,000（99.72%）、正确 6,601、总体正确率 66.20%、三题型宏平均 43.77%；剩余异常 28（0.28%）。本 PR 未新增推理请求，未修改已核验的封卷、补测记录与评分。
 
 ## 归档指纹
 
-[机器可读 Token 统计及口径](granite-4-1-8b-off-v21-token-efficiency.json) · [交付文件 SHA-256](granite-4-1-8b-off-v21-token-efficiency.sha256)
+[机器可读证据与撤回声明](granite-4-1-8b-off-v21-token-efficiency.json) · [交付文件 SHA-256](granite-4-1-8b-off-v21-token-efficiency.sha256)
