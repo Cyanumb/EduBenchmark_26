@@ -1,0 +1,443 @@
+{
+  "schema_version": "edubenchmark-token-efficiency-v1",
+  "model": "Qwen3.5-2B Q4_K_M",
+  "backend_build": "b11669-620d2225c",
+  "scope": {
+    "thinking": "off",
+    "shuffle": false,
+    "unique_questions": 10000,
+    "original_and_supplement_physical_requests_only": true,
+    "offline_recovery_additional_tokens": 0,
+    "setup_probes_included": false
+  },
+  "methodology": {
+    "input": "OpenAI usage.prompt_tokens, or native timings.prompt_n + timings.cache_n",
+    "output": "OpenAI usage.completion_tokens, or native timings.predicted_n",
+    "cached_input_included_in_logical_input": true,
+    "measured_source": "Backend integer counts, cross-checked against original SSE for each unique attempt",
+    "accuracy_denominator": "Valid answers in the original scoring or supplemental merged scoring",
+    "cost_per_correct_denominator": "Correct answers, with all measured output tokens in the numerator",
+    "backend_source": [
+      "https://github.com/ggml-org/llama.cpp/blob/620d2225cc436ab0b001e3200e590e3b286ef9ab/tools/server/server-common.cpp#L83-L95",
+      "https://github.com/ggml-org/llama.cpp/blob/620d2225cc436ab0b001e3200e590e3b286ef9ab/tools/server/server-context.cpp#L3907-L3919",
+      "https://github.com/ggml-org/llama.cpp/blob/620d2225cc436ab0b001e3200e590e3b286ef9ab/tools/server/server-context.cpp#L4710-L4723",
+      "https://github.com/ggml-org/llama.cpp/blob/620d2225cc436ab0b001e3200e590e3b286ef9ab/tools/server/server-task.cpp#L339-L345"
+    ]
+  },
+  "data_quality": {
+    "input_from_usage": 0,
+    "output_from_usage": 0,
+    "sse_cross_checked_requests": 11236,
+    "input_from_native_timings": 11236,
+    "output_from_native_timings": 11236,
+    "estimated_input_requests": 0,
+    "estimated_output_requests": 0,
+    "unrecoverable_input_requests": 0,
+    "unrecoverable_output_requests": 0,
+    "questions_with_complete_usage": 10000,
+    "retries": 0,
+    "partial_responses": 5,
+    "length_finishes": 522
+  },
+  "totals": {
+    "requests": 11236,
+    "paired_measured_requests": 11236,
+    "input_tokens": 2705051,
+    "output_tokens": 28020468,
+    "cached_input_tokens": 1036566,
+    "evaluated_input_tokens": 1668485,
+    "total_tokens": 30725519,
+    "paired_usage_coverage": 1,
+    "missing_paired_usage_requests": 0,
+    "average_output_tokens_per_original_question": 2802.0468,
+    "initial_correct_answers": 7279,
+    "merged_correct_answers": 7817,
+    "initial_output_tokens_per_correct_answer": 3040.8425607913173,
+    "end_to_end_output_tokens_per_correct_answer": 3584.555200204682
+  },
+  "supplement_total": {
+    "requests": 1215,
+    "paired_measured_requests": 1215,
+    "input_tokens": 386097,
+    "output_tokens": 5886175,
+    "cached_input_tokens": 159964,
+    "evaluated_input_tokens": 226133,
+    "total_tokens": 6272272,
+    "paired_usage_coverage": 1,
+    "missing_paired_usage_requests": 0,
+    "distinct_retested_questions": 958,
+    "question_attempts": 1189,
+    "average_output_tokens_per_question_attempt": 4950.525651808242
+  },
+  "by_stage": [
+    {
+      "key": "initial",
+      "run_id": "4090d-qwen35-2b-v21-off-test-01",
+      "seal_sha256": "5921a9f1a51434b48d24de4104fbe0251354ac29bf38450e4cf745fee06f5a98",
+      "event_log_sha256": "39cf759808b38fc6e440b55f6e3554cf57fc9591227e09f75f4a59ddc1d6ac3d",
+      "question_attempts": 10000,
+      "questions_with_complete_usage": 10000,
+      "elapsed_seconds": 65367.261437843,
+      "requests": 10021,
+      "paired_measured_requests": 10021,
+      "input_tokens": 2318954,
+      "output_tokens": 22134293,
+      "cached_input_tokens": 876602,
+      "evaluated_input_tokens": 1442352,
+      "total_tokens": 24453247,
+      "paired_usage_coverage": 1,
+      "missing_paired_usage_requests": 0,
+      "average_output_tokens_per_question_attempt": 2213.4293,
+      "by_phase": {
+        "a_solve": {
+          "requests": 10000,
+          "paired_measured_requests": 10000,
+          "input_tokens": 2310543,
+          "output_tokens": 22134028,
+          "cached_input_tokens": 876014,
+          "evaluated_input_tokens": 1434529,
+          "total_tokens": 24444571,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        },
+        "b_submit": {
+          "requests": 21,
+          "paired_measured_requests": 21,
+          "input_tokens": 8411,
+          "output_tokens": 265,
+          "cached_input_tokens": 588,
+          "evaluated_input_tokens": 7823,
+          "total_tokens": 8676,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        }
+      },
+      "by_question_type": {
+        "single_choice": {
+          "question_count": 9587,
+          "requests": 9605,
+          "paired_measured_requests": 9605,
+          "input_tokens": 2234838,
+          "output_tokens": 20282104,
+          "cached_input_tokens": 843037,
+          "evaluated_input_tokens": 1391801,
+          "total_tokens": 22516942,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        },
+        "multiple_choice": {
+          "question_count": 147,
+          "requests": 147,
+          "paired_measured_requests": 147,
+          "input_tokens": 34196,
+          "output_tokens": 956376,
+          "cached_input_tokens": 11878,
+          "evaluated_input_tokens": 22318,
+          "total_tokens": 990572,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        },
+        "fill_blank": {
+          "question_count": 266,
+          "requests": 269,
+          "paired_measured_requests": 269,
+          "input_tokens": 49920,
+          "output_tokens": 895813,
+          "cached_input_tokens": 21687,
+          "evaluated_input_tokens": 28233,
+          "total_tokens": 945733,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        }
+      }
+    },
+    {
+      "key": "guided",
+      "run_id": "4090d-qwen35-2b-v21-off-test-supplement-guided-01",
+      "seal_sha256": "bda305215ca57459ffeff594f693b893fc29ef26758d7787b5e3ed9cd6bb4af8",
+      "event_log_sha256": "90412ba397f6ef40bdeff42df8bc018aaf32a895953b968af8169c35821fda59",
+      "question_attempts": 958,
+      "questions_with_complete_usage": 958,
+      "elapsed_seconds": 14987.759224624,
+      "requests": 962,
+      "paired_measured_requests": 962,
+      "input_tokens": 295228,
+      "output_tokens": 5082723,
+      "cached_input_tokens": 126028,
+      "evaluated_input_tokens": 169200,
+      "total_tokens": 5377951,
+      "paired_usage_coverage": 1,
+      "missing_paired_usage_requests": 0,
+      "average_output_tokens_per_question_attempt": 5305.55636743215,
+      "by_phase": {
+        "a_solve": {
+          "requests": 958,
+          "paired_measured_requests": 958,
+          "input_tokens": 293574,
+          "output_tokens": 5082640,
+          "cached_input_tokens": 125762,
+          "evaluated_input_tokens": 167812,
+          "total_tokens": 5376214,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        },
+        "b_submit": {
+          "requests": 4,
+          "paired_measured_requests": 4,
+          "input_tokens": 1654,
+          "output_tokens": 83,
+          "cached_input_tokens": 266,
+          "evaluated_input_tokens": 1388,
+          "total_tokens": 1737,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        }
+      },
+      "by_question_type": {
+        "single_choice": {
+          "question_count": 800,
+          "requests": 800,
+          "paired_measured_requests": 800,
+          "input_tokens": 248659,
+          "output_tokens": 4114987,
+          "cached_input_tokens": 105733,
+          "evaluated_input_tokens": 142926,
+          "total_tokens": 4363646,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        },
+        "multiple_choice": {
+          "question_count": 51,
+          "requests": 51,
+          "paired_measured_requests": 51,
+          "input_tokens": 15114,
+          "output_tokens": 422225,
+          "cached_input_tokens": 6528,
+          "evaluated_input_tokens": 8586,
+          "total_tokens": 437339,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        },
+        "fill_blank": {
+          "question_count": 107,
+          "requests": 111,
+          "paired_measured_requests": 111,
+          "input_tokens": 31455,
+          "output_tokens": 545511,
+          "cached_input_tokens": 13767,
+          "evaluated_input_tokens": 17688,
+          "total_tokens": 576966,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        }
+      }
+    },
+    {
+      "key": "direct",
+      "run_id": "4090d-qwen35-2b-v21-off-test-supplement-direct-01",
+      "seal_sha256": "d25a08c0ea5df9cba9f9f1006ec9598fcb32bc4cdc79e9d70d5192ef4fb111b6",
+      "event_log_sha256": "7138214ceddc1689c8b712bb99604acefca22c1351aa4194f2b3843f7f7561ff",
+      "question_attempts": 231,
+      "questions_with_complete_usage": 231,
+      "elapsed_seconds": 2436.895710018,
+      "requests": 253,
+      "paired_measured_requests": 253,
+      "input_tokens": 90869,
+      "output_tokens": 803452,
+      "cached_input_tokens": 33936,
+      "evaluated_input_tokens": 56933,
+      "total_tokens": 894321,
+      "paired_usage_coverage": 1,
+      "missing_paired_usage_requests": 0,
+      "average_output_tokens_per_question_attempt": 3478.147186147186,
+      "by_phase": {
+        "a_solve": {
+          "requests": 231,
+          "paired_measured_requests": 231,
+          "input_tokens": 81669,
+          "output_tokens": 802762,
+          "cached_input_tokens": 27992,
+          "evaluated_input_tokens": 53677,
+          "total_tokens": 884431,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        },
+        "b_submit": {
+          "requests": 22,
+          "paired_measured_requests": 22,
+          "input_tokens": 9200,
+          "output_tokens": 690,
+          "cached_input_tokens": 5944,
+          "evaluated_input_tokens": 3256,
+          "total_tokens": 9890,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        }
+      },
+      "by_question_type": {
+        "single_choice": {
+          "question_count": 157,
+          "requests": 157,
+          "paired_measured_requests": 157,
+          "input_tokens": 57509,
+          "output_tokens": 624966,
+          "cached_input_tokens": 19053,
+          "evaluated_input_tokens": 38456,
+          "total_tokens": 682475,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        },
+        "multiple_choice": {
+          "question_count": 15,
+          "requests": 15,
+          "paired_measured_requests": 15,
+          "input_tokens": 4402,
+          "output_tokens": 45975,
+          "cached_input_tokens": 1831,
+          "evaluated_input_tokens": 2571,
+          "total_tokens": 50377,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        },
+        "fill_blank": {
+          "question_count": 59,
+          "requests": 81,
+          "paired_measured_requests": 81,
+          "input_tokens": 28958,
+          "output_tokens": 132511,
+          "cached_input_tokens": 13052,
+          "evaluated_input_tokens": 15906,
+          "total_tokens": 161469,
+          "paired_usage_coverage": 1,
+          "missing_paired_usage_requests": 0
+        }
+      }
+    }
+  ],
+  "disjoint_request_groups": {
+    "initial_solve": {
+      "requests": 10000,
+      "paired_measured_requests": 10000,
+      "input_tokens": 2310543,
+      "output_tokens": 22134028,
+      "cached_input_tokens": 876014,
+      "evaluated_input_tokens": 1434529,
+      "total_tokens": 24444571,
+      "paired_usage_coverage": 1,
+      "missing_paired_usage_requests": 0
+    },
+    "supplement_solve": {
+      "requests": 1189,
+      "paired_measured_requests": 1189,
+      "input_tokens": 375243,
+      "output_tokens": 5885402,
+      "cached_input_tokens": 153754,
+      "evaluated_input_tokens": 221489,
+      "total_tokens": 6260645,
+      "paired_usage_coverage": 1,
+      "missing_paired_usage_requests": 0
+    },
+    "phase_b_all_stages": {
+      "requests": 47,
+      "paired_measured_requests": 47,
+      "input_tokens": 19265,
+      "output_tokens": 1038,
+      "cached_input_tokens": 6798,
+      "evaluated_input_tokens": 12467,
+      "total_tokens": 20303,
+      "paired_usage_coverage": 1,
+      "missing_paired_usage_requests": 0
+    }
+  },
+  "by_question_type": {
+    "single_choice": {
+      "original_questions": 9587,
+      "requests": 10562,
+      "paired_measured_requests": 10562,
+      "input_tokens": 2541006,
+      "output_tokens": 25022057,
+      "cached_input_tokens": 967823,
+      "evaluated_input_tokens": 1573183,
+      "total_tokens": 27563063,
+      "paired_usage_coverage": 1,
+      "missing_paired_usage_requests": 0,
+      "average_output_tokens_per_original_question": 2609.9986439970794,
+      "original": {
+        "attempted": 9587,
+        "valid": 8680,
+        "correct": 7163,
+        "accuracy_among_valid": 0.8252304147465438,
+        "valid_coverage": 0.9053927193073954
+      },
+      "merged": {
+        "attempted": 9587,
+        "valid": 9557,
+        "correct": 7669,
+        "accuracy_among_valid": 0.8024484670921838,
+        "valid_coverage": 0.996870762490873
+      },
+      "end_to_end_output_tokens_per_correct_answer": 3262.7535532663974
+    },
+    "multiple_choice": {
+      "original_questions": 147,
+      "requests": 213,
+      "paired_measured_requests": 213,
+      "input_tokens": 53712,
+      "output_tokens": 1424576,
+      "cached_input_tokens": 20237,
+      "evaluated_input_tokens": 33475,
+      "total_tokens": 1478288,
+      "paired_usage_coverage": 1,
+      "missing_paired_usage_requests": 0,
+      "average_output_tokens_per_original_question": 9690.99319727891,
+      "original": {
+        "attempted": 147,
+        "valid": 93,
+        "correct": 40,
+        "accuracy_among_valid": 0.43010752688172044,
+        "valid_coverage": 0.6326530612244898
+      },
+      "merged": {
+        "attempted": 147,
+        "valid": 146,
+        "correct": 53,
+        "accuracy_among_valid": 0.363013698630137,
+        "valid_coverage": 0.9931972789115646
+      },
+      "end_to_end_output_tokens_per_correct_answer": 26878.79245283019
+    },
+    "fill_blank": {
+      "original_questions": 266,
+      "requests": 461,
+      "paired_measured_requests": 461,
+      "input_tokens": 110333,
+      "output_tokens": 1573835,
+      "cached_input_tokens": 48506,
+      "evaluated_input_tokens": 61827,
+      "total_tokens": 1684168,
+      "paired_usage_coverage": 1,
+      "missing_paired_usage_requests": 0,
+      "average_output_tokens_per_original_question": 5916.672932330827,
+      "original": {
+        "attempted": 266,
+        "valid": 156,
+        "correct": 76,
+        "accuracy_among_valid": 0.48717948717948717,
+        "valid_coverage": 0.5864661654135338
+      },
+      "merged": {
+        "attempted": 266,
+        "valid": 225,
+        "correct": 95,
+        "accuracy_among_valid": 0.4222222222222222,
+        "valid_coverage": 0.8458646616541353
+      },
+      "end_to_end_output_tokens_per_correct_answer": 16566.684210526317
+    }
+  },
+  "score_sources": {
+    "original_formal_predictions_sha256": "87cd0f4312b8abee909483ca0a15c5dee5ca4981c306613d307eaecdefdc2ac6",
+    "merged_predictions_sha256": "e17dedfd8269040f1bcfaad523fbc35137d84246d40d78162d1d4299405e157e",
+    "merge_manifest_sha256": "7e85508af29de74636bfe801fb20b2110dd23c6ac5ed464c4ad1236004fbfa53"
+  }
+}
