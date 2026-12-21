@@ -797,5 +797,1006 @@
       "min": 359.334732317643,
       "max": 359.334732317643
     }
+  },
+  "generation_behavior": {
+    "schema": "edubenchmark-generation-analysis-v1",
+    "method": {
+      "quantiles": "Nearest rank ceil(p*n); exclude unknown counts and report missing observations",
+      "cap": "Archived length finish corroborated by the stored per-request max_tokens. Confirmed sub-cap token counts are counted as non-cap even for transport interruption.",
+      "initial_phase_a_per_question": "All Phase A physical requests associated with a question, including transport retries",
+      "end_to_end_per_question": "Phase A plus Phase B plus all independent supplement attempts by question ID",
+      "state_labels": "Unchanged per-item original and merged scores: 1 correct, 0 incorrect, null anomaly",
+      "supplement_round_credit": "Final accepted independent answer, credited to the round that produced it",
+      "histogram": "Left-closed and right-open, with an unbounded final bin",
+      "new_model_requests": 0
+    },
+    "whole_run": {
+      "physical_requests": 10316,
+      "unique_questions": 10000,
+      "input_tokens": 2687094,
+      "output_tokens": 9004103,
+      "input_coverage": {
+        "measured": 10303,
+        "reconstructed": 13,
+        "estimated": 0,
+        "missing": 0
+      },
+      "output_coverage": {
+        "measured": 10303,
+        "reconstructed": 13,
+        "estimated": 0,
+        "missing": 0
+      },
+      "test_questions": 10000,
+      "final_correct": 8205,
+      "output_per_test_question": 900.4103,
+      "output_per_final_correct": 1097.3921998781232
+    },
+    "initial_formal_including_phase_b": {
+      "physical_requests": 10061,
+      "unique_questions": 10000,
+      "input_tokens": 2603432,
+      "output_tokens": 8996343,
+      "input_coverage": {
+        "measured": 10048,
+        "reconstructed": 13,
+        "estimated": 0,
+        "missing": 0
+      },
+      "output_coverage": {
+        "measured": 10048,
+        "reconstructed": 13,
+        "estimated": 0,
+        "missing": 0
+      }
+    },
+    "by_stage": {
+      "phase_a": {
+        "physical_requests": 10011,
+        "unique_questions": 10000,
+        "input_tokens": 2583374,
+        "output_tokens": 8995509,
+        "input_coverage": {
+          "measured": 9998,
+          "reconstructed": 13,
+          "estimated": 0,
+          "missing": 0
+        },
+        "output_coverage": {
+          "measured": 9998,
+          "reconstructed": 13,
+          "estimated": 0,
+          "missing": 0
+        }
+      },
+      "phase_b": {
+        "physical_requests": 50,
+        "unique_questions": 50,
+        "input_tokens": 20058,
+        "output_tokens": 834,
+        "input_coverage": {
+          "measured": 50,
+          "reconstructed": 0,
+          "estimated": 0,
+          "missing": 0
+        },
+        "output_coverage": {
+          "measured": 50,
+          "reconstructed": 0,
+          "estimated": 0,
+          "missing": 0
+        }
+      },
+      "independent_supplement": {
+        "physical_requests": 255,
+        "unique_questions": 254,
+        "input_tokens": 83662,
+        "output_tokens": 7760,
+        "input_coverage": {
+          "measured": 255,
+          "reconstructed": 0,
+          "estimated": 0,
+          "missing": 0
+        },
+        "output_coverage": {
+          "measured": 255,
+          "reconstructed": 0,
+          "estimated": 0,
+          "missing": 0
+        }
+      }
+    },
+    "by_question_type": {
+      "single_choice": {
+        "questions": 9587,
+        "initial_correct": 7849,
+        "initial_valid": 9272,
+        "final_correct": 8031,
+        "final_correct_fraction_of_all": 0.8376968811932826,
+        "by_stage": {
+          "phase_a": {
+            "physical_requests": 9598,
+            "unique_questions": 9587,
+            "input_tokens": 2491965,
+            "output_tokens": 8369342,
+            "input_coverage": {
+              "measured": 9585,
+              "reconstructed": 13,
+              "estimated": 0,
+              "missing": 0
+            },
+            "output_coverage": {
+              "measured": 9585,
+              "reconstructed": 13,
+              "estimated": 0,
+              "missing": 0
+            }
+          },
+          "phase_b": {
+            "physical_requests": 6,
+            "unique_questions": 6,
+            "input_tokens": 2324,
+            "output_tokens": 90,
+            "input_coverage": {
+              "measured": 6,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            },
+            "output_coverage": {
+              "measured": 6,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            }
+          },
+          "independent_supplement": {
+            "physical_requests": 202,
+            "unique_questions": 201,
+            "input_tokens": 70179,
+            "output_tokens": 4417,
+            "input_coverage": {
+              "measured": 202,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            },
+            "output_coverage": {
+              "measured": 202,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            }
+          }
+        }
+      },
+      "multiple_choice": {
+        "questions": 147,
+        "initial_correct": 59,
+        "initial_valid": 126,
+        "final_correct": 63,
+        "final_correct_fraction_of_all": 0.42857142857142855,
+        "by_stage": {
+          "phase_a": {
+            "physical_requests": 147,
+            "unique_questions": 147,
+            "input_tokens": 37520,
+            "output_tokens": 369243,
+            "input_coverage": {
+              "measured": 147,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            },
+            "output_coverage": {
+              "measured": 147,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            }
+          },
+          "phase_b": {
+            "physical_requests": 0,
+            "unique_questions": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "input_coverage": {
+              "measured": 0,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            },
+            "output_coverage": {
+              "measured": 0,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            }
+          },
+          "independent_supplement": {
+            "physical_requests": 17,
+            "unique_questions": 17,
+            "input_tokens": 5082,
+            "output_tokens": 533,
+            "input_coverage": {
+              "measured": 17,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            },
+            "output_coverage": {
+              "measured": 17,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            }
+          }
+        }
+      },
+      "fill_blank": {
+        "questions": 266,
+        "initial_correct": 84,
+        "initial_valid": 157,
+        "final_correct": 111,
+        "final_correct_fraction_of_all": 0.41729323308270677,
+        "by_stage": {
+          "phase_a": {
+            "physical_requests": 266,
+            "unique_questions": 266,
+            "input_tokens": 53889,
+            "output_tokens": 256924,
+            "input_coverage": {
+              "measured": 266,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            },
+            "output_coverage": {
+              "measured": 266,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            }
+          },
+          "phase_b": {
+            "physical_requests": 44,
+            "unique_questions": 44,
+            "input_tokens": 17734,
+            "output_tokens": 744,
+            "input_coverage": {
+              "measured": 44,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            },
+            "output_coverage": {
+              "measured": 44,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            }
+          },
+          "independent_supplement": {
+            "physical_requests": 36,
+            "unique_questions": 36,
+            "input_tokens": 8401,
+            "output_tokens": 2810,
+            "input_coverage": {
+              "measured": 36,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            },
+            "output_coverage": {
+              "measured": 36,
+              "reconstructed": 0,
+              "estimated": 0,
+              "missing": 0
+            }
+          }
+        }
+      }
+    },
+    "output_distributions": {
+      "phase_a_requests": {
+        "observations": 10011,
+        "known": 10011,
+        "missing": 0,
+        "output_tokens_known": 8995509,
+        "mean": 898.5624812706023,
+        "p50": 475,
+        "p90": 1279,
+        "p95": 2234,
+        "p99": 12288,
+        "max": 12288,
+        "histogram": [
+          {
+            "min_inclusive": 0,
+            "max_exclusive": 64,
+            "count": 2,
+            "output_tokens": 22
+          },
+          {
+            "min_inclusive": 64,
+            "max_exclusive": 128,
+            "count": 8,
+            "output_tokens": 907
+          },
+          {
+            "min_inclusive": 128,
+            "max_exclusive": 256,
+            "count": 507,
+            "output_tokens": 111777
+          },
+          {
+            "min_inclusive": 256,
+            "max_exclusive": 512,
+            "count": 5200,
+            "output_tokens": 2046026
+          },
+          {
+            "min_inclusive": 512,
+            "max_exclusive": 1024,
+            "count": 2916,
+            "output_tokens": 1967456
+          },
+          {
+            "min_inclusive": 1024,
+            "max_exclusive": 2048,
+            "count": 819,
+            "output_tokens": 1130727
+          },
+          {
+            "min_inclusive": 2048,
+            "max_exclusive": 4096,
+            "count": 252,
+            "output_tokens": 684389
+          },
+          {
+            "min_inclusive": 4096,
+            "max_exclusive": 8192,
+            "count": 99,
+            "output_tokens": 570217
+          },
+          {
+            "min_inclusive": 8192,
+            "max_exclusive": 12288,
+            "count": 31,
+            "output_tokens": 309012
+          },
+          {
+            "min_inclusive": 12288,
+            "max_exclusive": 16384,
+            "count": 177,
+            "output_tokens": 2174976
+          },
+          {
+            "min_inclusive": 16384,
+            "max_exclusive": 32768,
+            "count": 0,
+            "output_tokens": 0
+          },
+          {
+            "min_inclusive": 32768,
+            "max_exclusive": null,
+            "count": 0,
+            "output_tokens": 0
+          }
+        ]
+      },
+      "phase_a_per_question": {
+        "observations": 10000,
+        "known": 10000,
+        "missing": 0,
+        "output_tokens_known": 8995509,
+        "mean": 899.5509,
+        "p50": 475,
+        "p90": 1279,
+        "p95": 2229,
+        "p99": 12288,
+        "max": 15072,
+        "histogram": [
+          {
+            "min_inclusive": 0,
+            "max_exclusive": 64,
+            "count": 2,
+            "output_tokens": 22
+          },
+          {
+            "min_inclusive": 64,
+            "max_exclusive": 128,
+            "count": 8,
+            "output_tokens": 907
+          },
+          {
+            "min_inclusive": 128,
+            "max_exclusive": 256,
+            "count": 504,
+            "output_tokens": 111102
+          },
+          {
+            "min_inclusive": 256,
+            "max_exclusive": 512,
+            "count": 5194,
+            "output_tokens": 2044045
+          },
+          {
+            "min_inclusive": 512,
+            "max_exclusive": 1024,
+            "count": 2915,
+            "output_tokens": 1966932
+          },
+          {
+            "min_inclusive": 1024,
+            "max_exclusive": 2048,
+            "count": 819,
+            "output_tokens": 1130727
+          },
+          {
+            "min_inclusive": 2048,
+            "max_exclusive": 4096,
+            "count": 251,
+            "output_tokens": 684785
+          },
+          {
+            "min_inclusive": 4096,
+            "max_exclusive": 8192,
+            "count": 99,
+            "output_tokens": 570217
+          },
+          {
+            "min_inclusive": 8192,
+            "max_exclusive": 12288,
+            "count": 31,
+            "output_tokens": 309012
+          },
+          {
+            "min_inclusive": 12288,
+            "max_exclusive": 16384,
+            "count": 177,
+            "output_tokens": 2177760
+          },
+          {
+            "min_inclusive": 16384,
+            "max_exclusive": 32768,
+            "count": 0,
+            "output_tokens": 0
+          },
+          {
+            "min_inclusive": 32768,
+            "max_exclusive": null,
+            "count": 0,
+            "output_tokens": 0
+          }
+        ]
+      },
+      "end_to_end_per_question": {
+        "observations": 10000,
+        "known": 10000,
+        "missing": 0,
+        "output_tokens_known": 9004103,
+        "mean": 900.4103,
+        "p50": 475,
+        "p90": 1281,
+        "p95": 2229,
+        "p99": 12308,
+        "max": 15096,
+        "histogram": [
+          {
+            "min_inclusive": 0,
+            "max_exclusive": 64,
+            "count": 2,
+            "output_tokens": 67
+          },
+          {
+            "min_inclusive": 64,
+            "max_exclusive": 128,
+            "count": 8,
+            "output_tokens": 907
+          },
+          {
+            "min_inclusive": 128,
+            "max_exclusive": 256,
+            "count": 501,
+            "output_tokens": 110610
+          },
+          {
+            "min_inclusive": 256,
+            "max_exclusive": 512,
+            "count": 5192,
+            "output_tokens": 2043421
+          },
+          {
+            "min_inclusive": 512,
+            "max_exclusive": 1024,
+            "count": 2917,
+            "output_tokens": 1967782
+          },
+          {
+            "min_inclusive": 1024,
+            "max_exclusive": 2048,
+            "count": 821,
+            "output_tokens": 1133107
+          },
+          {
+            "min_inclusive": 2048,
+            "max_exclusive": 4096,
+            "count": 252,
+            "output_tokens": 687071
+          },
+          {
+            "min_inclusive": 4096,
+            "max_exclusive": 8192,
+            "count": 99,
+            "output_tokens": 570393
+          },
+          {
+            "min_inclusive": 8192,
+            "max_exclusive": 12288,
+            "count": 31,
+            "output_tokens": 309031
+          },
+          {
+            "min_inclusive": 12288,
+            "max_exclusive": 16384,
+            "count": 177,
+            "output_tokens": 2181714
+          },
+          {
+            "min_inclusive": 16384,
+            "max_exclusive": 32768,
+            "count": 0,
+            "output_tokens": 0
+          },
+          {
+            "min_inclusive": 32768,
+            "max_exclusive": null,
+            "count": 0,
+            "output_tokens": 0
+          }
+        ]
+      }
+    },
+    "transport_by_stage": {
+      "phase_a": {
+        "request_status_counts": {
+          "response": 10000,
+          "bad_response": 11
+        },
+        "stream_stop_reason_counts": {
+          "done": 9998,
+          "first_token_timeout": 11,
+          "idle_timeout": 2
+        },
+        "transport_retries": 11,
+        "partial_responses": 7
+      },
+      "phase_b": {
+        "request_status_counts": {
+          "response": 50
+        },
+        "stream_stop_reason_counts": {
+          "done": 50
+        },
+        "transport_retries": 0,
+        "partial_responses": 0
+      },
+      "independent_supplement": {
+        "request_status_counts": {
+          "valid": 254,
+          "unresolved": 1
+        },
+        "stream_stop_reason_counts": {
+          "done": 255
+        },
+        "transport_retries": 0,
+        "partial_responses": 0
+      }
+    },
+    "output_by_question_status": {
+      "initial_status": {
+        "correct": {
+          "questions": 7992,
+          "phase_a_output_per_question": {
+            "observations": 7992,
+            "known": 7992,
+            "missing": 0,
+            "output_tokens_known": 4750062,
+            "mean": 594.3521021021021,
+            "p50": 448,
+            "p90": 897,
+            "p95": 1298,
+            "p99": 3150,
+            "max": 12153
+          },
+          "end_to_end_output_per_question": {
+            "observations": 7992,
+            "known": 7992,
+            "missing": 0,
+            "output_tokens_known": 4750062,
+            "mean": 594.3521021021021,
+            "p50": 448,
+            "p90": 897,
+            "p95": 1298,
+            "p99": 3150,
+            "max": 12153
+          },
+          "end_to_end_output_share": 0.5275441651433797
+        },
+        "incorrect": {
+          "questions": 1563,
+          "phase_a_output_per_question": {
+            "observations": 1563,
+            "known": 1563,
+            "missing": 0,
+            "output_tokens_known": 1723026,
+            "mean": 1102.3838771593091,
+            "p50": 694,
+            "p90": 2084,
+            "p95": 3190,
+            "p99": 7318,
+            "max": 12259
+          },
+          "end_to_end_output_per_question": {
+            "observations": 1563,
+            "known": 1563,
+            "missing": 0,
+            "output_tokens_known": 1723026,
+            "mean": 1102.3838771593091,
+            "p50": 694,
+            "p90": 2084,
+            "p95": 3190,
+            "p99": 7318,
+            "max": 12259
+          },
+          "end_to_end_output_share": 0.19136009439252305
+        },
+        "anomaly": {
+          "questions": 445,
+          "phase_a_output_per_question": {
+            "observations": 445,
+            "known": 445,
+            "missing": 0,
+            "output_tokens_known": 2522421,
+            "mean": 5668.361797752809,
+            "p50": 1953,
+            "p90": 12288,
+            "p95": 12288,
+            "p99": 12288,
+            "max": 15072
+          },
+          "end_to_end_output_per_question": {
+            "observations": 445,
+            "known": 445,
+            "missing": 0,
+            "output_tokens_known": 2531015,
+            "mean": 5687.6741573033705,
+            "p50": 1973,
+            "p90": 12309,
+            "p95": 12320,
+            "p99": 12321,
+            "max": 15096
+          },
+          "end_to_end_output_share": 0.2810957404640973
+        }
+      },
+      "final_status": {
+        "correct": {
+          "questions": 8205,
+          "phase_a_output_per_question": {
+            "observations": 8205,
+            "known": 8205,
+            "missing": 0,
+            "output_tokens_known": 5748288,
+            "mean": 700.5835466179159,
+            "p50": 451,
+            "p90": 961,
+            "p95": 1484,
+            "p99": 8381,
+            "max": 15072
+          },
+          "end_to_end_output_per_question": {
+            "observations": 8205,
+            "known": 8205,
+            "missing": 0,
+            "output_tokens_known": 5751049,
+            "mean": 700.9200487507617,
+            "p50": 451,
+            "p90": 961,
+            "p95": 1484,
+            "p99": 8381,
+            "max": 15096
+          },
+          "end_to_end_output_share": 0.6387142617093563
+        },
+        "incorrect": {
+          "questions": 1795,
+          "phase_a_output_per_question": {
+            "observations": 1795,
+            "known": 1795,
+            "missing": 0,
+            "output_tokens_known": 3247221,
+            "mean": 1809.0367688022284,
+            "p50": 740,
+            "p90": 3722,
+            "p95": 12288,
+            "p99": 12288,
+            "max": 12288
+          },
+          "end_to_end_output_per_question": {
+            "observations": 1795,
+            "known": 1795,
+            "missing": 0,
+            "output_tokens_known": 3253054,
+            "mean": 1812.2863509749304,
+            "p50": 743,
+            "p90": 3722,
+            "p95": 12307,
+            "p99": 12317,
+            "max": 12367
+          },
+          "end_to_end_output_share": 0.3612857382906437
+        },
+        "anomaly": {
+          "questions": 0,
+          "phase_a_output_per_question": {
+            "observations": 0,
+            "known": 0,
+            "missing": 0,
+            "output_tokens_known": null,
+            "mean": null,
+            "p50": null,
+            "p90": null,
+            "p95": null,
+            "p99": null,
+            "max": null
+          },
+          "end_to_end_output_per_question": {
+            "observations": 0,
+            "known": 0,
+            "missing": 0,
+            "output_tokens_known": null,
+            "mean": null,
+            "p50": null,
+            "p90": null,
+            "p95": null,
+            "p99": null,
+            "max": null
+          },
+          "end_to_end_output_share": 0.0
+        }
+      }
+    },
+    "budget_limit": {
+      "phase_a": {
+        "total_physical_requests": 10011,
+        "unique_questions_in_scope": 10000,
+        "requests_at_limit": 177,
+        "request_fraction": 0.017680551393467185,
+        "unique_questions_at_limit": 177,
+        "question_fraction_in_scope": 0.0177,
+        "question_fraction_of_test": 0.0177,
+        "requests_with_unknown_limit_status": 0,
+        "input_tokens_on_at_limit_requests": 44598,
+        "output_tokens_on_at_limit_requests": 2174976,
+        "output_fraction_in_scope": 0.24178465054061976,
+        "initial_status": {
+          "correct": 0,
+          "incorrect": 0,
+          "anomaly": 177
+        },
+        "final_status": {
+          "correct": 68,
+          "incorrect": 109,
+          "anomaly": 0
+        },
+        "final_status_by_answer_source": {
+          "original_response_recovery": {
+            "correct": 2,
+            "incorrect": 1,
+            "anomaly": 0
+          },
+          "original_sealed_terminal": {
+            "correct": 0,
+            "incorrect": 0,
+            "anomaly": 0
+          },
+          "supplemental_independent_response": {
+            "correct": 66,
+            "incorrect": 108,
+            "anomaly": 0
+          }
+        },
+        "end_to_end_output_tokens_for_capped_questions": 2181714,
+        "end_to_end_output_fraction_for_capped_questions": 0.24230220378420816
+      },
+      "phase_b": {
+        "total_physical_requests": 50,
+        "unique_questions_in_scope": 50,
+        "requests_at_limit": 0,
+        "request_fraction": 0.0,
+        "unique_questions_at_limit": 0,
+        "question_fraction_in_scope": 0.0,
+        "question_fraction_of_test": 0.0,
+        "requests_with_unknown_limit_status": 0,
+        "input_tokens_on_at_limit_requests": 0,
+        "output_tokens_on_at_limit_requests": 0,
+        "output_fraction_in_scope": 0.0
+      },
+      "independent_supplement": {
+        "total_physical_requests": 255,
+        "unique_questions_in_scope": 254,
+        "requests_at_limit": 0,
+        "request_fraction": 0.0,
+        "unique_questions_at_limit": 0,
+        "question_fraction_in_scope": 0.0,
+        "question_fraction_of_test": 0.0,
+        "requests_with_unknown_limit_status": 0,
+        "input_tokens_on_at_limit_requests": 0,
+        "output_tokens_on_at_limit_requests": 0,
+        "output_fraction_in_scope": 0.0
+      },
+      "end_to_end": {
+        "total_physical_requests": 10316,
+        "unique_questions_in_scope": 10000,
+        "requests_at_limit": 177,
+        "request_fraction": 0.017157813105854982,
+        "unique_questions_at_limit": 177,
+        "question_fraction_in_scope": 0.0177,
+        "question_fraction_of_test": 0.0177,
+        "requests_with_unknown_limit_status": 0,
+        "input_tokens_on_at_limit_requests": 44598,
+        "output_tokens_on_at_limit_requests": 2174976,
+        "output_fraction_in_scope": 0.2415538782708283,
+        "initial_status": {
+          "correct": 0,
+          "incorrect": 0,
+          "anomaly": 177
+        },
+        "final_status": {
+          "correct": 68,
+          "incorrect": 109,
+          "anomaly": 0
+        },
+        "final_status_by_answer_source": {
+          "original_response_recovery": {
+            "correct": 2,
+            "incorrect": 1,
+            "anomaly": 0
+          },
+          "original_sealed_terminal": {
+            "correct": 0,
+            "incorrect": 0,
+            "anomaly": 0
+          },
+          "supplemental_independent_response": {
+            "correct": 66,
+            "incorrect": 108,
+            "anomaly": 0
+          }
+        },
+        "end_to_end_output_tokens_for_capped_questions": 2181714,
+        "end_to_end_output_fraction_for_capped_questions": 0.24230220378420816
+      }
+    },
+    "long_tail": {
+      "phase_a_per_question": [
+        {
+          "top_fraction": 0.01,
+          "questions_included": 100,
+          "output_tokens": 1231584,
+          "output_fraction": 0.13691098524830558
+        },
+        {
+          "top_fraction": 0.05,
+          "questions_included": 500,
+          "output_tokens": 3617761,
+          "output_fraction": 0.4021741293349826
+        },
+        {
+          "top_fraction": 0.1,
+          "questions_included": 1000,
+          "output_tokens": 4442879,
+          "output_fraction": 0.4938996781616249
+        }
+      ],
+      "end_to_end_per_question": [
+        {
+          "top_fraction": 0.01,
+          "questions_included": 100,
+          "output_tokens": 1234091,
+          "output_fraction": 0.1370587386661392
+        },
+        {
+          "top_fraction": 0.05,
+          "questions_included": 500,
+          "output_tokens": 3622140,
+          "output_fraction": 0.4022766065648072
+        },
+        {
+          "top_fraction": 0.1,
+          "questions_included": 1000,
+          "output_tokens": 4448139,
+          "output_fraction": 0.4940124518788823
+        }
+      ]
+    },
+    "recovery": {
+      "by_source": {
+        "original_response_recovery": {
+          "new_valid": 192,
+          "new_correct": 107,
+          "additional_physical_requests": 0,
+          "additional_output_tokens": 0,
+          "output_tokens_per_new_correct": 0.0
+        },
+        "supplemental_independent_response": {
+          "new_valid": 253,
+          "new_correct": 106,
+          "additional_physical_requests": 255,
+          "additional_output_tokens": 7760,
+          "output_tokens_per_new_correct": 73.20754716981132
+        }
+      },
+      "independent_supplement_by_round": {
+        "1": {
+          "physical_requests": 254,
+          "unique_questions": 254,
+          "input_tokens": 80512,
+          "output_tokens": 7740,
+          "input_coverage": {
+            "measured": 254,
+            "reconstructed": 0,
+            "estimated": 0,
+            "missing": 0
+          },
+          "output_coverage": {
+            "measured": 254,
+            "reconstructed": 0,
+            "estimated": 0,
+            "missing": 0
+          },
+          "new_valid_adopted": 252,
+          "new_correct_adopted": 105,
+          "output_tokens_per_new_correct": 73.71428571428571
+        },
+        "2": {
+          "physical_requests": 1,
+          "unique_questions": 1,
+          "input_tokens": 3150,
+          "output_tokens": 20,
+          "input_coverage": {
+            "measured": 1,
+            "reconstructed": 0,
+            "estimated": 0,
+            "missing": 0
+          },
+          "output_coverage": {
+            "measured": 1,
+            "reconstructed": 0,
+            "estimated": 0,
+            "missing": 0
+          },
+          "new_valid_adopted": 1,
+          "new_correct_adopted": 1,
+          "output_tokens_per_new_correct": 20.0
+        }
+      },
+      "total_new_valid": 445,
+      "total_new_correct": 213
+    },
+    "controlled_details": {
+      "files": {
+        "questions.private.csv": {
+          "rows": 10000,
+          "sha256": "89d9d4cdf28cb132e80ea6e6c1f03aedd78af143480456472fe04b37533ba2d2"
+        },
+        "requests.private.csv": {
+          "rows": 10316,
+          "sha256": "08be88f244fa706bd3eb24ba419fa95e7725411a9d86313320910e914ec14e5a"
+        }
+      },
+      "included_fields": "Identifiers, stages, counter provenance, outcome labels, and numeric usage"
+    }
   }
 }
