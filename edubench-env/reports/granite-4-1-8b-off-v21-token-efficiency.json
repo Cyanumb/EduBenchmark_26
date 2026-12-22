@@ -1,0 +1,127 @@
+{
+  "schema_version": "edubenchmark-token-evidence-v1",
+  "model": "Granite-4.1-8B Q4_K_M",
+  "backend_build": "b11669",
+  "status": "revises_pr_12; full-run token efficiency metrics withdrawn",
+  "scope": {
+    "thinking": "off",
+    "shuffle": false,
+    "formal_questions": 10000,
+    "retest_questions": 132,
+    "no_new_inference_requests": true,
+    "published_scores_unchanged": true
+  },
+  "withdrawn_metrics": {
+    "status": "withdrawn_unsupported",
+    "reason": "full-run events.jsonl was not archived; archived material contains no full-run backend token counts or token_events; previous full-run totals and coverages cannot be reproduced.",
+    "previously_claimed": {
+      "initial_output_tokens": 4266451,
+      "supplement_output_tokens": 233506,
+      "total_output_tokens": 4499956,
+      "stage_sum_check": 4499957,
+      "average_output_tokens_per_question": {
+        "initial": 426.65,
+        "supplement": 1768.98,
+        "total": 450.0
+      },
+      "output_tokens_per_correct_answer": {
+        "initial": 654.36,
+        "supplement": 5559.67,
+        "total": 681.71
+      },
+      "token_events_runtime_coverage": {
+        "initial": 0.9965,
+        "supplement": 0.9805,
+        "total": 0.9963
+      }
+    }
+  },
+  "measured": {
+    "formal_anomaly_subset_sse_events": {
+      "source": "evidence/anomalies_v2_dump.jsonl.gz",
+      "run_id": "granite-41-8b-off-v3-full-test10k-02",
+      "scope": "254 formal-run anomaly questions; not the full run",
+      "anomaly_questions": 254,
+      "attempt_records": 515,
+      "placeholder_non_request_records": 254,
+      "real_response_attempts": 261,
+      "attempts_with_token_events": 236,
+      "response_attempts_with_token_events_rate": 0.9042,
+      "token_events_sum": 940312,
+      "metric_definition": "client-side stream_meta.token_events; OpenAI-compatible SSE incremental delta event count; NOT a backend token count and NOT output token consumption",
+      "usage_present_true_observed": 0,
+      "usage_present_false_visible": 215,
+      "usage_present_unreadable_truncated_details": 21,
+      "missing_token_events_attempts": 25,
+      "missing_token_events_finish_reason": "stop",
+      "missing_token_events_content_chars": 26205,
+      "by_finish_reason": {
+        "stop": {
+          "attempts": 157,
+          "token_events_sum": 94859,
+          "mean_token_events": 604.2
+        },
+        "length": {
+          "attempts": 79,
+          "token_events_sum": 845453,
+          "mean_token_events": 10701.94
+        }
+      },
+      "generation_truncations_in_published_metrics": 79
+    },
+    "exploratory_200_pilot_backend_tokens": {
+      "source": "evidence/v3_events.jsonl",
+      "run_id": "granite-41-8b-off-gcpv2-test200-v3-01",
+      "scope": "200-question formal-Test compatibility pilot subset; not the formal 10000-question run; not extrapolated",
+      "questions": 200,
+      "question_type_mix": {
+        "single_choice": 120,
+        "multiple_choice": 40,
+        "fill_blank": 40
+      },
+      "responses_with_backend_timings": 200,
+      "backend_output_tokens_field": "response.raw.timings.predicted_n",
+      "backend_output_tokens_sum": 87458,
+      "backend_output_tokens_mean": 437.29,
+      "backend_output_tokens_min": 88,
+      "backend_output_tokens_max": 2011,
+      "backend_prompt_tokens_sum": 106348,
+      "backend_prompt_tokens_mean": 531.74,
+      "outcomes": {
+        "valid": 193,
+        "anomaly": 7
+      },
+      "valid_backend_output_tokens_sum": 81938,
+      "anomaly_backend_output_tokens_sum": 5520,
+      "client_sse_token_events_sum": 78554,
+      "client_sse_token_events_to_backend_output_tokens_ratio": 0.8982,
+      "paired_responses_token_events_less_than_backend_tokens": 200,
+      "paired_difference_sum": 8904,
+      "paired_difference_min": 3,
+      "paired_difference_max": 219,
+      "usage_present_true": 0
+    }
+  },
+  "unrecoverable": {
+    "formal_full_run_events_jsonl_archived": false,
+    "formal_full_run_backend_token_counts_available": false,
+    "formal_full_run_usage_available": false,
+    "retest_backend_token_counts_available": false,
+    "full_run_output_token_total": null,
+    "full_run_average_output_tokens_per_question": null,
+    "full_run_output_tokens_per_correct_answer": null,
+    "full_run_token_events_coverage": null,
+    "reconstructed_full_run_token_estimates_submitted": false,
+    "note": "No tokenizer reconstruction, SSE-event scaling, or pilot extrapolation is submitted as full-run measurement."
+  },
+  "published_results_reference": {
+    "original_valid": 9746,
+    "merged_valid": 9972,
+    "merged_correct": 6601,
+    "remaining_anomalies": 28,
+    "accuracy": 0.6619534697152025,
+    "macro_by_type": 0.43769085651494777,
+    "final_scored_predictions_sha256": "d23e97d93252f450f00e9f4dccc37d0bdab9981b1c2075f0066816b1b0158403",
+    "scores_unchanged": true
+  }
+}
