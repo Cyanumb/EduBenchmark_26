@@ -1,0 +1,816 @@
+{
+  "schema_version": "edubench-v21-token-efficiency-v1",
+  "model": "minicpm4.1-8b-it",
+  "model_id": "minicpm4.1-8b",
+  "model_version": "MiniCPM4.1-8B-Q4_K_M:9d2ffb9145bf7a88ddb94b2542b42d925293666c42962aa158eeb62fc9708654",
+  "run_id": "minicpm41-off-02",
+  "backend_build": "b0-unknown",
+  "dataset_sha256": "72548a0cfd958e35fed726436468e273ac6e8103f9da7f42f577550dca43b5d7",
+  "score_reference": {
+    "valid": 9928,
+    "correct": 7727,
+    "coverage": 0.9928,
+    "accuracy_on_valid": 0.778304,
+    "macro_by_type": 0.417894,
+    "accuracy_on_full": 0.7727,
+    "macro_by_type_full": 0.413005,
+    "strict_view_coverage": 0.9268,
+    "strict_view_accuracy_on_valid": 0.785175,
+    "strict_view_correct": 7277,
+    "sealed_valid": 7822,
+    "sealed_correct": 6592
+  },
+  "methodology": {
+    "logical_input": "初测 timings.prompt_n + timings.cache_n；补测 usage.prompt_tokens（llama.cpp n_prompt_tokens，与逻辑输入同口径）",
+    "cache_hit": "初测 timings.cache_n；补测缺失（不可用字符数或预算估算）",
+    "actual_prefill": "初测 timings.prompt_n；补测不可拆分（实际预填充 = 逻辑输入 - 缓存命中，缺缓存命中）",
+    "output": "初测 timings.predicted_n；补测 usage.completion_tokens",
+    "total": "逻辑输入 + 输出；端到端总和为已观测消耗下界，不含 327 条缺失 usage 的历史尝试",
+    "percentiles": "最近秩 ceil(p*n)",
+    "deduplication": "逐题汇总时累加该题全部有 usage 的补测记录行，不因题目去重丢弃重复推理消耗",
+    "scope": "10,000 道正式统一测试题；含封卷初测、离线盲态恢复（0 请求）与两轮选择性补测；排除 Dev、预检与服务启动"
+  },
+  "totals": {
+    "questions": 10000,
+    "requests_with_usage": 11670,
+    "historical_retest_rows": 1997,
+    "logical_input_tokens": 2972919,
+    "cache_hit_tokens_measured_lower_bound": 1079627,
+    "actual_prefill_tokens_measured_lower_bound": 1421298,
+    "output_tokens": 3722473,
+    "observed_total_tokens_lower_bound": 6695392,
+    "mean_output_tokens_per_question": 372.2473,
+    "mean_observed_total_tokens_per_question": 669.5392,
+    "output_tokens_per_final_correct": 481.7488,
+    "observed_total_tokens_per_final_correct": 866.4931,
+    "is_complete_end_to_end": false,
+    "end_to_end_note": "补测 327 条历史尝试无 usage 且全部补测缺缓存命中拆分，端到端合计仅为已观测消耗下界。"
+  },
+  "by_stage": {
+    "formal_phase_a": {
+      "label": "正式评测 Phase A（封卷原始请求）",
+      "record_rows": 10000,
+      "usage_records": 10000,
+      "missing_usage_records": 0,
+      "logical_input_tokens": 2500925,
+      "cache_hit_tokens": 1079627,
+      "actual_prefill_tokens": 1421298,
+      "output_tokens": 3677620,
+      "observed_total_tokens": 6178545,
+      "at_budget": 55
+    },
+    "offline_recovery": {
+      "label": "离线原文盲态恢复",
+      "requests": 0,
+      "logical_input_tokens": 0,
+      "output_tokens": 0,
+      "observed_total_tokens": 0,
+      "recovered_questions": 660,
+      "recovered_correct": 450,
+      "note": "复用封卷原始响应，无新增推理请求；209 道非法候选剔除并转入补测。"
+    },
+    "retest_round1": {
+      "label": "补测第一轮（含前序重跑）",
+      "record_rows": 1405,
+      "usage_records": 1402,
+      "missing_usage_records": 3,
+      "logical_input_tokens": 386679,
+      "cache_hit_tokens": null,
+      "actual_prefill_tokens": null,
+      "output_tokens": 28363,
+      "observed_total_tokens": 415042,
+      "at_budget": 4
+    },
+    "retest_round2_selective": {
+      "label": "选择性补测第二轮",
+      "record_rows": 272,
+      "usage_records": 268,
+      "missing_usage_records": 4,
+      "logical_input_tokens": 85315,
+      "cache_hit_tokens": null,
+      "actual_prefill_tokens": null,
+      "output_tokens": 16490,
+      "observed_total_tokens": 101805,
+      "at_budget": 3
+    },
+    "retest_subtotal": {
+      "label": "补测合计（已观测）",
+      "record_rows": 1677,
+      "usage_records": 1670,
+      "missing_usage_records": 7,
+      "logical_input_tokens": 471994,
+      "cache_hit_tokens": null,
+      "actual_prefill_tokens": null,
+      "output_tokens": 44853,
+      "observed_total_tokens": 516847,
+      "at_budget": 7
+    },
+    "end_to_end_observed": {
+      "label": "端到端累计（已观测消耗下界）",
+      "record_rows": 11677,
+      "historical_raw_rows": 11997,
+      "usage_records": 11670,
+      "missing_usage_records": 7,
+      "missing_usage_rows_all_history": 327,
+      "logical_input_tokens": 2972919,
+      "cache_hit_tokens_lower_bound": 1079627,
+      "actual_prefill_tokens_lower_bound": 1421298,
+      "output_tokens": 3722473,
+      "observed_total_tokens": 6695392
+    }
+  },
+  "repeat_and_missing": {
+    "round1_prior_attempt_rows": 320,
+    "round1_prior_attempt_rows_unique_questions": 1405,
+    "cross_round_overlap_questions": 63,
+    "cross_round_overlap_with_usage_both_rounds": 60,
+    "script_error_rows": 7,
+    "missing_usage_total": 327,
+    "note": "前序重跑记录行 320 条与 script_error 7 行均无 usage；跨轮重叠 63 题（其中 60 题两轮均有 usage）按实际记录行累加，不按题去重。"
+  },
+  "by_question_type": {
+    "single_choice": {
+      "expected": 9587,
+      "sealed": {
+        "n": 9587,
+        "logical_input_tokens": 2411936,
+        "output_tokens": 3456879,
+        "observed_total_tokens": 5868815,
+        "mean_logical_input": 251.584,
+        "mean_output": 360.5798,
+        "mean_total": 612.1639,
+        "output_per_correct": 530.1149,
+        "total_per_correct": 899.987,
+        "correct": 6521,
+        "output_distribution": {
+          "n": 9587,
+          "sum": 3456879,
+          "mean": 360.58,
+          "P50": 306,
+          "P90": 710,
+          "P95": 907,
+          "P99": 1543,
+          "max": 2048
+        }
+      },
+      "retest_observed": {
+        "n": 9587,
+        "logical_input_tokens": 415247,
+        "output_tokens": 37923,
+        "observed_total_tokens": 453170,
+        "mean_logical_input": 43.3135,
+        "mean_output": 3.9557,
+        "mean_total": 47.2692,
+        "output_per_correct": 56.433,
+        "total_per_correct": 674.3601,
+        "correct": 672,
+        "output_distribution": {
+          "n": 9587,
+          "sum": 37923,
+          "mean": 3.96,
+          "P50": 0,
+          "P90": 11,
+          "P95": 11,
+          "P99": 11,
+          "max": 1024
+        }
+      },
+      "end_to_end_observed": {
+        "n": 9587,
+        "logical_input_tokens": 2827183,
+        "output_tokens": 3494802,
+        "observed_total_tokens": 6321985,
+        "mean_logical_input": 294.8976,
+        "mean_output": 364.5355,
+        "mean_total": 659.4331,
+        "output_per_correct": 457.375,
+        "total_per_correct": 827.3767,
+        "correct": 7641,
+        "output_distribution": {
+          "n": 9587,
+          "sum": 3494802,
+          "mean": 364.54,
+          "P50": 307,
+          "P90": 721,
+          "P95": 921,
+          "P99": 1571,
+          "max": 3072
+        }
+      },
+      "final_valid": 9529,
+      "final_correct": 7641,
+      "final_accuracy_on_valid": 80.19,
+      "final_accuracy_on_expected": 79.7
+    },
+    "multiple_choice": {
+      "expected": 147,
+      "sealed": {
+        "n": 147,
+        "logical_input_tokens": 36252,
+        "output_tokens": 128356,
+        "observed_total_tokens": 164608,
+        "mean_logical_input": 246.6122,
+        "mean_output": 873.1701,
+        "mean_total": 1119.7823,
+        "output_per_correct": 4011.125,
+        "total_per_correct": 5144.0,
+        "correct": 32,
+        "output_distribution": {
+          "n": 147,
+          "sum": 128356,
+          "mean": 873.17,
+          "P50": 833,
+          "P90": 1434,
+          "P95": 1570,
+          "P99": 2048,
+          "max": 2048
+        }
+      },
+      "retest_observed": {
+        "n": 147,
+        "logical_input_tokens": 8348,
+        "output_tokens": 399,
+        "observed_total_tokens": 8747,
+        "mean_logical_input": 56.7891,
+        "mean_output": 2.7143,
+        "mean_total": 59.5034,
+        "output_per_correct": 79.8,
+        "total_per_correct": 1749.4,
+        "correct": 5,
+        "output_distribution": {
+          "n": 147,
+          "sum": 399,
+          "mean": 2.71,
+          "P50": 0,
+          "P90": 14,
+          "P95": 14,
+          "P99": 17,
+          "max": 20
+        }
+      },
+      "end_to_end_observed": {
+        "n": 147,
+        "logical_input_tokens": 44600,
+        "output_tokens": 128755,
+        "observed_total_tokens": 173355,
+        "mean_logical_input": 303.4014,
+        "mean_output": 875.8844,
+        "mean_total": 1179.2857,
+        "output_per_correct": 3301.4103,
+        "total_per_correct": 4445.0,
+        "correct": 39,
+        "output_distribution": {
+          "n": 147,
+          "sum": 128755,
+          "mean": 875.88,
+          "P50": 833,
+          "P90": 1434,
+          "P95": 1570,
+          "P99": 2062,
+          "max": 2065
+        }
+      },
+      "final_valid": 147,
+      "final_correct": 39,
+      "final_accuracy_on_valid": 26.53,
+      "final_accuracy_on_expected": 26.53
+    },
+    "fill_blank": {
+      "expected": 266,
+      "sealed": {
+        "n": 266,
+        "logical_input_tokens": 52737,
+        "output_tokens": 92385,
+        "observed_total_tokens": 145122,
+        "mean_logical_input": 198.2594,
+        "mean_output": 347.312,
+        "mean_total": 545.5714,
+        "output_per_correct": 2368.8462,
+        "total_per_correct": 3721.0769,
+        "correct": 39,
+        "output_distribution": {
+          "n": 266,
+          "sum": 92385,
+          "mean": 347.31,
+          "P50": 237,
+          "P90": 806,
+          "P95": 1033,
+          "P99": 1435,
+          "max": 1759
+        }
+      },
+      "retest_observed": {
+        "n": 266,
+        "logical_input_tokens": 48399,
+        "output_tokens": 6531,
+        "observed_total_tokens": 54930,
+        "mean_logical_input": 181.9511,
+        "mean_output": 24.5526,
+        "mean_total": 206.5038,
+        "output_per_correct": 816.375,
+        "total_per_correct": 6866.25,
+        "correct": 8,
+        "output_distribution": {
+          "n": 266,
+          "sum": 6531,
+          "mean": 24.55,
+          "P50": 11,
+          "P90": 44,
+          "P95": 70,
+          "P99": 406,
+          "max": 485
+        }
+      },
+      "end_to_end_observed": {
+        "n": 266,
+        "logical_input_tokens": 101136,
+        "output_tokens": 98916,
+        "observed_total_tokens": 200052,
+        "mean_logical_input": 380.2105,
+        "mean_output": 371.8647,
+        "mean_total": 752.0752,
+        "output_per_correct": 2104.5957,
+        "total_per_correct": 4256.4255,
+        "correct": 47,
+        "output_distribution": {
+          "n": 266,
+          "sum": 98916,
+          "mean": 371.86,
+          "P50": 262,
+          "P90": 852,
+          "P95": 1046,
+          "P99": 1470,
+          "max": 1770
+        }
+      },
+      "final_valid": 252,
+      "final_correct": 47,
+      "final_accuracy_on_valid": 18.65,
+      "final_accuracy_on_expected": 17.67
+    }
+  },
+  "by_scoring_outcome": {
+    "final": {
+      "correct": {
+        "n": 7727,
+        "logical_input_tokens": 2115047,
+        "output_tokens": 2420901,
+        "observed_total_tokens": 4535948,
+        "mean_logical_input": 273.7216,
+        "mean_output": 313.3041,
+        "mean_total": 587.0258,
+        "output_per_correct": null,
+        "total_per_correct": null,
+        "correct": null,
+        "output_distribution": {
+          "n": 7727,
+          "sum": 2420901,
+          "mean": 313.3,
+          "P50": 275,
+          "P90": 603,
+          "P95": 763,
+          "P99": 1190,
+          "max": 2059
+        }
+      },
+      "incorrect": {
+        "n": 2201,
+        "logical_input_tokens": 794909,
+        "output_tokens": 1234485,
+        "observed_total_tokens": 2029394,
+        "mean_logical_input": 361.1581,
+        "mean_output": 560.8746,
+        "mean_total": 922.0327,
+        "output_per_correct": null,
+        "total_per_correct": null,
+        "correct": null,
+        "output_distribution": {
+          "n": 2201,
+          "sum": 1234485,
+          "mean": 560.87,
+          "P50": 478,
+          "P90": 1061,
+          "P95": 1312,
+          "P99": 2059,
+          "max": 2065
+        }
+      },
+      "unanswered": {
+        "n": 72,
+        "logical_input_tokens": 62963,
+        "output_tokens": 67087,
+        "observed_total_tokens": 130050,
+        "mean_logical_input": 874.4861,
+        "mean_output": 931.7639,
+        "mean_total": 1806.25,
+        "output_per_correct": null,
+        "total_per_correct": null,
+        "correct": null,
+        "output_distribution": {
+          "n": 72,
+          "sum": 67087,
+          "mean": 931.76,
+          "P50": 787,
+          "P90": 1756,
+          "P95": 2556,
+          "P99": 3072,
+          "max": 3072
+        }
+      }
+    },
+    "sealed": {
+      "correct": {
+        "n": 6592,
+        "logical_input_tokens": 1632191,
+        "output_tokens": 1897705,
+        "observed_total_tokens": 3529896,
+        "mean_logical_input": 247.6018,
+        "mean_output": 287.88,
+        "mean_total": 535.4818,
+        "output_per_correct": null,
+        "total_per_correct": null,
+        "correct": null,
+        "output_distribution": {
+          "n": 6592,
+          "sum": 1897705,
+          "mean": 287.88,
+          "P50": 261,
+          "P90": 547,
+          "P95": 672,
+          "P99": 1008,
+          "max": 1730
+        }
+      },
+      "incorrect": {
+        "n": 1230,
+        "logical_input_tokens": 338198,
+        "output_tokens": 560070,
+        "observed_total_tokens": 898268,
+        "mean_logical_input": 274.9577,
+        "mean_output": 455.3415,
+        "mean_total": 730.2992,
+        "output_per_correct": null,
+        "total_per_correct": null,
+        "correct": null,
+        "output_distribution": {
+          "n": 1230,
+          "sum": 560070,
+          "mean": 455.34,
+          "P50": 400,
+          "P90": 846,
+          "P95": 1070,
+          "P99": 1533,
+          "max": 2048
+        }
+      },
+      "anomaly": {
+        "n": 2178,
+        "logical_input_tokens": 530536,
+        "output_tokens": 1219845,
+        "observed_total_tokens": 1750381,
+        "mean_logical_input": 243.5886,
+        "mean_output": 560.0758,
+        "mean_total": 803.6644,
+        "output_per_correct": null,
+        "total_per_correct": null,
+        "correct": null,
+        "output_distribution": {
+          "n": 2178,
+          "sum": 1219845,
+          "mean": 560.08,
+          "P50": 462,
+          "P90": 1097,
+          "P95": 1418,
+          "P99": 2048,
+          "max": 2048
+        }
+      }
+    }
+  },
+  "cost_per_correct": {
+    "sealed": {
+      "correct": 6592,
+      "input_per_correct": 379.3879,
+      "output_per_correct": 557.8914,
+      "total_per_correct": 937.2793
+    },
+    "sealed_plus_offline_recovery": {
+      "correct": 7042,
+      "input_per_correct": 355.1441,
+      "output_per_correct": 522.2408,
+      "total_per_correct": 877.385
+    },
+    "end_to_end_observed_lower_bound": {
+      "correct": 7727,
+      "input_per_correct": 384.7443,
+      "output_per_correct": 481.7488,
+      "total_per_correct": 866.4931
+    },
+    "independent_retest_increment": {
+      "new_correct": 685,
+      "input_per_new_correct": 689.0423,
+      "output_per_new_correct": 65.4788,
+      "total_per_new_correct": 754.5212
+    }
+  },
+  "generation_analysis": {
+    "sealed_output_per_request": {
+      "n": 10000,
+      "sum": 3677620,
+      "mean": 367.76,
+      "P50": 309,
+      "P90": 736,
+      "P95": 939,
+      "P99": 1566,
+      "max": 2048
+    },
+    "end_to_end_output_per_question": {
+      "n": 10000,
+      "sum": 3722473,
+      "mean": 372.25,
+      "P50": 310,
+      "P90": 747,
+      "P95": 953,
+      "P99": 1586,
+      "max": 3072
+    },
+    "retest_output_per_usage_record": {
+      "n": 1670,
+      "sum": 44853,
+      "mean": 26.86,
+      "P50": 11,
+      "P90": 15,
+      "P95": 117,
+      "P99": 469,
+      "max": 512
+    },
+    "histogram": {
+      "sealed_per_request": [
+        {
+          "bin": "[0, 64)",
+          "count": 1022
+        },
+        {
+          "bin": "[64, 128)",
+          "count": 1094
+        },
+        {
+          "bin": "[128, 256)",
+          "count": 1938
+        },
+        {
+          "bin": "[256, 512)",
+          "count": 3770
+        },
+        {
+          "bin": "[512, 1024)",
+          "count": 1789
+        },
+        {
+          "bin": "[1024, 2048)",
+          "count": 332
+        },
+        {
+          "bin": "[2048, 4096)",
+          "count": 55
+        },
+        {
+          "bin": "[4096, 8192)",
+          "count": 0
+        },
+        {
+          "bin": "[8192, 16384)",
+          "count": 0
+        },
+        {
+          "bin": "[16384, 32768)",
+          "count": 0
+        },
+        {
+          "bin": "32768+",
+          "count": 0
+        }
+      ],
+      "end_to_end_per_question": [
+        {
+          "bin": "[0, 64)",
+          "count": 983
+        },
+        {
+          "bin": "[64, 128)",
+          "count": 1120
+        },
+        {
+          "bin": "[128, 256)",
+          "count": 1925
+        },
+        {
+          "bin": "[256, 512)",
+          "count": 3750
+        },
+        {
+          "bin": "[512, 1024)",
+          "count": 1812
+        },
+        {
+          "bin": "[1024, 2048)",
+          "count": 351
+        },
+        {
+          "bin": "[2048, 4096)",
+          "count": 59
+        },
+        {
+          "bin": "[4096, 8192)",
+          "count": 0
+        },
+        {
+          "bin": "[8192, 16384)",
+          "count": 0
+        },
+        {
+          "bin": "[16384, 32768)",
+          "count": 0
+        },
+        {
+          "bin": "32768+",
+          "count": 0
+        }
+      ],
+      "retest_per_usage_record": [
+        {
+          "bin": "[0, 64)",
+          "count": 1575
+        },
+        {
+          "bin": "[64, 128)",
+          "count": 15
+        },
+        {
+          "bin": "[128, 256)",
+          "count": 38
+        },
+        {
+          "bin": "[256, 512)",
+          "count": 33
+        },
+        {
+          "bin": "[512, 1024)",
+          "count": 9
+        },
+        {
+          "bin": "[1024, 2048)",
+          "count": 0
+        },
+        {
+          "bin": "[2048, 4096)",
+          "count": 0
+        },
+        {
+          "bin": "[4096, 8192)",
+          "count": 0
+        },
+        {
+          "bin": "[8192, 16384)",
+          "count": 0
+        },
+        {
+          "bin": "[16384, 32768)",
+          "count": 0
+        },
+        {
+          "bin": "32768+",
+          "count": 0
+        }
+      ]
+    },
+    "cap": {
+      "budget_sealed": 2048,
+      "budget_retest": 512,
+      "sealed_capped_requests": 55,
+      "sealed_capped_rate": 0.55,
+      "sealed_capped_input_tokens": 12461,
+      "retest_finish_length_records": 7,
+      "capped_final_status": {
+        "unanswered": 4,
+        "correct": 16,
+        "incorrect": 35
+      },
+      "capped_final_sources": {
+        "unanswered": 4,
+        "retest": 48,
+        "sealed": 1,
+        "recovered:natural_language": 1,
+        "recovered:marker:最终答案": 1
+      },
+      "sealed_capped_output_tokens": 112640,
+      "sealed_capped_output_share": 3.06
+    },
+    "long_tail_output_share": {
+      "top_1%_output_share": 5.3,
+      "top_5%_output_share": 17.9,
+      "top_10%_output_share": 29.17
+    },
+    "timeout_and_error": {
+      "sealed_http_errors": 0,
+      "sealed_timeouts": 0,
+      "retest_script_error_rows": 7,
+      "retest_transport_error_rows": 0,
+      "retest_finish_length_records": 7
+    }
+  },
+  "same_question_comparison": {
+    "n": 1610,
+    "sealed_output_mean": 608.41,
+    "sealed_output_median": 508,
+    "retest_output_mean": 27.86,
+    "retest_output_median": 11,
+    "sealed_logical_input_mean": 240.34,
+    "retest_logical_input_mean": 293.16,
+    "note": "同一批题在两种提示词与生成预算下的观测差异，不代表模型效率差异。"
+  },
+  "data_integrity": {
+    "sealed": {
+      "physical_requests": 10000,
+      "measured_timings_requests": 10000,
+      "coverage": 1.0,
+      "reconstructed": 0,
+      "estimated": 0,
+      "missing": 0,
+      "cache_split_available": true
+    },
+    "retest": {
+      "historical_raw_rows": 1997,
+      "historical_raw_rows_round1": 1725,
+      "historical_raw_rows_round2": 272,
+      "prior_attempt_rows_without_usage_in_round1": 320,
+      "final_result_rows": 1677,
+      "unique_questions": 1614,
+      "unique_questions_round1": 1405,
+      "unique_questions_round2": 272,
+      "overlap_questions_between_rounds": 63,
+      "valid_usage_rows": 1670,
+      "valid_usage_unique_questions": 1610,
+      "missing_usage_rows": 7,
+      "missing_usage_breakdown": {
+        "prior_attempt_rows_without_usage": 320,
+        "script_error_rows": 7
+      },
+      "coverage_by_result_row": 0.9958,
+      "coverage_by_unique_question": 0.9975,
+      "coverage_by_historical_raw_row": 0.8363,
+      "cache_split_available": false,
+      "cache_split_missing_rows": 1670,
+      "cache_split_unrecoverable_reason": "采集脚本 extract_usage() 仅保存 prompt_tokens/completion_tokens/total_tokens，丢弃 prompt_tokens_details；retest_raw.jsonl 仅存响应文本、未留存响应对象，服务端 stderr.log 无 cache_n/timings 记录。"
+    }
+  },
+  "config_differences": {
+    "sealed": {
+      "prompt_version": "text-free-v3",
+      "collection_protocol": "text-collect-v2",
+      "max_tokens": 2048,
+      "context_window": 8192,
+      "phase_b_mode": "off",
+      "sampling": {
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 0,
+        "min_p": 0,
+        "presence_penalty": 0,
+        "max_tokens": 2048,
+        "seed_mode": "sha256-id-v1"
+      },
+      "backend_build": "b0-unknown",
+      "code_commit": "b4bfb0d4d080f28291a615cb769e00b87530a149",
+      "upstream_defaults": {
+        "max_tokens": 12288,
+        "context_window": 16384,
+        "phase_b_mode": "active"
+      }
+    },
+    "retest": {
+      "system_prompt": "Never output reasoning steps or explanations. Output exactly one final-answer line and nothing else.",
+      "max_tokens": 512,
+      "stream": false,
+      "usage_fields_saved": [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens"
+      ],
+      "usage_fields_dropped": [
+        "prompt_tokens_details.cached_tokens"
+      ],
+      "same_weights_template_and_seed": true
+    },
+    "impact_note": "初测与补测提示词、生成预算和 Phase B 配置不同，端到端 Token 指标为不同生成条件下的观测汇总，不可直接解释为跨模型效率差异。"
+  },
+  "verification": {
+    "audit_rows": 10000,
+    "events_request_result_rows": 10000,
+    "retest_raw_rows": 1997,
+    "retest_result_rows": 1677,
+    "usage_total_equals_input_plus_output": true,
+    "new_model_inference_requests": 0,
+    "score_summary_matches_audit": true
+  }
+}
