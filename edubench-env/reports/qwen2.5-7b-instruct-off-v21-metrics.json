@@ -1,0 +1,582 @@
+{
+  "schema": "edubenchmark-public-evaluation-summary-v1",
+  "model": {
+    "id": "qwen2.5-7b-instruct",
+    "display_name": "Qwen2.5-7B-Instruct",
+    "weights_repository": "Qwen/Qwen2.5-7B-Instruct-GGUF",
+    "weights_revision": "bb5d59e06d9551d752d08b292a50eb208b07ab1f",
+    "weights_filename": "qwen2.5-7b-instruct-q4_k_m.gguf",
+    "quantization": "Q4_K_M",
+    "weights_sha256": "1875fb29e8c91c86615c00e92d8b4114e56bc24359adb5a8db8b36452fae4a49"
+  },
+  "dataset": {
+    "split": "test",
+    "questions": 10000,
+    "shuffle": false,
+    "thinking": "off",
+    "thinking_control": "none",
+    "blind_sha256": "72548a0cfd958e35fed726436468e273ac6e8103f9da7f42f577550dca43b5d7",
+    "question_id_order_sha256": "954ee0536c6c00a1a67dba5af3177db6b46a50741342cd3e3d8b8e21ea81b618"
+  },
+  "deployment": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "gpu_total_mib": 24564,
+    "gpu_driver": "580.105.08",
+    "gpu_peak_mib": 16843,
+    "gpu_mean_util_percent": 84.3257318453825,
+    "cuda": "11.8",
+    "backend": "llama.cpp",
+    "backend_build": "b11669-620d2225c",
+    "chat_template_sha256": "4e9918361c284a93880606d182d64da6a9fe97cdc1f5c5a78c1c8840444246fc",
+    "backend_props_sha256": "17cb0d9772b4b10d3ccfcb3d814deab2f2d9a23371714e43b060861eda3874b1",
+    "server_props_omitted_field_count": 0,
+    "parallel": 24,
+    "concurrency": 8,
+    "ctx_per_slot": 16384,
+    "max_tokens": 4096,
+    "kv_cache": "q8_0",
+    "flash_attention": true,
+    "batch_size": 512,
+    "ubatch_size": 128,
+    "sampling": {
+      "temperature": 0.7,
+      "top_p": 0.8,
+      "top_k": 20,
+      "min_p": 0,
+      "presence_penalty": 0,
+      "max_tokens": 4096,
+      "seed_mode": "sha256-id-v1"
+    },
+    "request_total_timeout_ms": 300000,
+    "token_idle_timeout_ms": 15000,
+    "pilot": {
+      "initial": [
+        {
+          "concurrency": 1,
+          "expected": 24,
+          "valid": 24,
+          "valid_per_second": 0.49424635261910344,
+          "truncated": 0,
+          "latency_p95_ms": 4785
+        },
+        {
+          "concurrency": 4,
+          "expected": 24,
+          "valid": 24,
+          "valid_per_second": 0.8264488517770018,
+          "truncated": 0,
+          "latency_p95_ms": 9672
+        },
+        {
+          "concurrency": 8,
+          "expected": 24,
+          "valid": 23,
+          "valid_per_second": 1.0030151850109805,
+          "truncated": 0,
+          "latency_p95_ms": 12972
+        },
+        {
+          "concurrency": 16,
+          "expected": 24,
+          "valid": 23,
+          "valid_per_second": 0.9932222591628835,
+          "truncated": 0,
+          "latency_p95_ms": 19588
+        },
+        {
+          "concurrency": 24,
+          "expected": 24,
+          "valid": 23,
+          "valid_per_second": 0.7984378955266607,
+          "truncated": 0,
+          "latency_p95_ms": 28021
+        }
+      ],
+      "confirmation": [
+        {
+          "concurrency": 1,
+          "expected": 45,
+          "valid": 42,
+          "valid_per_second": 0.42988629591259997,
+          "truncated": 0,
+          "latency_p95_ms": 4735
+        },
+        {
+          "concurrency": 4,
+          "expected": 45,
+          "valid": 44,
+          "valid_per_second": 0.5351057814989305,
+          "truncated": 0,
+          "latency_p95_ms": 15873
+        },
+        {
+          "concurrency": 8,
+          "expected": 45,
+          "valid": 43,
+          "valid_per_second": 0.6365807499131215,
+          "truncated": 0,
+          "latency_p95_ms": 24701
+        },
+        {
+          "concurrency": 16,
+          "expected": 45,
+          "valid": 41,
+          "valid_per_second": 0.6457400405902418,
+          "truncated": 0,
+          "latency_p95_ms": 45694
+        }
+      ],
+      "tool_selected": {
+        "initial": 1,
+        "confirmation": 1
+      },
+      "formal_selected": 8,
+      "selection_rationale": "Eight workers matched serial's aggregate coverage across both sweeps and improved valid QPS in both. On the larger sample eight achieved 43/45 with no infrastructure failures or truncation, versus 42/45 serial and 41/45 at 16. Sixteen improved QPS by only 1.4% and had much longer p95 latency. Four reached 44/45 at lower throughput. No answer key or correctness informed selection.",
+      "initial_report_sha256": "7faa4a0431fac23fb5750fb6ed224eebd2a0a1c1e6883a1915f4d0d41551454f",
+      "confirmation_report_sha256": "86c0130d48cac498b55a1b687a1ef42be999a443938692d3b63a40a6d53601fc"
+    }
+  },
+  "original_v21": {
+    "run_id": "qwen2.5-7b-instruct-4090-off-test-v21",
+    "collection_protocol": "text-collect-v2",
+    "run_protocol_version": "text-run-v3",
+    "prompt_version": "text-free-v3",
+    "recovery_version": "text-recover-v21",
+    "phase_b_mode": "active",
+    "phase_b_max_tokens": 64,
+    "source_commit": "aba797b7b6c1b3f913c40d83c862fd9f32557390",
+    "delivery_snapshot": "05aff2256fa5beb42d1618451b4e63f3aceb9c12",
+    "evaluator_package_sha256": "04660b186af20cb5903012f43dc1edd74bc06bea5eb0f9911418c5170ae6f10c",
+    "sealed_terminal_count": 10000,
+    "seal_sha256": "63df15e9603b3f2fe5a1a430d4d7c53cdcd3a51b32fc284f2205bef8653d933d",
+    "receipt_sha256": "89ec35929e5a24f9134eeec4c7a1add1628925babc6bdfb860cfd92f7a7b22c8",
+    "run_archive_sha256": "f822c4e035f6ae9a9b79a894b7a78d9faada0eb3032c70b8c505080bc83f6ef2",
+    "score_predictions_sha256": "ddbf474bcc237da6bdcd1991d8e1e74ed02dab9f1bb6524579dc42b0d53a9a20",
+    "score": {
+      "expected": 10000,
+      "attempted": 10000,
+      "valid": 9199,
+      "correct": 7253,
+      "incorrect": 1946,
+      "anomalies": 801,
+      "accuracy": 0.7884552668768344,
+      "coverage": 0.9199,
+      "anomaly_rate": 0.0801,
+      "anomaly_by_reason": {
+        "missing_prediction": 6,
+        "not_attempted": 0,
+        "request_failed": 0,
+        "parse_error": 779,
+        "invalid_format": 16
+      },
+      "by_type": {
+        "single_choice": {
+          "expected": 9587,
+          "attempted": 9587,
+          "valid": 8860,
+          "correct": 7129,
+          "incorrect": 1731,
+          "anomalies": 727,
+          "accuracy": 0.8046275395033861,
+          "coverage": 0.9241681443621571,
+          "anomaly_rate": 0.07583185563784291,
+          "anomaly_by_reason": {
+            "missing_prediction": 6,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 705,
+            "invalid_format": 16
+          }
+        },
+        "multiple_choice": {
+          "expected": 147,
+          "attempted": 147,
+          "valid": 142,
+          "correct": 39,
+          "incorrect": 103,
+          "anomalies": 5,
+          "accuracy": 0.2746478873239437,
+          "coverage": 0.9659863945578231,
+          "anomaly_rate": 0.034013605442176874,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 5,
+            "invalid_format": 0
+          }
+        },
+        "fill_blank": {
+          "expected": 266,
+          "attempted": 266,
+          "valid": 197,
+          "correct": 85,
+          "incorrect": 112,
+          "anomalies": 69,
+          "accuracy": 0.43147208121827413,
+          "coverage": 0.7406015037593985,
+          "anomaly_rate": 0.2593984962406015,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 69,
+            "invalid_format": 0
+          }
+        }
+      },
+      "macro_by_type": 0.503582502681868,
+      "correct_over_all": 0.7253
+    },
+    "efficiency": {
+      "first_request_to_last_terminal_seconds": 12308.141,
+      "effective_qps": 0.7473915029085221,
+      "terminal_qps": 0.8124703803766954,
+      "request_p95_seconds": 23.533,
+      "phase_a_requests": 10000,
+      "phase_b_requests": 56,
+      "physical_requests": 10056,
+      "service_pauses": 0
+    }
+  },
+  "offline_recovery": {
+    "kind": "audit_of_sealed_original_responses",
+    "new_inference_requests": 0,
+    "score": {
+      "expected": 10000,
+      "attempted": 10000,
+      "valid": 9271,
+      "correct": 7270,
+      "incorrect": 2001,
+      "anomalies": 729,
+      "accuracy": 0.7841656779203969,
+      "coverage": 0.9271,
+      "anomaly_rate": 0.0729,
+      "anomaly_by_reason": {
+        "missing_prediction": 6,
+        "not_attempted": 0,
+        "request_failed": 0,
+        "parse_error": 707,
+        "invalid_format": 16
+      },
+      "by_type": {
+        "single_choice": {
+          "expected": 9587,
+          "attempted": 9587,
+          "valid": 8900,
+          "correct": 7145,
+          "incorrect": 1755,
+          "anomalies": 687,
+          "accuracy": 0.8028089887640449,
+          "coverage": 0.928340461040993,
+          "anomaly_rate": 0.071659538959007,
+          "anomaly_by_reason": {
+            "missing_prediction": 6,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 665,
+            "invalid_format": 16
+          }
+        },
+        "multiple_choice": {
+          "expected": 147,
+          "attempted": 147,
+          "valid": 142,
+          "correct": 39,
+          "incorrect": 103,
+          "anomalies": 5,
+          "accuracy": 0.2746478873239437,
+          "coverage": 0.9659863945578231,
+          "anomaly_rate": 0.034013605442176874,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 5,
+            "invalid_format": 0
+          }
+        },
+        "fill_blank": {
+          "expected": 266,
+          "attempted": 266,
+          "valid": 229,
+          "correct": 86,
+          "incorrect": 143,
+          "anomalies": 37,
+          "accuracy": 0.37554585152838427,
+          "coverage": 0.8609022556390977,
+          "anomaly_rate": 0.13909774436090225,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 37,
+            "invalid_format": 0
+          }
+        }
+      },
+      "macro_by_type": 0.4843342425387909,
+      "correct_over_all": 0.727
+    },
+    "contribution": {
+      "physical_requests": 0,
+      "new_valid": 72,
+      "new_correct": 17,
+      "new_incorrect": 55,
+      "by_type": {
+        "single_choice": {
+          "new_valid": 40,
+          "new_correct": 16,
+          "new_incorrect": 24
+        },
+        "multiple_choice": {
+          "new_valid": 0,
+          "new_correct": 0,
+          "new_incorrect": 0
+        },
+        "fill_blank": {
+          "new_valid": 32,
+          "new_correct": 1,
+          "new_incorrect": 31
+        }
+      }
+    }
+  },
+  "supplemental_merge": {
+    "id": "qwen2.5-7b-instruct-4090-off-test-v21-supplement-01",
+    "kind": "anomaly_only_structured_retest",
+    "preserved_original_valid": 9199,
+    "original_anomalies_reviewed": 801,
+    "recovered_from_original": 72,
+    "accepted_independent_supplemental_responses": 726,
+    "independent_questions_attempted": 729,
+    "physical_requests": 741,
+    "second_pass_questions": 12,
+    "remaining_anomalies": 3,
+    "remaining_reason_after_supplement": {
+      "model_abstained_on_both_passes": 3
+    },
+    "original_anomaly_labels_preserved_for_unresolved": {
+      "missing_prediction": 0,
+      "not_attempted": 0,
+      "request_failed": 0,
+      "parse_error": 3,
+      "invalid_format": 0
+    },
+    "score": {
+      "expected": 10000,
+      "attempted": 10000,
+      "valid": 9997,
+      "correct": 7818,
+      "incorrect": 2179,
+      "anomalies": 3,
+      "accuracy": 0.782034610383115,
+      "coverage": 0.9997,
+      "anomaly_rate": 0.0003,
+      "anomaly_by_reason": {
+        "missing_prediction": 0,
+        "not_attempted": 0,
+        "request_failed": 0,
+        "parse_error": 3,
+        "invalid_format": 0
+      },
+      "by_type": {
+        "single_choice": {
+          "expected": 9587,
+          "attempted": 9587,
+          "valid": 9584,
+          "correct": 7684,
+          "incorrect": 1900,
+          "anomalies": 3,
+          "accuracy": 0.8017529215358932,
+          "coverage": 0.9996870762490873,
+          "anomaly_rate": 0.0003129237509126943,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 3,
+            "invalid_format": 0
+          }
+        },
+        "multiple_choice": {
+          "expected": 147,
+          "attempted": 147,
+          "valid": 147,
+          "correct": 41,
+          "incorrect": 106,
+          "anomalies": 0,
+          "accuracy": 0.2789115646258503,
+          "coverage": 1,
+          "anomaly_rate": 0,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 0,
+            "invalid_format": 0
+          }
+        },
+        "fill_blank": {
+          "expected": 266,
+          "attempted": 266,
+          "valid": 266,
+          "correct": 93,
+          "incorrect": 173,
+          "anomalies": 0,
+          "accuracy": 0.34962406015037595,
+          "coverage": 1,
+          "anomaly_rate": 0,
+          "anomaly_by_reason": {
+            "missing_prediction": 0,
+            "not_attempted": 0,
+            "request_failed": 0,
+            "parse_error": 0,
+            "invalid_format": 0
+          }
+        }
+      },
+      "macro_by_type": 0.47676284877070646,
+      "correct_over_all": 0.7818
+    },
+    "scoring_version": "fill-width-trim-v1",
+    "math_equivalence": "off",
+    "scoring_config_sha256": "bad348d3bb15d2301bf65744fdf48311cbd66eebec471c6aede667327f6755e0",
+    "supplemental_archive_sha256": "08ab11572c686715167c138ae2aec1db4a2815bae4db538ef9aa1bcc3fa64aa4",
+    "supplement_receipt_sha256": "02810c184ac181c9e120c66028d768b038eb3c2a6b16e1560ef29cf9f496f29d",
+    "final_scored_predictions_sha256": "d8aef01278aafc3225fcb399f7c4a78219d938a35030325b8e406b1896f32ccf",
+    "recovery_by_type": {
+      "single_choice": {
+        "original_anomalies": 727,
+        "original_response_recovery": 40,
+        "supplemental_retest": 684,
+        "unresolved": 3
+      },
+      "fill_blank": {
+        "original_anomalies": 69,
+        "original_response_recovery": 32,
+        "supplemental_retest": 37,
+        "unresolved": 0
+      },
+      "multiple_choice": {
+        "original_anomalies": 5,
+        "original_response_recovery": 0,
+        "supplemental_retest": 5,
+        "unresolved": 0
+      }
+    },
+    "evidence_frozen_before_scoring": true,
+    "settings": {
+      "structured_response": "json_schema",
+      "native_non_thinking": true,
+      "allows_explicit_abstention": true,
+      "question_and_choice_order": "source-order-within-each-pass-no-shuffle",
+      "per_question_pass_specific_seed": true,
+      "max_passes": 2,
+      "concurrency": 16,
+      "decoding": {
+        "temperature": 0,
+        "top_p": 1,
+        "top_k": 0,
+        "min_p": 0,
+        "presence_penalty": 0,
+        "max_tokens": 4096
+      }
+    },
+    "efficiency": {
+      "seconds": 243.868450652,
+      "effective_qps": 2.9770148539468155,
+      "request_p95_seconds": 16.496
+    }
+  },
+  "score_sources": {
+    "offline_recovery": {
+      "physical_requests": 0,
+      "new_valid": 72,
+      "new_correct": 17,
+      "new_incorrect": 55,
+      "by_type": {
+        "single_choice": {
+          "new_valid": 40,
+          "new_correct": 16,
+          "new_incorrect": 24
+        },
+        "multiple_choice": {
+          "new_valid": 0,
+          "new_correct": 0,
+          "new_incorrect": 0
+        },
+        "fill_blank": {
+          "new_valid": 32,
+          "new_correct": 1,
+          "new_incorrect": 31
+        }
+      }
+    },
+    "retest_pass_1": {
+      "physical_requests": 729,
+      "new_valid": 717,
+      "new_correct": 542,
+      "new_incorrect": 175,
+      "by_type": {
+        "single_choice": {
+          "new_valid": 675,
+          "new_correct": 533,
+          "new_incorrect": 142
+        },
+        "multiple_choice": {
+          "new_valid": 5,
+          "new_correct": 2,
+          "new_incorrect": 3
+        },
+        "fill_blank": {
+          "new_valid": 37,
+          "new_correct": 7,
+          "new_incorrect": 30
+        }
+      }
+    },
+    "retest_pass_2": {
+      "physical_requests": 12,
+      "new_valid": 9,
+      "new_correct": 6,
+      "new_incorrect": 3,
+      "by_type": {
+        "single_choice": {
+          "new_valid": 9,
+          "new_correct": 6,
+          "new_incorrect": 3
+        },
+        "multiple_choice": {
+          "new_valid": 0,
+          "new_correct": 0,
+          "new_incorrect": 0
+        },
+        "fill_blank": {
+          "new_valid": 0,
+          "new_correct": 0,
+          "new_incorrect": 0
+        }
+      }
+    }
+  },
+  "acceptance": {
+    "all_10000_ids_and_original_order_match": true,
+    "untouched_original_prediction_and_score_rows": 9199,
+    "original_seal_verified": true,
+    "official_score_documents_reproduced_byte_for_byte": 2,
+    "documents_regraded_independently": 2,
+    "row_scores_and_loss_reasons_regraded": 20000,
+    "anomaly_audits_replayed": 801,
+    "supplemental_attempt_artifacts_replayed": 741,
+    "explicit_abstentions_replayed": 3,
+    "replay_model_requests": 0,
+    "token_pr": {
+      "number": 16,
+      "commit": "70b14ccbe5e737af69ed5c169e1ccd196dce6276",
+      "blob_sha": "2f6820ae46407c86935c4c5bf36704ca54485379",
+      "path": "edubench-env/reports/qwen2.5-7b-instruct-off-v21-generation-behavior.json",
+      "same_original_and_final_grades": true
+    }
+  }
+}
