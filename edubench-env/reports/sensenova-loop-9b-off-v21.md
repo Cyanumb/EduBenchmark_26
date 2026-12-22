@@ -27,6 +27,10 @@ Thinking Off、No Shuffle。合并答卷覆盖 **9,980 / 10,000** 道，正确 *
 
 补测使用 8 并发、结构化最终答案和显式弃答，保持源题序及选项顺序。24 道独立盲 Dev 上，8 和 16 并发均有 22 道有效作答，8 并发的 P95 为 25.98 秒，16 并发为 39.88 秒。补测采集耗时 12.31 分钟，有效 QPS 为 0.2126。
 
+## Token 用量与效率
+
+正式作答、Phase B 和独立补测合计 2,396,772 输入 Token、4,070,845 生成 Token（含超时重建估算）。实际计数覆盖 99.60% 的请求，每道正确作答对应 464.97 生成 Token。 [统计报告](sensenova-loop-9b-off-v21-token-efficiency.md) · [机器可读统计](sensenova-loop-9b-off-v21-token-efficiency.json)
+
 ## 归档指纹
 
 [机器可读成绩、运行配置与审计指纹](sensenova-loop-9b-off-v21-metrics.json) · [公开文件 SHA-256](sensenova-loop-9b-off-v21.sha256)
